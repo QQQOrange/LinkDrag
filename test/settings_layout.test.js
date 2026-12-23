@@ -20,6 +20,7 @@ const SOURCE = read('src/extension.content.js');
 const HTML = read('extension/options.html');
 const JS = read('extension/options.js');
 const CSS = read('extension/options.css');
+const COMPONENTS = read('extension/components.css');
 
 function loadSchema() {
   const ctx = vm.createContext({ window: {} });
@@ -35,7 +36,10 @@ test('every shared setting lives in exactly one coherent group', () => {
     '图片 OCR', '快捷 AI', '总结窗口', '导出与同步', '下载', '高级', '默认尺寸'
   ]);
   const keys = schema.filter(entry => Array.isArray(entry) && entry.length > 1).map(entry => entry[0]);
-  assert.equal(keys.length, 106);
+  // 105 fields: the stale pageTint note row was removed together with the
+  // unused pageTint setting (palette hue/saturation is fixed now).
+  assert.equal(keys.length, 105);
+  assert.equal(keys.indexOf('pageTint'), -1, 'the removed pageTint note row must not come back');
   assert.equal(new Set(keys).size, keys.length, 'no duplicate field keys');
 
   // Spot-check the regrouped keys: they moved groups but were not dropped.
@@ -144,6 +148,7 @@ test('options styles support the collapsed secondary cards and never show hidden
   assert.match(CSS, /\.more-card\[open\] > summary::after \{ content: '收起'; \}/);
   assert.match(CSS, /\.hero-language select \{/);
   assert.match(CSS, /\.ocr-tools\[hidden\] \{ display: none !important; \}/);
-  assert.match(CSS, /button:disabled/);
+  // Disabled buttons and other shared primitives live in components.css.
+  assert.match(COMPONENTS, /button:disabled/);
   assert.match(CSS, /#allSettings \{ display: grid; grid-template-columns: 220px/);
 });

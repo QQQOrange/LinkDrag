@@ -99,7 +99,6 @@ function render() {
   ui.sitePaused.checked = sitePaused;
   ui.hoverPeek.checked = status.hoverPeek !== false;
   ui.linkButton.checked = status.linkButton !== false;
-  ui.openSettings.disabled = !contentReady;
   ui.openHelp.disabled = !contentReady;
 }
 
@@ -226,9 +225,31 @@ async function loadUpdateBanner() {
   const releaseUrl = /^https:\/\/github\.com\/QQQOrange\/LinkDrag\/releases(?:\/|$)/i.test(String(status.releaseUrl || ''))
     ? status.releaseUrl
     : 'https://github.com/QQQOrange/LinkDrag/releases';
-  ui.updateVersion.textContent = `v${latest}（当前 v${current}）`;
+  ui.updateVersion.textContent = tr(`v${latest}（当前 v${current}）`, `v${latest} (you have v${current})`);
   ui.openUpdate.dataset.url = releaseUrl;
   ui.updateBanner.hidden = false;
+}
+
+/** Number of running download jobs, shown as a badge on the task row. */
+function renderDownloadBadge(active) {
+  if (!ui.downloadBadge || !ui.openDownloadCenter) return;
+  const count = Math.max(0, Math.floor(Number(active) || 0));
+  if (count > 0) {
+    ui.downloadBadge.textContent = String(count);
+    ui.downloadBadge.hidden = false;
+    ui.openDownloadCenter.classList.add('has-active');
+    ui.openDownloadCenter.setAttribute('aria-label', tr(`下载任务（进行中 ${count}）`, `Download tasks (${count} active)`));
+  } else {
+    ui.downloadBadge.textContent = '';
+    ui.downloadBadge.hidden = true;
+    ui.openDownloadCenter.classList.remove('has-active');
+    ui.openDownloadCenter.setAttribute('aria-label', tr('下载任务', 'Download tasks'));
+  }
+}
+
+async function refreshDownloadBadge() {
+  const response = await sendBackground({ type: 'ldp:getDownloadStatus' });
+  if (response && response.ok) renderDownloadBadge(response.active);
 }
 
 async function ensureAndReadStatus() {
@@ -263,11 +284,10 @@ async function init() {
   ui.summaryMedia = $('summaryMedia');
   ui.downloadMedia = $('downloadMedia');
   ui.openDownloadCenter = $('openDownloadCenter');
+  ui.downloadBadge = $('downloadBadge');
   ui.captureFullPage = $('captureFullPage');
   ui.openSidePanel = $('openSidePanel');
   ui.openHelp = $('openHelp');
-  ui.openOptions = $('openOptions');
-  ui.footerOptions = $('footerOptions');
   ui.historyList = $('historyList');
   ui.historyEmpty = $('historyEmpty');
   ui.message = $('message');
@@ -290,8 +310,9 @@ async function init() {
   });
 
   ui.version.textContent = 'v' + chrome.runtime.getManifest().version;
-  ui.footerOptions.addEventListener('click', () => chrome.runtime.openOptionsPage());
   loadUpdateBanner();
+  refreshDownloadBadge();
+  setInterval(refreshDownloadBadge, 1500);
 
   const tabResponse = await sendBackground({ type: 'ldp:getActiveTab' });
   activeTab = tabResponse && tabResponse.tab;
@@ -314,7 +335,7 @@ async function init() {
       linkButton: stored.linkButton !== false,
       host: hostOf(activeTab.url)
     };
-    setMessage(tr('页面脚本未连接。可刷新页面，或点击下方「选项与诊断」检查权限。', 'The page script is not connected. Refresh the page or open Options & diagnostics to check permissions.'), 'bad');
+    setMessage(tr('页面脚本未连接。可刷新页面，或打开「设置与诊断」检查权限。', 'The page script is not connected. Refresh the page or open Settings & diagnostics to check permissions.'), 'bad');
   }
   render();
   if (/^file:/i.test(activeTab.url || '')) {
@@ -326,7 +347,10 @@ async function init() {
   ui.sitePaused.addEventListener('change', () => toggleSite());
   ui.hoverPeek.addEventListener('change', () => applySetting('hoverPeek', ui.hoverPeek.checked));
   ui.linkButton.addEventListener('change', () => applySetting('linkButton', ui.linkButton.checked));
-  ui.openSettings.addEventListener('click', () => openInPage('ldp:open-settings'));
+  // One settings entry in the popup: the options page carries every setting,
+  // diagnostics, updates and help, so it also works when the page script is
+  // not connected yet. In-page settings stay reachable from the page panel.
+  ui.openSettings.addEventListener('click', () => chrome.runtime.openOptionsPage());
   ui.summaryPage.addEventListener('click', () => openInPage('ldp:summary-page'));
   ui.summaryMedia.addEventListener('click', () => openInPage('ldp:summary-media'));
   ui.downloadMedia.addEventListener('click', () => openInPage('ldp:download-dialog'));
@@ -356,7 +380,6 @@ async function init() {
     }
   });
   ui.openHelp.addEventListener('click', () => openInPage('ldp:open-help'));
-  ui.openOptions.addEventListener('click', () => chrome.runtime.openOptionsPage());
 }
 
 document.addEventListener('DOMContentLoaded', init);

@@ -181,8 +181,9 @@ test('recognised text is drawn in the boxes with a matching font size', () => {
   assert.ok(source.includes("const cover = style === 'cover' ? (sampleBoxColor(img, block) || '') : '';"));
   assert.ok(source.includes('const scale = 1;'));
   assert.ok(source.includes('while (measure.measureText(text).width > Math.max(20, boxW - 2) && fontSize > 8 && guard < 30)'));
-  // The overlay follows the picture when the page scrolls.
-  assert.ok(source.includes('window.addEventListener(\'scroll\', reflowOcr, true);'));
+  // The overlay follows the picture when the page scrolls (through the shared
+  // single scroll dispatcher instead of its own window listener).
+  assert.ok(source.includes('addGlobalScroll(reflowOcr);'));
   assert.ok(source.includes('if (ocrLayer && ocrLayerData) paintOcrLayer();'));
 });
 
@@ -441,6 +442,9 @@ test('the button disappears when its picture is gone or hidden', () => {
   assert.ok(source.includes('if (!ocrTargetAlive(img)) { hideOcrButton(); return false; }'));
   assert.ok(source.includes('function startOcrWatch()'));
   assert.ok(source.includes("ocrWatchTimer = setInterval(() => {"));
-  assert.ok(source.includes('new MutationObserver(() => {'));
+  // The document-wide observer only runs while the button is on screen.
+  assert.ok(source.includes('new window.MutationObserver(() => {'));
+  assert.ok(source.includes('setOcrObserver(true);'));
+  assert.ok(source.includes('setOcrObserver(false);'));
   assert.ok(source.includes('if (!inTarget && !inButton) { hideOcrButton(); return; }'));
 });

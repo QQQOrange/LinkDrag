@@ -334,7 +334,8 @@ test('the offscreen document saves through an <a download> click carrying the ti
   const end = OFFSCREEN.indexOf("if (message.type === 'downloadJob')", start);
   assert.ok(start > 0 && end > start, 'anchorDownload handler expected');
   const branch = OFFSCREEN.slice(start, end).trim();
-  const handler = new Function('document', `return function(message, sendResponse) { ${branch} };`);
+  const releases = [];
+  const handler = new Function('document', 'scheduleAnchorRelease', `return function(message, sendResponse) { ${branch} };`);
 
   const created = [];
   const appended = [];
@@ -351,7 +352,7 @@ test('the offscreen document saves through an <a download> click carrying the ti
       return el;
     }
   };
-  const listener = handler(fakeDocument);
+  const listener = handler(fakeDocument, (url, delay) => releases.push({ url, delay }));
   const responses = [];
   const handled = listener({
     target: 'ldp-offscreen', type: 'anchorDownload',
@@ -366,11 +367,14 @@ test('the offscreen document saves through an <a download> click carrying the ti
   assert.equal(created[0].removed, 1);
   assert.deepEqual(appended, [created[0]]);
   assert.deepEqual(responses, [{ ok: true }]);
+  // The anchor path has no completion event, so the blob is released on a timer.
+  assert.deepEqual(releases, [{ url: 'blob:chrome-extension://abc/uuid', delay: undefined }]);
 
   // Missing arguments are rejected without touching the DOM.
   listener({ target: 'ldp-offscreen', type: 'anchorDownload', url: '', filename: '' }, value => responses.push(value));
   assert.equal(created.length, 1);
   assert.deepEqual(responses[1], { ok: false, reason: 'bad-args' });
+  assert.equal(releases.length, 1, 'a rejected anchor request schedules no release');
 });
 
 test('the offscreen document revokes blob URLs immediately and no longer proxies downloads', () => {
@@ -389,7 +393,8 @@ test('the offscreen document revokes blob URLs immediately and no longer proxies
     }
   };
   const URLStub = { revokeObjectURL(url) { revoked.push(url); } };
-  new Function('chrome', 'URL', 'completedDownloadResults', registration)(chrome, URLStub, new Map());
+  new Function('chrome', 'URL', 'completedDownloadResults', 'releaseCompletedResultByUrl', registration)(
+    chrome, URLStub, new Map(), url => URLStub.revokeObjectURL(url));
   assert.ok(listener, 'offscreen message listener registered');
 
   const response = value => responses.push(value);

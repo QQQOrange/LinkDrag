@@ -130,14 +130,13 @@
       if (typeof event.data.token === 'string' && event.data.token) hookToken = event.data.token;
       return;
     }
-    if (typeof event.data.token === 'string' && event.data.token) hookToken = event.data.token;
     if (event.data.source === 'LPS_DOUYIN_MEDIA_CLEAR') {
       seen = Object.create(null);
       return;
     }
     if (event.data.source === 'LPS_DOUYIN_MSE_REQUEST') {
       var requestId = event.data.id || '';
-      var mseToken = typeof event.data.token === 'string' && event.data.token ? event.data.token : hookToken;
+      var mseToken = hookToken || (typeof event.data.token === 'string' ? event.data.token : '');
       var requestedOwner = mseBlobOwners[String(event.data.blobUrl || '')] || 0;
       // Without an owner match we cannot prove these chunks belong to the
       // player the user clicked.  Return nothing rather than borrowing another
@@ -944,8 +943,10 @@ function generate_a_bogus(url_search_params, user_agent) {
   window.addEventListener('message', function (event) {
     if (event.source !== window || !event.data || event.data.source !== 'LPS_DOUYIN_DETAIL') return;
     var requestId = event.data.id || '';
-    var detailToken = typeof event.data.token === 'string' && event.data.token ? event.data.token : hookToken;
-    if (event.data.token) hookToken = detailToken;
+    // Reply with the session token; the request token is only a fallback when
+    // HELLO has not arrived yet.  Requests must never overwrite the session
+    // token (HELLO is broadcast publicly, so page scripts know it too).
+    var detailToken = hookToken || (typeof event.data.token === 'string' ? event.data.token : '');
     function reply(payload) {
       try { window.postMessage(Object.assign({ source: 'LPS_DOUYIN_DETAIL_RESULT', id: requestId, token: detailToken }, payload), '*'); } catch (e) { /* ignore */ }
     }

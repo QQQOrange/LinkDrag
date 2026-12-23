@@ -6,6 +6,8 @@
   <title>LinkDrag · Options & diagnostics</title>
   <link rel="icon" type="image/png" sizes="32x32" href="icons/32.png">
   <link rel="icon" type="image/png" sizes="128x128" href="icons/128.png">
+  <link rel="stylesheet" href="tokens.css">
+  <link rel="stylesheet" href="components.css">
   <link rel="stylesheet" href="options.css">
 </head>
 <body>
@@ -13,9 +15,9 @@
     <header class="hero">
       <div class="logo"><img src="icons/128.png" alt="" width="64" height="64"></div>
       <div class="hero-copy">
-        <div class="eyebrow">CHROMIUM EXTENSION · MV3</div>
+        <div class="eyebrow" data-i18n="options.eyebrow">链接预览 · 内容总结 · 媒体下载</div>
         <h1>LinkDrag <span id="version"></span></h1>
-        <p>把任意链接在当前页浮出预览：多窗口、画中画、阅读模式、悬停小窗、只读快照、嵌套预览与会话恢复；拖拽图片直接查看高清原图。</p>
+        <p>把任意链接在当前页浮出预览：多窗口、画中画、阅读模式、悬停小窗、只读快照、嵌套预览与会话恢复；右键图片查看高清原图，并支持网页总结、音视频下载与整页长截图。</p>
         <div class="hero-actions">
           <button type="button" class="primary" id="openPageSettings">在当前页打开完整设置</button>
           <button type="button" id="openShortcuts">更改扩展快捷键</button>
@@ -111,10 +113,9 @@
       <div class="more-body">
         <dl class="facts">
           <div><dt>扩展版本</dt><dd id="factVersion">—</dd></div>
-          <div><dt>清单版本</dt><dd>Manifest V3</dd></div>
           <div><dt>主机权限</dt><dd><span class="ok">http / https / file（需手动允许）</span></dd></div>
           <div><dt>存储占用</dt><dd id="factStorage">—</dd></div>
-          <div><dt>后台抓取</dt><dd><span class="ok">Service Worker 独立抓取</span></dd></div>
+          <div><dt>后台抓取</dt><dd><span class="ok" data-i18n="options.diag.background">后台独立抓取，不受页面跨域限制</span></dd></div>
           <div><dt>快捷键</dt><dd>Alt+Shift+L 暂停/恢复本站</dd></div>
         </dl>
         <div class="diagnostic-actions">
@@ -136,7 +137,7 @@
           <div>
             <h4>原生扩展能力</h4>
             <ul>
-              <li>后台 Service Worker 跨域抓取，不受页面 CORS 限制</li>
+              <li>后台跨域抓取网页内容，不受页面跨域限制</li>
               <li>右键菜单直接预览链接 / 选中网址</li>
               <li>工具栏快捷开关、站点暂停、窗口数徽标</li>
               <li>扩展命令 Alt+Shift+L，可在浏览器里改键</li>
@@ -160,8 +161,8 @@
               <li>阅读模式与快照均禁用脚本；快照额外移除音视频、表单和内嵌播放器，只读渲染</li>
               <li>不接管中键：中键仍由浏览器开后台标签页</li>
               <li>仅对媒体 CDN 请求补充 Referer；不修改页面响应头，不绕过 X-Frame-Options/CSP 嵌入限制</li>
-              <li>页面内设置使用 closed shadow root，页面脚本无法读取已保存的 API Key</li>
-              <li>消息带命名空间、iframe source、token 与 navSeq 校验，并对嵌套预览限流</li>
+              <li>页面内设置与网页脚本隔离，已保存的 API Key 不会被网页读取</li>
+              <li>消息经过来源与令牌校验，并对嵌套预览限流</li>
               <li>受限页面（chrome://、扩展商店、PDF 查看器）无法注入，这是浏览器限制</li>
             </ul>
           </div>
@@ -194,7 +195,7 @@
     </details>
 
     <footer class="footer">
-      <span>LinkDrag · <span id="footerVersion"></span> · based on the v20.3.0 userscript core</span>
+      <span>LinkDrag · <span id="footerVersion"></span> · <span data-i18n="options.footer.local">数据与设置仅保存在本机</span></span>
       <button type="button" id="clearData" class="danger-link">清除全部扩展数据</button>
     </footer>
   </div>

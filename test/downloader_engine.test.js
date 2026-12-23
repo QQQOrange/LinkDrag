@@ -357,3 +357,136 @@ test('Windows-invalid and reserved file names are sanitised', () => {
   assert.equal(downloader.sanitizeName('a\u0001b'), 'a_b');
   assert.equal(downloader.sanitizeName('   ', 'media'), 'media');
 });
+
+test('HLS init map changes are inserted before the segments that use them', async () => {
+  const media = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:7',
+    '#EXT-X-TARGETDURATION:4',
+    '#EXT-X-MAP:URI="init1.mp4"',
+    '#EXTINF:4.0,',
+    'seg1.m4s',
+    '#EXT-X-DISCONTINUITY',
+    '#EXT-X-MAP:URI="init2.mp4"',
+    '#EXTINF:4.0,',
+    'ad1.m4s',
+    '#EXT-X-DISCONTINUITY',
+    '#EXT-X-MAP:URI="init1.mp4"',
+    '#EXTINF:4.0,',
+    'seg2.m4s',
+    '#EXT-X-ENDLIST',
+    ''
+  ].join('\n');
+  const enc = value => new TextEncoder().encode(value);
+  const env = makeEnv({
+    'https://hls.example.com/live/index.m3u8': media,
+    'https://hls.example.com/live/init1.mp4': { body: enc('INIT-ONE') },
+    'https://hls.example.com/live/init2.mp4': { body: enc('INIT-TWO') },
+    'https://hls.example.com/live/seg1.m4s': { body: enc('SEG-ONE') },
+    'https://hls.example.com/live/ad1.m4s': { body: enc('SEG-AD') },
+    'https://hls.example.com/live/seg2.m4s': { body: enc('SEG-TWO') }
+  });
+  const result = await downloader.run({
+    kind: 'video',
+    base: 'multi-map',
+    video: { type: 'hls', url: 'https://hls.example.com/live/index.m3u8' }
+  }, env);
+  const bytes = new Uint8Array(await result.files[0].data.arrayBuffer());
+  const text = new TextDecoder().decode(bytes);
+  assert.equal(text, 'INIT-ONESEG-ONEINIT-TWOSEG-ADINIT-ONESEG-TWO');
+  // Each distinct map is requested once even though init1 is used twice.
+  const initCalls = env.calls.filter(call => /\/init[12]\.mp4$/.test(call.url));
+  assert.equal(initCalls.length, 2);
+});
+
+test('separate audio is not fetched when the HLS video already carries its audio rendition', async () => {
+  const segment = fixture('ts_seg1.ts');
+  const master = [
+    '#EXTM3U',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Original",DEFAULT=YES,URI="audio/zh.m3u8"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=1280x720,AUDIO="aud"',
+    'video/index.m3u8',
+    ''
+  ].join('\n');
+  const videoMedia = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    '#EXT-X-TARGETDURATION:2',
+    '#EXTINF:2.0,',
+    'seg1.ts',
+    '#EXT-X-ENDLIST',
+    ''
+  ].join('\n');
+  const audioMedia = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    '#EXT-X-TARGETDURATION:2',
+    '#EXTINF:2.0,',
+    'zh.m4a',
+    '#EXT-X-ENDLIST',
+    ''
+  ].join('\n');
+  const env = makeEnv({
+    'https://hls.example.com/master.m3u8': master,
+    'https://hls.example.com/video/index.m3u8': videoMedia,
+    'https://hls.example.com/video/seg1.ts': { body: segment, contentType: 'video/mp2t' },
+    'https://hls.example.com/audio/zh.m3u8': audioMedia,
+    'https://hls.example.com/audio/zh.m4a': { body: fixture('bili_audio.mp4'), contentType: 'audio/mp4' },
+    'https://cdn.example.com/extra.m4a': { body: fixture('bili_audio.mp4'), contentType: 'audio/mp4' }
+  });
+  await downloader.run({
+    kind: 'video',
+    base: 'audio-priority',
+    merge: true,
+    video: { type: 'hls', url: 'https://hls.example.com/master.m3u8' },
+    audio: { type: 'file', url: 'https://cdn.example.com/extra.m4a' }
+  }, env);
+  assert.equal(env.calls.some(call => call.url === 'https://cdn.example.com/extra.m4a'), false,
+    'the separate audio source must not be downloaded when the video already has audio');
+  assert.equal(env.calls.some(call => call.url === 'https://hls.example.com/audio/zh.m4a'), true);
+});
+
+test('late range responses are discarded once a server answers 200 with the whole file', async () => {
+  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const total = 2.5 * 1024 * 1024;
+  const payload = new Uint8Array(total);
+  for (let index = 0; index < total; index += 1) payload[index] = (index * 31 + 7) % 251;
+  const env = makeEnv({
+    'https://cdn.example.com/race.mp4': async init => {
+      const range = String((init.headers && init.headers.Range) || '');
+      const match = /bytes=(\d+)-(\d+)/.exec(range);
+      const start = match ? Number(match[1]) : 0;
+      const end = match ? Math.min(total - 1, Number(match[2])) : total - 1;
+      if (start === 0 && end === 0) {
+        return new Response(payload.subarray(0, 1), {
+          status: 206,
+          headers: { 'content-range': 'bytes 0-0/' + total, 'content-length': '1' }
+        });
+      }
+      if (start === 0) {
+        // Range ignored: answer with the whole file, a bit earlier than the siblings.
+        await delay(2);
+        return new Response(payload, { status: 200, headers: { 'content-length': String(total) } });
+      }
+      // Sibling range responses arrive after the whole-file body already won.
+      await delay(25);
+      const slice = payload.subarray(start, end + 1);
+      return new Response(slice, {
+        status: 206,
+        headers: {
+          'content-range': 'bytes ' + start + '-' + end + '/' + total,
+          'content-length': String(slice.length)
+        }
+      });
+    }
+  });
+  const result = await downloader.run({
+    kind: 'video',
+    base: 'range-race',
+    video: { type: 'file', url: 'https://cdn.example.com/race.mp4', parallel: true }
+  }, env);
+  const bytes = new Uint8Array(await result.files[0].data.arrayBuffer());
+  assert.equal(bytes.byteLength, total, 'stale range slices must not be appended to the whole-file body');
+  assert.equal(bytes[0], payload[0]);
+  assert.equal(bytes[total - 1], payload[total - 1]);
+});

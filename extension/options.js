@@ -599,6 +599,7 @@ async function load() {
     const value = $('language').value === 'en' ? 'en' : 'zh-CN';
     $('language').value = value;
     if (I18N) {
+      resetFieldLabels();
       I18N.setLanguage(value, false);
       I18N.localizeDocument(document);
     }
@@ -637,7 +638,8 @@ async function load() {
   });
 
   $('clearData').addEventListener('click', async () => {
-    if (!window.confirm('会清除所有设置、布局、历史、会话与站点暂停记录。确定继续？')) return;
+    if (!window.confirm(tr('会清除所有设置、布局、历史、会话、下载记录与站点暂停记录。确定继续？', 'This clears all settings, layouts, history, sessions, download records and paused sites. Continue?'))) return;
+    if (!window.confirm(tr('此操作不可撤销，再次确认要清除全部扩展数据？', 'This cannot be undone. Click OK to erase all extension data.'))) return;
     await new Promise(resolve => {
       try { chrome.storage.local.clear(() => resolve()); }
       catch (e) { resolve(); }
@@ -658,6 +660,7 @@ const SETTINGS_DEFAULTS = window.__LPS_SETTINGS_DEFAULTS__ || {};
 let settingsCache = {};
 let settingsSaveTimer = 0;
 let ocrModels = [];
+const fieldWraps = new Map();
 
 function settingsValue(key) {
   if (key in settingsCache) return settingsCache[key];
@@ -665,8 +668,85 @@ function settingsValue(key) {
   return '';
 }
 
+/** Restore raw label text before re-localizing, so search highlights survive language switches. */
+function resetFieldLabels() {
+  document.querySelectorAll('.field-label[data-raw]').forEach(label => {
+    label.textContent = label.dataset.raw;
+    delete label.dataset.raw;
+    label.classList.remove('hit');
+  });
+}
+
+/** Mark a field row when its value differs from the schema default. */
+function markFieldModified(key) {
+  const wrap = fieldWraps.get(key);
+  if (!wrap) return;
+  const current = settingsValue(key);
+  const hasDefault = Object.prototype.hasOwnProperty.call(SETTINGS_DEFAULTS, key);
+  const def = SETTINGS_DEFAULTS[key];
+  const modified = hasDefault && JSON.stringify(current) !== JSON.stringify(def);
+  wrap.classList.toggle('modified', modified);
+  let reset = wrap.querySelector('.field-reset');
+  if (!modified) {
+    if (reset) reset.remove();
+    return;
+  }
+  if (reset) return;
+  reset = document.createElement('button');
+  reset.type = 'button';
+  reset.className = 'field-reset';
+  reset.textContent = tr('恢复默认', 'Reset');
+  reset.title = tr('恢复默认值', 'Restore the default value');
+  reset.setAttribute('aria-label', tr('恢复默认值', 'Restore the default value'));
+  reset.addEventListener('click', event => {
+    event.preventDefault();
+    event.stopPropagation();
+    resetFieldToDefault(key);
+  });
+  // Insert between the label and the control, so the row keeps label → reset → control order.
+  wrap.insertBefore(reset, wrap.children[1] || null);
+}
+
+function resetFieldToDefault(key) {
+  const wrap = fieldWraps.get(key);
+  if (!wrap) return;
+  const def = SETTINGS_DEFAULTS[key];
+  const input = wrap.querySelector('input, select');
+  if (input) {
+    if (input.type === 'checkbox') input.checked = def !== false;
+    else input.value = def == null ? '' : String(def);
+  }
+  saveSettingsField(key, def);
+  markFieldModified(key);
+  if (key === 'ocrProvider') applyOcrProviderVisibility();
+}
+
+/** Highlight the matched substring inside a field label while filtering. */
+function highlightField(field, keyword) {
+  const label = field.querySelector('.field-label');
+  if (!label) return;
+  if (!label.dataset.raw) label.dataset.raw = label.textContent;
+  const raw = label.dataset.raw;
+  const at = keyword ? raw.toLowerCase().indexOf(keyword) : -1;
+  if (at < 0) {
+    if (label.textContent !== raw) label.textContent = raw;
+    label.classList.remove('hit');
+    return;
+  }
+  label.classList.add('hit');
+  label.textContent = '';
+  const mark = document.createElement('mark');
+  mark.textContent = raw.slice(at, at + keyword.length);
+  label.append(document.createTextNode(raw.slice(0, at)), mark, document.createTextNode(raw.slice(at + keyword.length)));
+}
+
 async function saveSettingsField(key, value) {
+  if (pendingSave && pendingSave.key === key) {
+    clearTimeout(settingsSaveTimer);
+    pendingSave = null;
+  }
   settingsCache[key] = value;
+  if (fieldWraps.has(key)) markFieldModified(key);
   if (key === 'language') {
     // Keep the header quick switch and the localized document in sync when
     // the language row inside the schema is edited.
@@ -674,6 +754,7 @@ async function saveSettingsField(key, value) {
     const select = $('language');
     if (select) select.value = lang;
     if (I18N) {
+      resetFieldLabels();
       I18N.setLanguage(lang, false);
       I18N.localizeDocument(document);
     }
@@ -691,9 +772,15 @@ async function saveSettingsField(key, value) {
   }
 }
 
+let pendingSave = null;
+
 function scheduleSave(key, value) {
   clearTimeout(settingsSaveTimer);
-  settingsSaveTimer = setTimeout(() => saveSettingsField(key, value), 320);
+  pendingSave = { key, value };
+  settingsSaveTimer = setTimeout(() => {
+    pendingSave = null;
+    saveSettingsField(key, value);
+  }, 320);
 }
 
 /** One labelled control for a schema field. */
@@ -705,24 +792,35 @@ function buildField(key, label, type, options) {
   const title = document.createElement('span');
   title.className = 'field-label';
   title.textContent = label || key;
+  title.title = label || key;
   wrap.appendChild(title);
 
   if (type === 'note') {
     wrap.classList.add('field-note');
     const note = document.createElement('small');
     note.textContent = key;
+    note.title = key;
     wrap.innerHTML = '';
     wrap.appendChild(note);
     return wrap;
   }
 
+  const finish = () => {
+    fieldWraps.set(key, wrap);
+    markFieldModified(key);
+    return wrap;
+  };
+
   if (type === 'checkbox') {
     const input = document.createElement('input');
     input.type = 'checkbox';
     input.checked = settingsValue(key) !== false;
-    input.addEventListener('change', () => saveSettingsField(key, input.checked));
+    input.addEventListener('change', () => {
+      saveSettingsField(key, input.checked);
+      markFieldModified(key);
+    });
     wrap.appendChild(input);
-    return wrap;
+    return finish();
   }
 
   if (type === 'select') {
@@ -736,19 +834,23 @@ function buildField(key, label, type, options) {
     select.value = String(settingsValue(key) || '');
     select.addEventListener('change', () => {
       saveSettingsField(key, select.value);
+      markFieldModified(key);
       if (key === 'ocrProvider') applyOcrProviderVisibility();
     });
     wrap.appendChild(select);
-    return wrap;
+    return finish();
   }
 
   if (type === 'number') {
     const input = document.createElement('input');
     input.type = 'number';
     input.value = String(settingsValue(key) === '' ? '' : settingsValue(key));
-    input.addEventListener('input', () => scheduleSave(key, Number(input.value) || 0));
+    input.addEventListener('input', () => {
+      scheduleSave(key, Number(input.value) || 0);
+      markFieldModified(key);
+    });
     wrap.appendChild(input);
-    return wrap;
+    return finish();
   }
 
   const input = document.createElement('input');
@@ -775,8 +877,11 @@ function buildField(key, label, type, options) {
   } else {
     wrap.appendChild(input);
   }
-  input.addEventListener('input', () => scheduleSave(key, input.value));
-  return wrap;
+  input.addEventListener('input', () => {
+    scheduleSave(key, input.value);
+    markFieldModified(key);
+  });
+  return finish();
 }
 
 /** OCR helpers: pull the provider's model list, filter it, and test the setup. */
@@ -896,6 +1001,7 @@ function applyOcrProviderVisibility() {
 function renderAllSettings() {
   const host = $('allSettings');
   if (!host || !SCHEMA.length) return;
+  fieldWraps.clear();
   host.innerHTML = '';
   const nav = document.createElement('nav');
   nav.className = 'settings-nav';
@@ -999,10 +1105,13 @@ function installSettingsFilter() {
       const groupHit = !!keyword && heading.indexOf(keyword) >= 0;
       let visible = 0;
       group.querySelectorAll('.field').forEach(field => {
+        const labelText = String((field.querySelector('.field-label') || {}).textContent || '').toLowerCase();
         const hit = !keyword || groupHit
           || String(field.dataset.key || '').indexOf(keyword) >= 0
-          || String(field.dataset.label || '').indexOf(keyword) >= 0;
+          || String(field.dataset.label || '').indexOf(keyword) >= 0
+          || (!!labelText && labelText.indexOf(keyword) >= 0);
         field.hidden = !hit;
+        highlightField(field, keyword);
         if (hit) visible += 1;
       });
       const nav = navButtons[index];
@@ -1025,6 +1134,9 @@ async function loadAllSettings() {
   const all = await storageGet(SETTINGS_KEY);
   settingsCache = all[SETTINGS_KEY] && typeof all[SETTINGS_KEY] === 'object' ? all[SETTINGS_KEY] : {};
   renderAllSettings();
+  // The field rows are built after I18N.init(), so localize the freshly
+  // created labels and buttons too.
+  if (I18N) I18N.localizeDocument(document);
   installSettingsFilter();
 }
 

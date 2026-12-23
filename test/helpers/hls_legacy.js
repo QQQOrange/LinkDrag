@@ -1,10 +1,8 @@
 /**
- * HLS (m3u8) playlist parsing — pure functions, no browser APIs.
- *
- * Kept in its own file so it can be unit-tested in Node (`require`) as well as
- * loaded into the MV3 service worker via importScripts().  Reference projects
- * such as res-downloader treat HLS as a first-class case; most Chinese VOD and
- * live sites serve m3u8 rather than a single MP4.
+ * Legacy HLS (m3u8) / DASH (mpd) playlist snapshot parser — pure functions,
+ * no browser APIs.  Test-only helper: the shipped extension plans playlists
+ * with extension/engines/hlsplan.js, while the fixtures in hls_download /
+ * dash_download tests still document the original parser's behaviour.
  */
 (function (root) {
   'use strict';

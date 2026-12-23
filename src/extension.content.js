@@ -531,17 +531,16 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     videoButtonScale: 100,
     remember: true, grouping: 'site', theme: 'auto',
     blur: true, blurAmount: 8, glassBlur: 22, windowOpacity: 100, radius: 26,
-    themeSource: 'smart', themeFollow: true, pageTint: false,
-    // v18：界面配色改成恒定中性灰。原来这里是 pageAccent / followPageHue 两个开关，
+    themeSource: 'smart', themeFollow: true,
+    // v18：界面配色改回恒定色相，原来这里是 pageAccent / followPageHue 两个开关，
     // 默认都开着 —— 近白偏蓝的页面（如 #e8f0fe）会越过极差闸门，把整窗染蓝；
     // pageAccent 还会直接把页面 <a> 的默认蓝色拿来当强调色。按用户要求整体删掉，
     // 页面底色只再影响窗口的深浅（明度），不再影响色调（色相/饱和度）。
     // v19：液态玻璃三项（liquidRefract / refractAmount / liquidSheen）整体删除，
     // 旧存档里的字段由 normalizeSettings() 按「不在 DEFAULTS 里就删」自动清理。
-    // v20.1：按用户反馈「深色网页配中性灰窗口，外框跟网页对不上」重新引入色调跟随 ——
-    // 但这次采集源是「网页真实底色」（v18 的问题出在采 <a> 默认蓝 / meta theme-color，
-    // 源本身就是错的），且饱和度封顶 TINT_MAX_S，不会重演整窗染蓝。pageTint 关掉即
-    // 回到 v18 的绝对中性灰。
+    // v20.1 曾临时用 pageTint 开关跟随网页底色；现行 generatePalette() 已固定为
+    // 品牌蓝灰（日间 218° / 夜间 220°），pageTint 不再被读取，字段一并移除，
+    // 旧存档里的 pageTint 由 normalizeSettings() 自动清掉。
     lockScroll: true, lockScrollWhenPip: false, pauseVideos: true,
     backdropClose: true, escapeClose: true,
     animation: 'apple', duration: 300, closeAnimation: 'apple', closeDuration: 320,
@@ -657,9 +656,98 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
       return fallback;
     } catch (e) { return fallback; }
   }
+  let lastStoreWriteErrorAt = 0;
+  /** A failed chrome.storage write (quota, IO, extension context lost) must not vanish silently. */
+  function reportStoreWriteFailure(error) {
+    const now = Date.now();
+    if (now - lastStoreWriteErrorAt < 5000) return;
+    lastStoreWriteErrorAt = now;
+    try { console.warn('[LinkDrag] storage write failed:', error && (error.message || error) || error); } catch (e) { /* ignore */ }
+    try {
+      if (typeof toastStandalone === 'function') {
+        toastStandalone('设置保存失败：' + String((error && error.message) || error || '未知错误').slice(0, 80));
+      }
+    } catch (e) { /* ignore */ }
+  }
+  /**
+   * Persist a batch of keys into chrome.storage.local with one `set()` call.
+   * MV3 returns a Promise from `set()`; calling it without handling that
+   * Promise used to hide quota and IO failures (and trigger unhandled
+   * rejection warnings).  Both the callback (runtime.lastError) and the
+   * Promise rejection paths are observed here.
+   */
+  function persistLocalMap(payload) {
+    try {
+      if (!EXT || !EXT.storage || !EXT.storage.local) return false;
+      let result = null;
+      try {
+        result = EXT.storage.local.set(payload, () => {
+          try {
+            const err = EXT.runtime && EXT.runtime.lastError;
+            if (err) reportStoreWriteFailure(err);
+          } catch (e) { /* ignore */ }
+        });
+      } catch (e) {
+        // Some contexts reject the callback overload; fall back to the Promise form.
+        result = EXT.storage.local.set(payload);
+      }
+      if (result && typeof result.catch === 'function') result.catch(reportStoreWriteFailure);
+      return true;
+    } catch (e) {
+      reportStoreWriteFailure(e);
+      return false;
+    }
+  }
+  function persistLocal(key, value) {
+    return persistLocalMap({ [key]: value });
+  }
+  /* ---- 写入节流合并 ------------------------------------------------------------
+     settings / sessions / 总结历史这些键每次都是整对象写盘。拖透明度滑杆时 input
+     事件一秒能触发上百次 updateSetting，每次都序列化整个 settings 再走一次
+     storage IPC，纯属浪费。这里做成「首写立即、随后 250ms 内的写按 key 合并成
+     一次 set()」：
+       · 单次写入（绝大多数场景）仍然同步落盘，行为和以前一致；
+       · 连续写只保留每个 key 的最新值，窗口结束时打包成一次 storage.local.set；
+       · pagehide / 页面隐藏时立刻冲刷，避免节流窗口里的尾写丢失。
+     extCache 始终在调用 writeStore 的当下同步更新，readStore 永远读到最新值。 */
+  const STORE_WRITE_COALESCE_MS = 250;
+  const pendingStoreWrites = Object.create(null);
+  let pendingStoreCount = 0;
+  let storeFlushTimer = 0;
+  let storeLastFlushAt = -Infinity;
+  function flushStoreWrites() {
+    if (storeFlushTimer) { clearTimeout(storeFlushTimer); storeFlushTimer = 0; }
+    const keys = Object.keys(pendingStoreWrites);
+    pendingStoreCount = 0;
+    if (!keys.length) return false;
+    const payload = {};
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      payload[key] = pendingStoreWrites[key];
+      delete pendingStoreWrites[key];
+    }
+    storeLastFlushAt = Date.now();
+    return persistLocalMap(payload);
+  }
+  /** 扩展环境的统一写入入口：缓存同步更新，落盘走首写立即 + 250ms 尾写合并。 */
+  function writeExtKey(key, value) {
+    extCache[key] = value;
+    const now = Date.now();
+    if (!storeFlushTimer && !pendingStoreCount && now - storeLastFlushAt >= STORE_WRITE_COALESCE_MS) {
+      storeLastFlushAt = now;
+      return persistLocal(key, value);
+    }
+    if (!(key in pendingStoreWrites)) pendingStoreCount += 1;
+    pendingStoreWrites[key] = value;
+    if (!storeFlushTimer) {
+      const wait = Math.max(16, storeLastFlushAt + STORE_WRITE_COALESCE_MS - now);
+      storeFlushTimer = setTimeout(() => { storeFlushTimer = 0; flushStoreWrites(); }, wait);
+    }
+    return true;
+  }
   function writeStore(key, value) {
     try {
-      if (HAS.extStore) { extCache[key] = value; EXT.storage.local.set({ [key]: value }); return true; }
+      if (HAS.extStore) return writeExtKey(key, value);
       GM_setValue(key, value);
       return true;
     } catch (e) { return false; }
@@ -673,11 +761,22 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
   }
   function writeRaw(key, value) {
     try {
-      if (HAS.extStore) { extCache[key] = value; EXT.storage.local.set({ [key]: value }); return true; }
+      if (HAS.extStore) return writeExtKey(key, value);
       GM_setValue(key, value);
       return true;
     } catch (e) { return false; }
   }
+  try {
+    if (HAS.extStore && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      const flushOnHide = () => { try { flushStoreWrites(); } catch (e) { /* ignore */ } };
+      window.addEventListener('pagehide', flushOnHide, true);
+      if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'hidden') flushOnHide();
+        }, true);
+      }
+    }
+  } catch (e) { /* ignore */ }
   /** v12 / v13 → 现有存储键的一次性搬运 */
   function migrateLegacy() {
     if (HAS.extStore) return;   // extension uses chrome.storage, not GM_* legacy keys
@@ -1323,22 +1422,15 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     };
   }
   /**
-   * 调色板 —— 明度与色调都来自页面，只是色调被严格封顶。
+   * 调色板 —— 明度来自页面，色相/饱和度固定为品牌蓝灰。
    *
-   * v18–v20.0 是「恒定中性灰」：hue / sat 恒为 0，只有明度跟随页面。当时的理由是
-   * v17 的采集源错了（去取 <a> 的默认蓝 #0000EE、meta theme-color 的站点主色），
-   * 于是整窗被染成纯蓝，用户原话「这个蓝色是我肯定不想要的」。
+   * v18 曾因为采集源取错（<a> 默认蓝 #0000EE、meta theme-color 站点主色）把整窗
+   * 染蓝；v20.1 短暂用 pageTint 跟随网页底色后又收回。现在色相/饱和度是固定值
+   * （夜间 220° / 0.08，日间 218° / 0.16），自动取色只决定日间或夜间；
+   * TINT_MAX_S 仅为历史常量保留（旧存档迁移时被引用），不参与当前调色。
    *
-   * v20.1 重新引入色调跟随，但换了个前提 —— 采集源改成「网页真实底色」：
-   *   · 底色 = collectThemeSignals() 里面积加权后选出的那一个（body / html / #app…），
-   *     它本来就是页面上面积最大、最实在的那块颜色，不存在「主色冒充底色」的问题；
-   *   · 饱和度封顶 TINT_MAX_S（12%）—— 页面再艳，窗口也只沾一点点，同色系但不刺眼；
-   *   · 底色本身接近灰（饱和度 < 4%）时无色相可取，自动落回中性灰；
-   *   · 文字类令牌只取 35% 的封顶饱和度，保证可读性。
-   * 设置里 pageTint 一关，就完全回到 v18 的绝对中性灰。
-   *
-   * 明度映射（v20.1 同时放宽）：旧区间暗色 0.05–0.16、亮色 0.84–0.982 太窄，
-   * 中间调的页面（#4d4d4d、#cccccc 之类）会被硬拽到区间边缘，窗口与页面明显错位。
+   * 明度映射：中间调的页面（#4d4d4d、#cccccc 之类）不应被硬拽到区间边缘，
+   * 所以暗色 / 亮色的明度区间都留得较宽，保证窗口与页面底色错位不明显。
    */
   const TINT_MAX_S = 0.12;
   function generatePalette(baseColor, isDark) {
@@ -5029,7 +5121,6 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     ['theme', '界面颜色', 'select', [['auto', '自动取色'], ['light', '强制日间'], ['dark', '强制夜间']]],
     ['themeSource', '取色依据', 'select', [['smart', '智能（页面+系统）'], ['page', '只看页面颜色'], ['scheme', '只看 color-scheme'], ['system', '只看系统偏好']]],
     ['themeFollow', '跟随页面主题变化', 'checkbox'],
-    ['pageTint', '色调跟随网页已停用：自动取色只决定日间/夜间界面', 'note'],
     ['blur', '背景毛玻璃', 'checkbox'],
     ['blurAmount', '背景柔化强度(px)', 'number'],
     ['glassBlur', '界面玻璃磨砂(px)', 'number'],
@@ -5106,7 +5197,7 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     ['summaryLanguage', '总结语言', 'select', [['auto', '跟随原文'], ['zh', '简体中文'], ['en', 'English'], ['ja', '日本語']]],
     ['captureRate', '后台音轨捕获倍速', 'number'],
     ['导出与同步'],
-    ['cloudSync', '自动同步设置到云端（不含 AI 密钥）', 'checkbox'],
+    ['cloudSync', '自动同步设置到云端（不含各类 API 密钥）', 'checkbox'],
     ['exportWebhook', '总结导出 Webhook（可接飞书/Slack 自动化）', 'text', null, 'https://…'],
     ['notionToken', 'Notion 集成 Token', 'text', null, 'secret_…'],
     ['notionDatabaseId', 'Notion 数据库 ID', 'text', null, '32 位数据库 ID'],
@@ -5455,6 +5546,8 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
       }
     } catch (e) { /* ignore */ }
   }
+  // API keys that live inside `settings` must never leave this device through
+  // chrome.storage.sync (the option label promises this).
   function cloudSyncSettings() {
     if (!settings.cloudSync || !EXT || !EXT.storage || !EXT.storage.sync) return;
     try {
@@ -5464,6 +5557,10 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
       delete payload.notionDatabaseId;
       delete payload.readwiseToken;
       delete payload.exportWebhook;
+      delete payload.ocrSiliconflowKey;
+      delete payload.ocrBaiduKey;
+      delete payload.ocrBaiduSecret;
+      delete payload.ocrCustomKey;
       EXT.storage.sync.set({ [STORE + '_SYNC']: payload }, () => { try { void EXT.runtime.lastError; } catch (e) { /* ignore */ } });
     } catch (e) { /* ignore */ }
   }
@@ -5519,7 +5616,7 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     if (name === 'favicon') for (const w of windows) if (!w.closed) renderTitle(w);
     if (name === 'enabled' || name === 'disabledSites') applyPageEnableState(true);
     if (name === 'language') applyUiLanguage(item);
-    const themeKeys = ['theme', 'themeSource', 'themeFollow', 'pageTint'];
+    const themeKeys = ['theme', 'themeSource', 'themeFollow'];
     if (themeKeys.indexOf(name) >= 0) {
       invalidateThemeSample();
       if (name === 'theme' || name === 'themeFollow') syncThemeObserver();
@@ -7425,6 +7522,85 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     return markdownToHtml(sanitizeSummaryAnswerText(value));
   }
 
+  /**
+   * Incremental renderer for streaming summaries.
+   *
+   * Every stream tick used to rebuild the whole answer with
+   * `target.innerHTML = renderSummaryMarkdown(answer)`, which is O(n²) over a
+   * long answer: near the end each tick re-parsed hundreds of KB of markdown
+   * and replaced every node (losing text selection and forcing timestamp/TOC
+   * rescans over the full DOM).  This renderer keeps the DOM flat, renders
+   * text up to the last stable block boundary exactly once and appends those
+   * nodes, then re-renders only the short in-progress tail on each tick.
+   * The final `done` handler still performs one authoritative full render.
+   */
+  function createStreamingMarkdownRenderer(target) {
+    let stableEnd = 0;
+    let tailNodes = [];
+    let lastLength = -1;
+    let rendered = false;
+    const stableBoundary = text => {
+      let boundary = 0;
+      let index = 0;
+      let inFence = false;
+      while (index < text.length) {
+        const lineEnd = text.indexOf('\n', index);
+        if (lineEnd < 0) break;
+        const line = text.slice(index, lineEnd);
+        if (/^\s*(?:```|~~~)/.test(line)) {
+          inFence = !inFence;
+        } else if (!inFence && /^\s*$/.test(line)) {
+          // Do not split right before a setext heading underline ("---"/"===").
+          const nextEnd = text.indexOf('\n', lineEnd + 1);
+          const next = text.slice(lineEnd + 1, nextEnd < 0 ? text.length : nextEnd);
+          if (!/^\s*(?:-{3,}|={3,})\s*$/.test(next)) boundary = lineEnd + 1;
+        }
+        index = lineEnd + 1;
+      }
+      return boundary;
+    };
+    const appendHtml = html => {
+      if (!html) return [];
+      // innerHTML on a detached container parses without executing scripts.
+      const holder = document.createElement('div');
+      holder.innerHTML = html;
+      const nodes = Array.from(holder.childNodes);
+      for (const node of nodes) target.appendChild(node);
+      return nodes;
+    };
+    return function renderStreamingMarkdown(answer) {
+      const value = String(answer || '');
+      if (rendered && value.length === lastLength) return false;
+      if (rendered && value.length < lastLength) {
+        // A new stream started on the same node: start over.
+        target.textContent = '';
+        stableEnd = 0;
+        tailNodes = [];
+      }
+      rendered = true;
+      lastLength = value.length;
+      const boundary = stableBoundary(value);
+      if (boundary > stableEnd) {
+        const chunk = value.slice(stableEnd, boundary);
+        stableEnd = boundary;
+        appendHtml(renderSummaryMarkdown(chunk));
+      }
+      for (const node of tailNodes) {
+        if (node && node.parentNode === target) target.removeChild(node);
+      }
+      tailNodes = value.length > stableEnd ? appendHtml(renderSummaryMarkdown(value.slice(stableEnd))) : [];
+      return true;
+    };
+  }
+  function resetStreamingMarkdownRenderer(item, target) {
+    if (!item) return null;
+    if (!item._streamRenderer || item._streamRendererTarget !== target) {
+      item._streamRendererTarget = target;
+      item._streamRenderer = createStreamingMarkdownRenderer(target);
+    }
+    return item._streamRenderer;
+  }
+
   function savedAIKey(providerId) {
     const id = providerId || aiConfig.provider || DEFAULT_AI_CONFIG.provider;
     return String((aiConfig.apiKeys && aiConfig.apiKeys[id])
@@ -8068,6 +8244,13 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
         tabMarkWrite({ key, count: 0, time: Date.now() });
       }
       return 0;
+    }
+    const prevRec = sessions[key];
+    // 20s 兜底定时器会反复调本函数：窗口组合没变时 sessions 内容完全一致，
+    // 跳过整对象写盘（也不刷新 time，让 LRU 只反映真实变更）。
+    if (prevRec && prevRec.closed === false && Array.isArray(prevRec.list)
+      && JSON.stringify(prevRec.list) === JSON.stringify(list)) {
+      return list.length;
     }
     sessions[key] = { time: Date.now(), closed: false, list };
     const keys = Object.keys(sessions);
@@ -9093,6 +9276,25 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     }, 20000);
   }
 
+  /**
+   * One capture-phase scroll listener fans out to every scroll-coupled piece
+   * of top-frame UI (window sync, floating controls, OCR/video overlays) so
+   * the page pays for a single registered handler instead of four.
+   */
+  const globalScrollHandlers = [];
+  let globalScrollBound = false;
+  function addGlobalScroll(handler) {
+    if (typeof handler !== 'function' || globalScrollHandlers.includes(handler)) return;
+    globalScrollHandlers.push(handler);
+    if (globalScrollBound) return;
+    globalScrollBound = true;
+    window.addEventListener('scroll', event => {
+      for (let i = 0; i < globalScrollHandlers.length; i += 1) {
+        try { globalScrollHandlers[i](event); } catch (e) { /* keep the rest alive */ }
+      }
+    }, true);
+  }
+
   /* ---- 同步滚动：主窗口滚动 → 其它窗口（rAF 合并 + 比例去重） ---- */
   let syncRAF = 0, lastSyncRatio = -1;
   function flushSyncScroll() {
@@ -9105,10 +9307,10 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     lastSyncRatio = ratio;
     broadcast({ type: 'sync', ratio });
   }
-  window.addEventListener('scroll', () => {
+  addGlobalScroll(() => {
     if (!settings.syncScroll || !windows.length || syncRAF) return;
     syncRAF = requestAnimationFrame(flushSyncScroll);
-  }, true);
+  });
 
   /* ---- 快捷键 ---- */
   window.addEventListener('keydown', event => {
@@ -9189,10 +9391,10 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     cancelShellWarm();
     peekLeave();
   }, true);
-  window.addEventListener('scroll', () => {
+  addGlobalScroll(() => {
     if (launcher.isShowing()) launcher.hide();
     peekHide(true);   // 滚动时小窗的位置会失效，直接收起（等下一轮悬停再出现）
-  }, true);
+  });
   window.addEventListener('blur', () => { launcher.hide(); peekHide(true); });
   window.addEventListener('pagehide', () => { launcher.hide(); peekHide(true); });
 
@@ -10673,6 +10875,30 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
   let ocrBusy = false;
   let ocrPointer = { x: -1, y: -1 };
   let ocrProbeAt = 0;
+  let ocrObserver = null;
+
+  /**
+   * The document-wide mutation observer is only needed while the OCR button is
+   * on screen.  Leaving it connected for the whole page lifetime made every
+   * DOM mutation on every site pay for a callback that immediately returned.
+   */
+  function setOcrObserver(active) {
+    try {
+      if (active) {
+        if (ocrObserver || !window.MutationObserver || !document.documentElement) return;
+        ocrObserver = new window.MutationObserver(() => {
+          if (!ocrButton || ocrButton.style.display === 'none') { setOcrObserver(false); return; }
+          if (!ocrTargetAlive(ocrTarget)) hideOcrButton();
+        });
+        ocrObserver.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
+      } else if (ocrObserver) {
+        try { ocrObserver.disconnect(); } catch (e) { /* ignore */ }
+        ocrObserver = null;
+      }
+    } catch (e) {
+      ocrObserver = null;
+    }
+  }
 
   function ocrConfig() {
     return {
@@ -10957,6 +11183,7 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     button.style.left = Math.round(left) + 'px';
     button.style.top = Math.round(top) + 'px';
     button.style.display = 'inline-flex';
+    setOcrObserver(true);
     return true;
   }
 
@@ -10964,6 +11191,7 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     clearTimeout(ocrHideTimer);
     ocrTarget = null;
     if (ocrButton) ocrButton.style.display = 'none';
+    setOcrObserver(false);
   }
 
   function clearOcrLayer() {
@@ -12079,8 +12307,28 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     }, 400);
   }
 
-  function installImageOcr() {
+  /**
+   * One capture-phase mousemove listener feeds every hover-driven in-page
+   * button (image OCR and the video overlay).  Each feature used to register
+   * its own document listener with its own 120 ms throttle, so every pointer
+   * move ran two callbacks across the whole page.
+   */
+  const globalMouseMoveHandlers = [];
+  let globalMouseMoveBound = false;
+  function addGlobalMouseMove(handler) {
+    if (typeof handler !== 'function' || globalMouseMoveHandlers.includes(handler)) return;
+    globalMouseMoveHandlers.push(handler);
+    if (globalMouseMoveBound) return;
+    globalMouseMoveBound = true;
     document.addEventListener('mousemove', event => {
+      for (let i = 0; i < globalMouseMoveHandlers.length; i += 1) {
+        try { globalMouseMoveHandlers[i](event); } catch (e) { /* keep feeding the rest */ }
+      }
+    }, true);
+  }
+
+  function installImageOcr() {
+    addGlobalMouseMove(event => {
       ocrPointer = { x: event.clientX, y: event.clientY };
       if (!settings.imageOcr) { if (ocrButton && ocrButton.style.display !== 'none') hideOcrButton(); return; }
       const now = Date.now();
@@ -12103,21 +12351,16 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
           hideOcrButton();
         }, 160);
       }
-    }, true);
+    });
     const reflowOcr = () => {
       if (ocrTarget && ocrButton && ocrButton.style.display !== 'none') {
         if (positionOcrButton(ocrTarget)) startOcrWatch();
       }
       if (ocrLayer && ocrLayerData) paintOcrLayer();
     };
-    // Closing a viewer usually removes or hides a subtree: watch for it.
-    try {
-      new MutationObserver(() => {
-        if (!ocrButton || ocrButton.style.display === 'none') return;
-        if (!ocrTargetAlive(ocrTarget)) hideOcrButton();
-      }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
-    } catch (e) { /* ignore */ }
-    window.addEventListener('scroll', reflowOcr, true);
+    // Closing a viewer usually removes or hides a subtree: the mutation
+    // observer behind setOcrObserver() watches for it while the button is up.
+    addGlobalScroll(reflowOcr);
     window.addEventListener('resize', reflowOcr, true);
     document.addEventListener('keydown', event => {
       if (event && event.key === 'Escape' && ocrLayer) clearOcrLayer();
@@ -12126,7 +12369,7 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
 
   function installVideoSummary() {
     let videoAIHoverProbeAt = 0;
-    document.addEventListener('mousemove', event => {
+    addGlobalMouseMove(event => {
       videoAIPointer = { x: event.clientX, y: event.clientY };
       // 按钮已经显示：指针停在按钮或右上角热区里就续命，离开后立刻收起（仅留 120ms 跨隙时间）。
       if (videoAICurrent && videoAIButton && !videoAIButton.hidden) {
@@ -12161,8 +12404,8 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
       if (onOwnUi) return;
       const hovered = videoAtCorner(event.clientX, event.clientY);
       if (hovered) showVideoAI(hovered);
-    }, true);
-    window.addEventListener('scroll', () => { if (videoAICurrent) positionVideoAI(videoAICurrent); }, true);
+    });
+    addGlobalScroll(() => { if (videoAICurrent) positionVideoAI(videoAICurrent); });
     window.addEventListener('resize', () => { if (videoAICurrent) positionVideoAI(videoAICurrent); }, true);
   }
 
@@ -12603,7 +12846,8 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
       const finish = value => { if (settled) return; settled = true; window.removeEventListener('message', onMessage); clearTimeout(timer); resolve(String(value || '')); };
       const onMessage = event => {
         if (event.source !== window || !event.data || event.data.source !== 'LPS_YT_AUDIO_RESULT' || event.data.id !== id || event.data.token !== HOOK_TOKEN) return;
-        finish(event.data.ok ? event.data.url : '');
+        // The token is public (HELLO is broadcast), so the URL is validated too.
+        finish(event.data.ok && isSafeRemoteUrl(event.data.url) ? String(event.data.url) : '');
       };
       const timer = setTimeout(() => finish(''), 4000);
       window.addEventListener('message', onMessage);
@@ -12783,9 +13027,12 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
       const onMessage = event => {
         if (event.source !== window || !event.data || event.data.source !== 'LPS_BILI_SUBTITLE_RESULT' || event.data.id !== id || event.data.token !== HOOK_TOKEN) return;
         finish({
-          subtitles: Array.isArray(event.data.subtitles) ? event.data.subtitles : [],
+          // A page script can forge a reply with the public token: keep only
+          // plain subtitle descriptors whose URL is a safe remote address.
+          subtitles: Array.isArray(event.data.subtitles) ? event.data.subtitles.filter(item => item && typeof item === 'object'
+            && isSafeRemoteUrl(item.subtitle_url || item.url || '')).slice(0, 30) : [],
           text: String(event.data.text || ''),
-          cues: Array.isArray(event.data.cues) ? event.data.cues : []
+          cues: Array.isArray(event.data.cues) ? event.data.cues.slice(0, 20000) : []
         });
       };
       window.addEventListener('message', onMessage);
@@ -12801,7 +13048,7 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
       const finish = url => { if (settled) return; settled = true; window.removeEventListener('message', onMessage); resolve(url || ''); };
       const onMessage = event => {
         if (event.source !== window || !event.data || event.data.source !== 'LPS_BILI_AUDIO_RESULT' || event.data.id !== id || event.data.token !== HOOK_TOKEN) return;
-        finish(event.data.url || '');
+        finish(isSafeRemoteUrl(event.data.url) ? String(event.data.url) : '');
       };
       window.addEventListener('message', onMessage);
       try { window.postMessage({ source: 'LPS_BILI_RESOLVE', id, token: HOOK_TOKEN, url: location.href }, '*'); } catch (e) { finish(''); return; }
@@ -13529,9 +13776,20 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
       }
       const prevTop = scroller ? scroller.scrollTop : 0;
       const stick = scroller ? (prevTop + scroller.clientHeight >= scroller.scrollHeight - 16) : false;
-      out.innerHTML = renderSummaryMarkdown(state.answer); decorateSummaryTimestamps(item, out);
       out.classList.add('markdown');
-      if (typeof showStreamDots === 'function') showStreamDots(item, out);
+      // Render incrementally: stable blocks are appended once, only the short
+      // in-progress tail is rebuilt per tick (was a full O(n²) innerHTML).
+      const streamRenderer = resetStreamingMarkdownRenderer(item, out);
+      if (streamRenderer(state.answer)) {
+        // Timestamp chips walk every block in the answer; throttle them while
+        // streaming and let the done handler decorate the final DOM once.
+        const now = Date.now();
+        if (now - (item._lastStreamDecorateAt || 0) >= 300) {
+          item._lastStreamDecorateAt = now;
+          decorateSummaryTimestamps(item, out);
+        }
+        if (typeof showStreamDots === 'function') showStreamDots(item, out);
+      }
       scrollSummaryPane(item, scroller, stick ? scroller.scrollHeight : prevTop);
       refreshStreamingSummaryToc(item, out);
       if (typeof item._tocSync === 'function') { try { item._tocSync(); } catch (e) { /* ignore */ } }
@@ -13656,13 +13914,11 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
   }
   function saveSummaryLayout() {
     try {
-      if (EXT && EXT.storage && EXT.storage.local) {
-        EXT.storage.local.set({ [SUMMARY_LAYOUT_KEY]: {
-          tabTop: summaryLayoutMemory.tabTop,
-          width: summaryLayoutMemory.width,
-          height: summaryLayoutMemory.height
-        } });
-      }
+      persistLocal(SUMMARY_LAYOUT_KEY, {
+        tabTop: summaryLayoutMemory.tabTop,
+        width: summaryLayoutMemory.width,
+        height: summaryLayoutMemory.height
+      });
     } catch (e) { /* ignore */ }
   }
   readSummaryLayout();
@@ -14026,7 +14282,7 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
       answer: state.answer || '',
       source: candidate && candidate.url ? candidate.url : location.href
     };
-    try { EXT.storage.local.set({ [SIDE_PANEL_KEY]: data }); } catch (e) { /* ignore */ }
+    try { persistLocal(SIDE_PANEL_KEY, data); } catch (e) { /* ignore */ }
   }
 
   function mediaUrlKind(url, fallback) {
@@ -14924,7 +15180,18 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
       };
       const onMessage = event => {
         if (event.source !== window || !event.data || event.data.source !== 'LPS_DOUYIN_DETAIL_RESULT' || event.data.id !== id || event.data.token !== HOOK_TOKEN) return;
-        finish(event.data.ok ? { audio: event.data.audio || [], video: event.data.video || [], title: event.data.title || '', awemeId: event.data.awemeId || '', duration: Number(event.data.duration) || 0 } : null);
+        // The token is only a noise filter (it is broadcast), so hook URLs are
+        // filtered to safe public http(s) addresses before they are fetched.
+        const safeUrls = list => (Array.isArray(list) ? list : [])
+          .filter(item => item && (isStr(item.url) || typeof item === 'string'))
+          .map(item => hookCleanText(item && item.url ? item.url : item, 4096))
+          .filter(item => item.length <= 4096 && isSafeRemoteUrl(item))
+          .slice(0, 12);
+        finish(event.data.ok ? {
+          audio: safeUrls(event.data.audio), video: safeUrls(event.data.video),
+          title: hookCleanText(event.data.title, 200), awemeId: hookCleanText(event.data.awemeId, 40),
+          duration: Math.max(0, Number(event.data.duration) || 0)
+        } : null);
       };
       const timer = setTimeout(() => finish(null), 9000);
       window.addEventListener('message', onMessage);
@@ -17836,6 +18103,180 @@ function requestDouyinMseChunks(blobUrl) {
   let siteHookRequested = false;
   let siteHookListenerInstalled = false;
 
+  /* ---- hook message validation --------------------------------------------
+   * HOOK_TOKEN is broadcast with postMessage(..., '*'), so any page script can
+   * read it: it filters noise, it is not authentication.  Everything a hook
+   * (or a page script impersonating one) sends back is therefore rebuilt from
+   * a whitelist: plain bounded text, numbers, and public http(s) URLs that
+   * belong to the current site or one of its known CDNs.
+   * ---------------------------------------------------------------------- */
+
+  const HOOK_SITE_MEDIA_HOSTS = {
+    bilibili: [/(^|\.)(bilibili\.com|bilivideo\.com|bilivideo\.cn|hdslb\.com|biliapi\.net|biliapi\.com|akamaized\.net|biliimg\.com)$/i],
+    youtube: [/(^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com|googlevideo\.com|googleusercontent\.com|ytimg\.com|ggpht\.com)$/i],
+    douyin: [/(^|\.)(douyin\.com|iesdouyin\.com|douyinvod\.com|douyincdn\.com|byteicdn\.com|douyinpic\.com|zjcdn\.com|snssdk\.com|pstatp\.com|byteimg\.com|bytecdn\.cn)$/i],
+    kuaishou: [/(^|\.)(kuaishou\.com|gifshow\.com|chenzhongtech\.com|kwaicdn\.com|kwimgs\.com|yximgs\.com|kspkg\.com)$/i],
+    xiaohongshu: [/(^|\.)(xiaohongshu\.com|xhscdn\.com)$/i],
+    xigua: [/(^|\.)(ixigua\.com|xiguavideo\.cn|ixiguavideo\.com|byteimg\.com|byteicdn\.com|bytecdn\.cn|snssdk\.com|zjcdn\.com|pstatp\.com)$/i],
+    tiktok: [/(^|\.)(tiktok\.com|tiktokcdn\.com|tiktokcdn-us\.com|tiktokv\.com|muscdn\.com|ibytedtos\.com|byteoversea\.com|byteicdn\.com)$/i],
+    instagram: [/(^|\.)(instagram\.com|cdninstagram\.com|fbcdn\.net)$/i],
+    twitter: [/(^|\.)(twitter\.com|x\.com|twimg\.com|t\.co)$/i],
+    facebook: [/(^|\.)(facebook\.com|fb\.watch|fbcdn\.net)$/i]
+  };
+
+  function hookSiteKeyFromLocation() {
+    const host = String(location.hostname || '').toLowerCase();
+    const rules = [
+      ['bilibili', /(^|\.)bilibili\.com$/],
+      ['youtube', /(^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com)$/],
+      ['douyin', /(^|\.)(douyin\.com|iesdouyin\.com)$/],
+      ['kuaishou', /(^|\.)(kuaishou\.com|gifshow\.com|chenzhongtech\.com)$/],
+      ['xiaohongshu', /(^|\.)xiaohongshu\.com$/],
+      ['xigua', /(^|\.)(ixigua\.com|xiguavideo\.cn)$/],
+      ['tiktok', /(^|\.)tiktok\.com$/],
+      ['instagram', /(^|\.)instagram\.com$/],
+      ['twitter', /(^|\.)(twitter\.com|x\.com)$/],
+      ['facebook', /(^|\.)(facebook\.com|fb\.watch)$/]
+    ];
+    for (const [site, pattern] of rules) {
+      if (pattern.test(host)) return site;
+    }
+    return 'generic';
+  }
+
+  function hookCleanText(value, max) {
+    return String(value == null ? '' : value).replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, max || 200);
+  }
+
+  function isAllowedHookMediaUrl(value, site) {
+    const url = hookCleanText(value, 4096);
+    if (!url || !isSafeRemoteUrl(url)) return false;
+    const rules = HOOK_SITE_MEDIA_HOSTS[site];
+    if (!rules) return true;
+    try {
+      const host = String(new window.URL(url, location.href).hostname || '').toLowerCase();
+      return rules.some(pattern => pattern.test(host));
+    } catch (e) { return false; }
+  }
+
+  function sanitizeHookSource(raw, site) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const urls = [];
+    const add = value => {
+      const url = hookCleanText(value, 4096);
+      if (url && isAllowedHookMediaUrl(url, site) && urls.indexOf(url) < 0 && urls.length < 8) urls.push(url);
+    };
+    add(raw.url);
+    if (Array.isArray(raw.urls)) raw.urls.slice(0, 8).forEach(add);
+    if (!urls.length) return null;
+    const out = { url: urls[0] };
+    if (raw.urls !== undefined) out.urls = urls;
+    if (raw.type !== undefined) {
+      const type = hookCleanText(raw.type, 12).toLowerCase();
+      if (/^[a-z][a-z0-9_-]*$/.test(type)) out.type = type;
+    }
+    if (raw.variantUrl !== undefined && isAllowedHookMediaUrl(raw.variantUrl, site)) out.variantUrl = hookCleanText(raw.variantUrl, 4096);
+    if (raw.referer !== undefined && /^https?:\/\//i.test(hookCleanText(raw.referer, 1024))) out.referer = hookCleanText(raw.referer, 1024);
+    if (typeof raw.parallel === 'boolean') out.parallel = raw.parallel;
+    return out;
+  }
+
+  function sanitizeHookOption(raw, site, index) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const kind = raw.kind === 'audio' ? 'audio' : (raw.kind === 'video' ? 'video' : '');
+    if (!kind) return null;
+    const video = sanitizeHookSource(raw.video, site);
+    const audio = sanitizeHookSource(raw.audio, site);
+    if (kind === 'video' ? !video : !(audio || video)) return null;
+    const ext = hookCleanText(raw.ext, 8).toLowerCase();
+    const option = {
+      id: hookCleanText(raw.id, 80) || ('opt-' + index),
+      kind,
+      label: hookCleanText(raw.label, 120),
+      ext: /^[a-z0-9]{1,8}$/.test(ext) ? ext : '',
+      codec: hookCleanText(raw.codec, 24),
+      height: Math.max(0, Math.round(Number(raw.height) || 0)),
+      width: Math.max(0, Math.round(Number(raw.width) || 0)),
+      bandwidth: Math.max(0, Math.round(Number(raw.bandwidth) || 0)),
+      merge: raw.merge !== false,
+      role: hookCleanText(raw.role, 16),
+      orientation: hookCleanText(raw.orientation, 16),
+      title: hookCleanText(raw.title, 200)
+    };
+    if (video) option.video = video;
+    if (audio) option.audio = audio;
+    return option;
+  }
+
+  function sanitizeHookDescriptor(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const site = hookSiteKeyFromLocation();
+    const descriptor = {
+      ok: !!raw.ok,
+      site,
+      pageUrl: location.href,
+      title: hookCleanText(raw.title, 300),
+      author: hookCleanText(raw.author, 120),
+      error: hookCleanText(raw.error, 300),
+      duration: Math.max(0, Number(raw.duration) || 0),
+      partIndex: Math.max(0, Math.floor(Number(raw.partIndex) || 0)),
+      cover: isAllowedHookMediaUrl(raw.cover, site) ? hookCleanText(raw.cover, 4096) : '',
+      defaultOption: hookCleanText(raw.defaultOption, 80),
+      options: [],
+      subtitles: [],
+      danmaku: null,
+      parts: []
+    };
+    if (Array.isArray(raw.options)) {
+      raw.options.slice(0, 60).forEach((item, index) => {
+        const option = sanitizeHookOption(item, site, index);
+        if (option) descriptor.options.push(option);
+      });
+    }
+    if (Array.isArray(raw.subtitles)) {
+      raw.subtitles.slice(0, 30).forEach(item => {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) return;
+        if (!isAllowedHookMediaUrl(item.url, site)) return;
+        const ext = hookCleanText(item.ext, 8).toLowerCase();
+        descriptor.subtitles.push({
+          lang: hookCleanText(item.lang, 24),
+          label: hookCleanText(item.label, 120) || '字幕',
+          url: hookCleanText(item.url, 4096),
+          ext: /^[a-z0-9]{1,8}$/.test(ext) ? ext : '',
+          kind: hookCleanText(item.kind, 24)
+        });
+      });
+    }
+    if (raw.danmaku && typeof raw.danmaku === 'object' && !Array.isArray(raw.danmaku) && isAllowedHookMediaUrl(raw.danmaku.url, site)) {
+      descriptor.danmaku = {
+        url: hookCleanText(raw.danmaku.url, 4096),
+        ext: 'xml',
+        label: hookCleanText(raw.danmaku.label, 40) || '弹幕 XML'
+      };
+    }
+    if (Array.isArray(raw.parts)) {
+      raw.parts.slice(0, 200).forEach((part, index) => {
+        if (!part || typeof part !== 'object' || Array.isArray(part)) return;
+        descriptor.parts.push({
+          index: Math.max(1, Math.round(Number(part.index) || (index + 1))),
+          title: hookCleanText(part.title, 120),
+          duration: Math.max(0, Number(part.duration) || 0),
+          videoId: hookCleanText(part.videoId, 64),
+          cid: hookCleanText(part.cid, 40)
+        });
+      });
+    }
+    ['collectionTitle', 'collectionKey', 'collectionKind'].forEach(field => {
+      if (raw[field] === undefined) return;
+      const value = hookCleanText(raw[field], field === 'collectionTitle' ? 120 : 160);
+      if (value) descriptor[field] = value;
+    });
+    if (!descriptor.defaultOption || !descriptor.options.some(option => option.id === descriptor.defaultOption)) {
+      descriptor.defaultOption = descriptor.options[0] ? descriptor.options[0].id : '';
+    }
+    return descriptor;
+  }
+
   function installSiteHookListener() {
     if (siteHookListenerInstalled) return;
     siteHookListenerInstalled = true;
@@ -17851,7 +18292,9 @@ function requestDouyinMseChunks(blobUrl) {
       if (data.token !== pending.token) return;
       siteExtractPending.delete(id);
       clearTimeout(pending.timer);
-      pending.resolve(data.descriptor || null);
+      // A page script that read HOOK_TOKEN can forge a reply with the right
+      // token, so the descriptor is rebuilt from scratch instead of trusted.
+      pending.resolve(sanitizeHookDescriptor(data.descriptor));
     });
   }
 
@@ -18795,9 +19238,94 @@ function requestDouyinMseChunks(blobUrl) {
   }
 
   const SUMMARY_HISTORY_KEY = STORE + '_SUMMARY_HISTORY';
+  /* 总结历史分片存储：id 索引放 SUMMARY_HISTORY_KEY，每条回答各自一个键
+     （SUMMARY_HISTORY_KEY + '_E_' + id）。旧版把 40 条 × 最多 60k 字符的回答
+     塞在同一个数组里，每保存一条都要整包重写；分片后一次只写新记录 + 轻量 id
+     索引，被挤出去/被删除的记录连同分片键一起清掉，不会留下孤儿数据。
+     旧格式（数组里直接是记录对象）在首次访问时就地迁移，调用方看到的仍然是
+     「按时间倒序排列的记录数组」。 */
+  const SUMMARY_HISTORY_MAX = 40;
+  const SUMMARY_HISTORY_LIMIT = 60000;
+  const SUMMARY_HISTORY_ENTRY_PREFIX = SUMMARY_HISTORY_KEY + '_E_';
+  let summaryHistoryMigrated = false;
+
+  function summaryHistoryRawValue() {
+    try { return HAS.extStore ? extCache[SUMMARY_HISTORY_KEY] : GM_getValue(SUMMARY_HISTORY_KEY, null); } catch (e) { return null; }
+  }
+  function summaryHistoryIds() {
+    const raw = summaryHistoryRawValue();
+    if (!Array.isArray(raw)) return [];
+    const ids = [];
+    for (let i = 0; i < raw.length; i += 1) if (typeof raw[i] === 'string' && raw[i]) ids.push(raw[i]);
+    return ids;
+  }
+  function summaryHistoryEntry(id) {
+    const key = SUMMARY_HISTORY_ENTRY_PREFIX + id;
+    let value = null;
+    try { value = HAS.extStore ? extCache[key] : GM_getValue(key, null); } catch (e) { value = null; }
+    return isObj(value) ? value : null;
+  }
+  function removeSummaryHistoryEntry(id) {
+    const key = SUMMARY_HISTORY_ENTRY_PREFIX + id;
+    if (HAS.extStore) {
+      delete extCache[key];
+      try {
+        if (EXT && EXT.storage && EXT.storage.local && typeof EXT.storage.local.remove === 'function') {
+          EXT.storage.local.remove(key, () => { try { void EXT.runtime.lastError; } catch (e) { /* ignore */ } });
+        }
+      } catch (e) { /* ignore */ }
+    } else {
+      try { if (typeof GM_deleteValue === 'function') GM_deleteValue(key); } catch (e) { /* ignore */ }
+    }
+  }
+  function migrateSummaryHistory() {
+    if (summaryHistoryMigrated) return;
+    const raw = summaryHistoryRawValue();
+    if (!Array.isArray(raw)) return;   // 扩展环境存储异步就绪，还没加载到就下次再试
+    summaryHistoryMigrated = true;
+    let legacy = false;
+    for (let i = 0; i < raw.length; i += 1) {
+      if (raw[i] && typeof raw[i] === 'object') { legacy = true; break; }
+    }
+    if (!legacy) return;
+    const payload = {};
+    const ids = [];
+    const seen = Object.create(null);
+    for (let i = 0; i < raw.length && ids.length < SUMMARY_HISTORY_MAX; i += 1) {
+      const rec = raw[i];
+      if (!isObj(rec)) continue;
+      let id = String(rec.id || '');
+      if (!id) { id = 'sum-legacy-' + i; rec.id = id; }
+      if (seen[id]) continue;
+      seen[id] = 1;
+      ids.push(id);
+      payload[SUMMARY_HISTORY_ENTRY_PREFIX + id] = rec;
+    }
+    payload[SUMMARY_HISTORY_KEY] = ids;
+    const keys = Object.keys(payload);
+    if (HAS.extStore) {
+      for (let i = 0; i < keys.length; i += 1) extCache[keys[i]] = payload[keys[i]];
+      persistLocalMap(payload);
+    } else {
+      for (let i = 0; i < keys.length; i += 1) { try { GM_setValue(keys[i], payload[keys[i]]); } catch (e) { /* ignore */ } }
+    }
+  }
   function summaryHistoryList() {
-    const value = readStore(SUMMARY_HISTORY_KEY, []);
-    return Array.isArray(value) ? value : [];
+    migrateSummaryHistory();
+    const ids = summaryHistoryIds();
+    const list = [];
+    for (let i = 0; i < ids.length; i += 1) {
+      const record = summaryHistoryEntry(ids[i]);
+      if (record) list.push(record);
+    }
+    return list;
+  }
+  function deleteSummaryHistoryRecord(id) {
+    migrateSummaryHistory();
+    const target = String(id || '');
+    if (!target) return;
+    writeStore(SUMMARY_HISTORY_KEY, summaryHistoryIds().filter(item => item !== target));
+    removeSummaryHistoryEntry(target);
   }
 
   function summaryTextForHistory(item) {
@@ -18808,6 +19336,9 @@ function requestDouyinMseChunks(blobUrl) {
   function saveSummaryHistory(item) {
     const answer = summaryTextForHistory(item);
     if (!item || answer.length < 20) return;
+    // 扩展环境存储异步就绪：未就绪时读到的历史为空，直接写会把旧记录冲掉，推迟到就绪后重试
+    if (!extReady) { whenStoreReady(() => { try { saveSummaryHistory(item); } catch (e) { /* ignore */ } }); return; }
+    migrateSummaryHistory();
     const type = item.videoState ? 'video' : (item.mediaState ? 'media' : 'page');
     const url = currentPageUrl(item) || item.originalUrl || location.href;
     const record = {
@@ -18816,11 +19347,26 @@ function requestDouyinMseChunks(blobUrl) {
       title: String(item.title || item.fallbackTitle || document.title || '总结'),
       url: url,
       date: new Date().toISOString(),
-      answer: sanitizeSummaryAnswerText(answer).slice(0, 60000)
+      answer: sanitizeSummaryAnswerText(answer).slice(0, SUMMARY_HISTORY_LIMIT)
     };
-    const list = summaryHistoryList().filter(entry => !(entry && entry.url === record.url && entry.answer === record.answer));
-    list.unshift(record);
-    writeStore(SUMMARY_HISTORY_KEY, list.slice(0, 40));
+    const prev = summaryHistoryList();
+    const kept = [record];
+    for (let i = 0; i < prev.length && kept.length < SUMMARY_HISTORY_MAX; i += 1) {
+      const entry = prev[i];
+      if (!entry || !entry.id) continue;
+      if (entry.url === record.url && entry.answer === record.answer) continue;
+      kept.push(entry);
+    }
+    const keepIds = Object.create(null);
+    for (let i = 0; i < kept.length; i += 1) keepIds[kept[i].id] = 1;
+    // 先写新记录的分片键（体积只跟这一条回答有关），再写轻量 id 索引
+    writeStore(SUMMARY_HISTORY_ENTRY_PREFIX + record.id, record);
+    writeStore(SUMMARY_HISTORY_KEY, kept.map(entry => entry.id));
+    // 被挤出去的旧记录：连同分片键一起删掉，避免孤儿数据越积越多
+    for (let i = 0; i < prev.length; i += 1) {
+      const old = prev[i];
+      if (old && old.id && !keepIds[old.id]) removeSummaryHistoryEntry(old.id);
+    }
   }
 
   function summaryMarkdownDocument(record) {
@@ -18848,6 +19394,7 @@ function requestDouyinMseChunks(blobUrl) {
       window.__LPS_SL_DEPS__ = {
         el, panelFrame, openWindow, downloadBlob, clampDownloadName, toastStandalone,
         summaryMarkdownDocument, summaryHistoryList, writeStore, SUMMARY_HISTORY_KEY,
+        deleteSummaryRecord: deleteSummaryHistoryRecord,
         markdownToHtml, T, settings, EXT, exportSummaryLongImageRecord
       };
     } catch (e) { /* ignore */ }
@@ -19025,6 +19572,39 @@ function requestDouyinMseChunks(blobUrl) {
     return bar;
   }
 
+  /* A download job lives in the service worker; if the worker dies or the tab
+     is discarded, no further events arrive and the queue slot would be held
+     forever.  These watchdogs fail the stuck task and free the slot. */
+  const DOWNLOAD_LAUNCH_TIMEOUT = 10000;
+  const DOWNLOAD_STALL_TIMEOUT = 10 * 60 * 1000;
+  function clearDownloadWatchdog(entry, field) {
+    if (!entry) return;
+    const key = field || 'watchdog';
+    if (entry[key]) { clearTimeout(entry[key]); entry[key] = 0; }
+  }
+  function armDownloadWatchdog(entry, jobId) {
+    if (!entry) return;
+    clearDownloadWatchdog(entry, 'watchdog');
+    entry.watchdog = setTimeout(() => {
+      entry.watchdog = 0;
+      if (downloadJobEntries.get(jobId) !== entry) return;
+      downloadJobEntries.delete(jobId);
+      pickerSaveHandles.delete(jobId);
+      const record = findDownloadRecord(jobId);
+      if (record) {
+        record.state = 'failed';
+        record.error = '下载超时：长时间未收到后台进度';
+        record.label = record.error;
+        refreshDownloadCenter();
+      }
+      try { toast(entry.item, '下载超时：长时间未收到后台进度，请重试'); } catch (e) { /* ignore */ }
+      if (entry.ui) {
+        try { entry.ui.setBusy(false); entry.ui.setDone(false); } catch (e) { /* ignore */ }
+      }
+      if (entry.resolve) entry.resolve({ ok: false, reason: 'stalled' });
+    }, DOWNLOAD_STALL_TIMEOUT);
+  }
+
   function ensureDownloadEventListener() {
     if (downloadEventListenerInstalled) return;
     downloadEventListenerInstalled = true;
@@ -19040,6 +19620,7 @@ function requestDouyinMseChunks(blobUrl) {
           }
           return false;
         }
+        armDownloadWatchdog(entry, eventJobId);
         const ui = entry.ui;
         const alive = ui && ui.card && ui.card.isConnected;
         if (message.event === 'ready') {
@@ -19054,6 +19635,7 @@ function requestDouyinMseChunks(blobUrl) {
           if (centerRecord) { centerRecord.state = 'running'; centerRecord.label = message.label || '准备中'; refreshDownloadCenter(); }
           if (alive) { ui.setBusy(true); ui.setProgress(2, message.label || '准备中'); }
         } else if (message.event === 'done') {
+          clearDownloadWatchdog(entry);
           downloadJobEntries.delete(eventJobId);
           pickerSaveHandles.delete(eventJobId);
           const names = (message.files || []).map(file => file && file.name).filter(Boolean);
@@ -19073,6 +19655,7 @@ function requestDouyinMseChunks(blobUrl) {
           toast(entry.item, '下载完成' + (names.length ? '：' + names[0] : '') + (message.note ? ' · ' + message.note : ''));
           if (entry.resolve) entry.resolve({ ok: true, files: names });
         } else if (message.event === 'error' || message.event === 'cancelled') {
+          clearDownloadWatchdog(entry);
           downloadJobEntries.delete(eventJobId);
           pickerSaveHandles.delete(eventJobId);
           if (centerRecord) {
@@ -19166,7 +19749,13 @@ function requestDouyinMseChunks(blobUrl) {
     const item = task.item;
     const job = task.job;
     const ui = task.ui;
+    let settled = false;
+    let launchTimer = 0;
+    let replyArrived = false;
     const finish = result => {
+      if (settled) return;
+      settled = true;
+      if (launchTimer) { clearTimeout(launchTimer); launchTimer = 0; }
       activeDownloadCount = Math.max(0, activeDownloadCount - 1);
       try { task.resolve(result); } catch (e) { /* ignore */ }
       pumpDownloadQueue();
@@ -19182,8 +19771,22 @@ function requestDouyinMseChunks(blobUrl) {
     try {
       const request = { namespace: 'LPS_EXT', type: 'ldp:downloadJob', job, pageUrl: task.pageUrl || location.href };
       if (task.meta) request.meta = task.meta;
+      // If the service worker was asleep/restarting, the initial reply may
+      // never arrive; release the queue slot instead of stalling forever.
+      launchTimer = setTimeout(() => {
+        launchTimer = 0;
+        if (replyArrived || settled) return;
+        replyArrived = true;
+        toast(item, '下载启动超时：后台未响应，请重试');
+        if (task.record) { task.record.state = 'failed'; task.record.error = '启动超时'; task.record.label = '启动超时'; }
+        refreshDownloadCenter();
+        finish({ ok: false, reason: 'launch-timeout' });
+      }, DOWNLOAD_LAUNCH_TIMEOUT);
       EXT.runtime.sendMessage(request, reply => {
         try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+        if (replyArrived || settled) return;
+        replyArrived = true;
+        if (launchTimer) { clearTimeout(launchTimer); launchTimer = 0; }
         if (!reply || !reply.ok) {
           toast(item, '下载启动失败：' + String((reply && (reply.detail || reply.reason)) || '未知原因'));
           if (task.record) { task.record.state = 'failed'; task.record.error = '启动失败'; }
@@ -19191,7 +19794,9 @@ function requestDouyinMseChunks(blobUrl) {
           finish({ ok: false, reason: reply && reply.reason });
           return;
         }
-        downloadJobEntries.set(String(reply.jobId), { item, ui, resolve: finish, fileName: String(task.fileName || '') });
+        const entry = { item, ui, resolve: finish, fileName: String(task.fileName || '') };
+        downloadJobEntries.set(String(reply.jobId), entry);
+        armDownloadWatchdog(entry, String(reply.jobId));
         if (task.folderHandle) pickerSaveHandles.set(String(reply.jobId), task.folderHandle);
         const record = task.record;
         if (record) {
@@ -21043,7 +21648,9 @@ function requestDouyinMseChunks(blobUrl) {
       dots.innerHTML = '<i>.</i><i>.</i><i>.</i>';
       if (item.ui) item.ui.streamDots = dots;
     }
-    if (dots.parentNode !== out) out.appendChild(dots);
+    // Always keep the dots as the last child: incremental streaming appends
+    // fresh tail nodes after existing content.
+    if (dots.parentNode !== out || dots !== out.lastChild) out.appendChild(dots);
     dots.hidden = false;
   }
 
@@ -21164,8 +21771,18 @@ function requestDouyinMseChunks(blobUrl) {
       const prevTop = scroller ? scroller.scrollTop : 0;
       const stick = scroller ? (prevTop + scroller.clientHeight >= scroller.scrollHeight - 16) : false;
       target.classList.add('markdown');
-      target.innerHTML = renderSummaryMarkdown(answer);
-      decorateSummaryTimestamps(item, target);
+      // Incremental streaming render: stable markdown blocks are appended once
+      // and only the short in-progress tail is rebuilt on each tick.
+      const streamRenderer = resetStreamingMarkdownRenderer(item, target);
+      if (streamRenderer(answer)) {
+        // Timestamp chips and the outline scan the DOM; throttle chips to a
+        // modest cadence while streaming (the done handler decorates once).
+        const now = Date.now();
+        if (now - (item._lastStreamDecorateAt || 0) >= 300) {
+          item._lastStreamDecorateAt = now;
+          decorateSummaryTimestamps(item, target);
+        }
+      }
       showStreamDots(item, target);
       scrollSummaryPane(item, scroller, stick ? scroller.scrollHeight : prevTop);
       // The media/audio panel used to build the outline only when the stream

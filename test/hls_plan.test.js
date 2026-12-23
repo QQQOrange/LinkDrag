@@ -103,3 +103,43 @@ test('rejects non-playlist input', () => {
   assert.equal(hls.plan('<html>nope</html>', 'https://a.test/').ok, false);
   assert.equal(hls.plan('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1', 'https://a.test/x.m3u8').ok, false);
 });
+
+test('each segment keeps its own EXT-X-MAP and discontinuity flag', () => {
+  const playlist = `#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:4
+#EXT-X-MAP:URI="init-main.mp4"
+#EXTINF:4.0,
+seg1.m4s
+#EXT-X-DISCONTINUITY
+#EXT-X-MAP:URI="init-ad.mp4"
+#EXTINF:4.0,
+ad1.m4s
+#EXT-X-DISCONTINUITY
+#EXT-X-MAP:URI="init-main.mp4"
+#EXTINF:4.0,
+seg2.m4s
+#EXT-X-ENDLIST
+`;
+  const planned = hls.plan(playlist, 'https://cdn.example.com/v/index.m3u8');
+  assert.equal(planned.ok, true);
+  assert.equal(planned.segments.length, 3);
+  assert.equal(planned.segments[0].map.url, 'https://cdn.example.com/v/init-main.mp4');
+  assert.equal(planned.segments[0].discontinuity, false);
+  assert.equal(planned.segments[1].map.url, 'https://cdn.example.com/v/init-ad.mp4');
+  assert.equal(planned.segments[1].discontinuity, true);
+  assert.equal(planned.segments[2].map.url, 'https://cdn.example.com/v/init-main.mp4');
+  assert.equal(planned.segments[2].discontinuity, true);
+});
+
+test('EXT-X-MAP without a URI is rejected instead of silently dropped', () => {
+  const playlist = `#EXTM3U
+#EXT-X-MAP:
+#EXTINF:4,
+seg1.m4s
+#EXT-X-ENDLIST
+`;
+  const planned = hls.plan(playlist, 'https://cdn.example.com/v/index.m3u8');
+  assert.equal(planned.ok, false);
+  assert.equal(planned.reason, 'invalid-map');
+});

@@ -80,7 +80,12 @@ test('long-image text goes through the stripping pass', () => {
 
 test('the outline is published while the answer is still streaming', () => {
   // The media/audio panel used to build the outline only when the stream ended.
-  assert.match(source, /target\.innerHTML = renderSummaryMarkdown\(answer\);[\s\S]{0,400}refreshStreamingSummaryToc\(item, target\);/);
+  // The stream now renders incrementally (stable blocks are appended once and
+  // only the in-progress tail is rebuilt), and the outline is refreshed on the
+  // same tick instead of waiting for the final full render.
+  assert.match(source, /resetStreamingMarkdownRenderer\(item, target\);[\s\S]{0,1400}refreshStreamingSummaryToc\(item, target\);/);
+  assert.doesNotMatch(source, /target\.innerHTML = renderSummaryMarkdown\(answer\);/);
+  assert.match(source, /function createStreamingMarkdownRenderer\(target\)/);
   // Two headings are what the outline needs; below that there is nothing to show.
   assert.match(source, /if \(count < TOC_MIN_HEADINGS\) return;/);
   // A rebuilt panel with the same heading count still needs a fresh outline.

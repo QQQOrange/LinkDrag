@@ -199,11 +199,12 @@
       return;
     }
     if (event.data.source !== 'LPS_BILI_RESOLVE' && event.data.source !== 'LPS_BILI_SUBTITLE' && event.data.source !== 'LPS_YT_SUBTITLE' && event.data.source !== 'LPS_YT_AUDIO' && event.data.source !== 'LPS_YT_TRANSCRIPT') return;
-    if (typeof event.data.token === 'string' && event.data.token) hookToken = event.data.token;
     var requestId = event.data.id || '';
-    // Every reply echoes the request token (and captured-media pushes reuse the
-    // session token from HELLO) so the content script drops forged messages.
-    var requestToken = typeof event.data.token === 'string' && event.data.token ? event.data.token : hookToken;
+    // Every reply echoes the session token learned from HELLO (falling back to
+    // the request token for late-loaded hooks) so the content script drops
+    // forged messages.  Requests never overwrite the session token: the HELLO
+    // broadcast is public, so a page script could otherwise poison it.
+    var requestToken = hookToken || (typeof event.data.token === 'string' ? event.data.token : '');
     function reply(url, detail) {
       try { window.postMessage({ source: 'LPS_BILI_AUDIO_RESULT', id: requestId, token: requestToken, url: url || '', detail: detail || '' }, '*'); } catch (e) { /* ignore */ }
     }

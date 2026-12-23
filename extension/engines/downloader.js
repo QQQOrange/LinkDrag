@@ -51,11 +51,41 @@
   }
 
   function concatBytes(parts) {
+    if (!parts || !parts.length) return new Uint8Array(0);
+    // A single part is already contiguous: copying it again only doubled peak
+    // memory for the most common case (a plain file fetched into one buffer).
+    if (parts.length === 1) return parts[0];
     let total = 0;
     for (const part of parts) total += part.byteLength;
     const merged = new Uint8Array(total);
     let offset = 0;
     for (const part of parts) {
+      merged.set(part, offset);
+      offset += part.byteLength;
+    }
+    return merged;
+  }
+
+  /**
+   * Concatenate parts while dropping references as they are copied, so the
+   * source segments of a large HLS/DASH stream can be collected while the
+   * merged buffer is being filled instead of staying alive until return.
+   */
+  function concatAndRelease(parts) {
+    if (!parts || !parts.length) return new Uint8Array(0);
+    if (parts.length === 1) {
+      const only = parts[0];
+      parts[0] = null;
+      return only;
+    }
+    let total = 0;
+    for (const part of parts) total += part ? part.byteLength : 0;
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (let index = 0; index < parts.length; index += 1) {
+      const part = parts[index];
+      parts[index] = null;
+      if (!part) continue;
       merged.set(part, offset);
       offset += part.byteLength;
     }
@@ -240,6 +270,10 @@
     const buffers = new Array(ranges.length);
     let received = 0;
     let nextRange = 0;
+    // Once a server ignores Range and answers 200 with the whole body, any
+    // other in-flight range responses must be ignored: appending them to the
+    // full-file parts would corrupt the output.
+    let wholeFile = false;
     const report = () => {
       if (settings.onProgress) settings.onProgress(received, total, settings.info);
     };
@@ -255,27 +289,35 @@
           attempts: 3,
           timeout: settings.timeout || REQUEST_TIMEOUT
         });
+        if (wholeFile) return;
         if (result.empty) { buffers[index] = new Uint8Array(0); continue; }
         const response = result.response;
         if (response.status === 200) {
           // Range ignored: this response is the whole file; use it as-is.
+          if (wholeFile) return;
+          wholeFile = true;
+          nextRange = ranges.length;
           const whole = await readResponse(env, response, null);
           buffers.length = 0;
-          buffers.push(concatBytes(whole.parts));
+          for (const part of whole.parts) buffers.push(part);
           received = whole.received;
-          nextRange = ranges.length;
           report();
           return;
         }
         const buffer = bytesOf(await response.arrayBuffer());
+        if (wholeFile) return;
         buffers[index] = buffer;
         received += buffer.byteLength;
         report();
       }
     };
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
-    const merged = concatBytes(buffers.filter(Boolean));
-    return { parts: [merged], received: merged.byteLength, total: Math.max(total, merged.byteLength), contentType: '' };
+    const parts = buffers.filter(Boolean);
+    let receivedBytes = 0;
+    for (const part of parts) receivedBytes += part.byteLength;
+    // Keep the chunk list: the caller performs the single merge (if any), so
+    // this function no longer copies every chunk into one buffer first.
+    return { parts, received: receivedBytes, total: Math.max(total, receivedBytes), contentType: '' };
   }
 
   async function textFrom(env, url, options) {
@@ -385,13 +427,39 @@
       return bytes;
     };
 
-    // Initialisation map (fMP4) first, once.
-    let initBytes = new Uint8Array(0);
-    const firstMap = segments[0] && segments[0].map;
-    if (firstMap && firstMap.url) {
-      const range = firstMap.range ? (firstMap.range.start + '-' + firstMap.range.end) : '';
-      const data = await fetchBytes(env, firstMap.url, { headers: sourceHeaders(source, firstMap.url), range });
-      initBytes = concatBytes(data.parts);
+    // Initialisation sections (fMP4): a playlist may switch EXT-X-MAP
+    // mid-stream (ad breaks, codec changes).  Each distinct map is fetched
+    // once and inserted before the first segment that uses it.
+    const mapKeyOf = map => {
+      if (!map || !map.url) return '';
+      return map.url + '|' + (map.range ? (map.range.start + '-' + map.range.end) : '');
+    };
+    const mapBytes = new Map();
+    const loadMap = map => {
+      const key = mapKeyOf(map);
+      if (!key) return Promise.resolve(new Uint8Array(0));
+      if (mapBytes.has(key)) return mapBytes.get(key);
+      const pending = (async () => {
+        const range = map.range ? (map.range.start + '-' + map.range.end) : '';
+        const data = await fetchBytes(env, map.url, { headers: sourceHeaders(source, map.url), range });
+        return concatBytes(data.parts);
+      })();
+      mapBytes.set(key, pending);
+      return pending;
+    };
+    const uniqueMaps = [];
+    const seenMapKeys = new Set();
+    for (const segment of segments) {
+      const key = mapKeyOf(segment.map);
+      if (!key || seenMapKeys.has(key)) continue;
+      seenMapKeys.add(key);
+      uniqueMaps.push(segment.map);
+    }
+    let hasInit = false;
+    if (uniqueMaps.length) {
+      checkCancelled(env);
+      const loaded = await Promise.all(uniqueMaps.map(loadMap));
+      hasInit = loaded.some(bytes => bytes && bytes.byteLength > 0);
     }
 
     const buffers = new Array(segments.length);
@@ -433,8 +501,20 @@
       }
     };
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
-    const media = concatBytes((initBytes.byteLength ? [initBytes] : []).concat(buffers.filter(Boolean)));
-    const isTs = isTsSegment(segments[0].url) || (!initBytes.byteLength && looksLikeTs(media));
+    const parts = [];
+    let activeMapKey = '';
+    for (let index = 0; index < segments.length; index++) {
+      const key = mapKeyOf(segments[index].map);
+      if (key && key !== activeMapKey) {
+        const initBytes = await mapBytes.get(key);
+        if (initBytes && initBytes.byteLength) parts.push(initBytes);
+        activeMapKey = key;
+      }
+      if (buffers[index]) parts.push(buffers[index]);
+    }
+    const media = concatAndRelease(parts);
+    buffers.length = 0;
+    const isTs = isTsSegment(segments[0].url) || (!hasInit && looksLikeTs(media));
     let audioBytes = null;
     if (audioPlanUrl) {
       try {
@@ -447,7 +527,7 @@
         audioBytes = null;
       }
     }
-    return { media, audio: audioBytes, isTs, isFmp4: Boolean(initBytes.byteLength), segments: segments.length, duration: planResult.duration };
+    return { media, audio: audioBytes, isTs, isFmp4: hasInit, segments: segments.length, duration: planResult.duration };
   }
 
   function looksLikeTs(bytes) {
@@ -482,7 +562,7 @@
       parts.push(concatBytes(data.parts));
       completed += 1;
       report();
-      return concatBytes(parts);
+      return concatAndRelease(parts);
     }
     let next = 0;
     const buffers = new Array(stream.segments.length);
@@ -503,7 +583,9 @@
     };
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
     for (const buffer of buffers) if (buffer) parts.push(buffer);
-    return concatBytes(parts);
+    const mergedStream = concatAndRelease(parts);
+    buffers.length = 0;
+    return mergedStream;
   }
 
   async function downloadDash(env, manifestUrl, source, options) {
@@ -574,7 +656,6 @@
     } catch (e) {
       // Remuxing is best-effort: the raw stream is still saved below.
     }
-    void container;
     return null;
   }
 
@@ -712,10 +793,13 @@
             },
             info: { label }
           }));
+        const parts = data.parts;
+        const merged = concatBytes(parts);
+        parts.length = 0;
         return {
-          media: concatBytes(data.parts),
+          media: merged,
           audio: null,
-          isTs: /mpegts|mp2t/i.test(data.contentType || '') || looksLikeTs(concatBytes(data.parts)),
+          isTs: /mpegts|mp2t/i.test(data.contentType || '') || looksLikeTs(merged),
           isFmp4: false,
           contentType: data.contentType,
           size: data.received
@@ -726,18 +810,21 @@
     let result = null;
     if (videoSource && audioSource && merge) {
       const videoResult = await resolveSource(videoSource, { start: 0, size: 82 }, '视频');
-      const audioResult = await resolveSource(audioSource, { start: 82, size: 12 }, '音频');
+      // An HLS master playlist may already carry its own audio rendition in
+      // `videoResult.audio`: never download or overwrite it twice.  The
+      // separate audio source is only fetched when that track is missing.
+      let audio = videoResult.audio || null;
+      if (!audio) {
+        const audioResult = await resolveSource(audioSource, { start: 82, size: 12 }, '音频');
+        audio = audioResult.media || audioResult.audio;
+      }
       result = Object.assign({}, videoResult, {
         media: videoResult.media,
-        audio: audioResult.media || audioResult.audio,
-        isTs: false
+        audio,
+        isTs: videoResult.isTs
       });
     } else if (videoSource) {
       result = await resolveSource(videoSource, { start: 0, size: 94 }, '视频');
-      if (!result.audio && result.isFmp4) {
-        // A DASH/HLS stream may contain the audio track in the same media.
-        result.audio = null;
-      }
     } else if (audioSource) {
       result = await resolveSource(audioSource, { start: 0, size: 94 }, '音频');
     } else if (Array.isArray(actualJob.assets) && actualJob.assets.length) {
@@ -774,6 +861,10 @@
       const audioOnlyResult = !videoBytesIn;
       let mediaBytes = videoBytesIn || bytesOf(result.audio);
       let audioBytes = videoBytesIn && result.audio ? bytesOf(result.audio) : null;
+      // Drop the engine's references: once remuxing replaces mediaBytes the
+      // raw stream buffers must be collectable during the remux peak.
+      result.media = null;
+      result.audio = null;
       let ext = container || (actualJob.kind === 'audio' ? 'm4a' : 'mp4');
       let mime = actualJob.kind === 'audio' ? 'audio/mp4' : 'video/mp4';
       let output = null;
@@ -791,6 +882,7 @@
 
       if (output && output.bytes) {
         mediaBytes = bytesOf(output.bytes);
+        audioBytes = null;
         ext = output.ext || ext;
         mime = output.mime || mime;
         if (output.note) notes.push(output.note);

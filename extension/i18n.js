@@ -36,8 +36,6 @@
     '鼠标停留 600ms 出现整屏缩略图': 'Show a full-page thumbnail after hovering for 600ms',
     '链接旁浮出按钮': 'Link action button',
     '链接右侧的小预览按钮': 'Small preview button beside links',
-    '图片拖拽高清预览': 'Drag images for full resolution',
-    '拖图片直接看原图，不打开缩略网页': 'Drag an image to view the original instead of a thumbnail page',
     '总结当前网页': 'Summarize this page',
     '总结页面音视频': 'Summarize page media',
     '打开总结侧边栏': 'Open summary side panel',
@@ -47,7 +45,6 @@
     '最近预览': 'Recent previews',
     '暂无记录': 'No history yet',
     '设置': 'Settings',
-    'MV3 · 高权限扩展版': 'MV3 · Privileged extension',
     '这个页面不能运行内容脚本': 'This page cannot run content scripts',
     'chrome://、edge://、扩展商店和 PDF 内置查看器属于浏览器保护页面。请打开普通网页后再使用。': 'chrome://, edge://, extension stores and the built-in PDF viewer are protected browser pages. Open a normal webpage to use LinkDrag.',
     '页面脚本尚未连接，请刷新页面后重试': 'The page script is not connected yet. Refresh the page and try again.',
@@ -63,8 +60,7 @@
     '文件页面需要在扩展详情里开启“允许访问文件网址”。': 'For file:// pages, enable “Allow access to file URLs” in the extension details.',
 
     // Options
-    'CHROMIUM EXTENSION · MV3': 'CHROMIUM EXTENSION · MV3',
-    '把任意链接在当前页浮出预览：多窗口、画中画、阅读模式、悬停小窗、只读快照、嵌套预览与会话恢复；右键图片查看高清原图。': 'Preview links in place: multiple windows, picture-in-picture, reader mode, hover cards, read-only snapshots, nested previews and session restore; right-click an image to inspect the original.',
+    '把任意链接在当前页浮出预览：多窗口、画中画、阅读模式、悬停小窗、只读快照、嵌套预览与会话恢复；右键图片查看高清原图，并支持网页总结、音视频下载与整页长截图。': 'Preview links in place: multiple windows, picture-in-picture, reader mode, hover cards, read-only snapshots, nested previews and session restore; right-click an image to inspect the original, plus page summaries, media downloads and full-page screenshots.',
     '在当前页打开完整设置': 'Open full settings on this page',
     '更改扩展快捷键': 'Change extension shortcuts',
     '安装成功。': 'Installed successfully.',
@@ -315,6 +311,53 @@
     '正在截取第 ': 'Capturing frame '
   };
 
+  // Keyed messages for elements tagged with data-i18n / data-i18n-title /
+  // data-i18n-aria-label.  New UI uses these stable keys instead of matching
+  // Chinese literal text; EXACT_EN above stays as the legacy fallback table
+  // so existing surfaces keep working while they are migrated gradually.
+  const MESSAGES = {
+    previews: { zh: '个预览', en: 'previews' },
+    language: { zh: '界面语言', en: 'Interface language' },
+
+    // Toolbar popup
+    'popup.tagline': { zh: '链接预览与内容工具', en: 'Link previews & content tools' },
+    'popup.update.available': { zh: '发现新版本', en: 'Update available' },
+    'popup.update.view': { zh: '查看更新', en: 'View update' },
+    'popup.unsupported.title': { zh: '这个页面不能运行内容脚本', en: 'This page cannot run content scripts' },
+    'popup.unsupported.body': { zh: 'chrome://、edge://、扩展商店和 PDF 内置查看器属于浏览器保护页面。请打开普通网页后再使用。', en: 'chrome://, edge://, extension stores and the built-in PDF viewer are protected browser pages. Open a normal webpage to use LinkDrag.' },
+    'popup.site.current': { zh: '当前站点', en: 'Current site' },
+    'popup.site.shortcut': { zh: 'Alt+Shift+L 暂停/恢复本站', en: 'Alt+Shift+L pause/resume this site' },
+    'popup.switches': { zh: '快捷开关', en: 'Quick switches' },
+    'popup.switch.global': { zh: '全局启用', en: 'Enable globally' },
+    'popup.switch.globalDesc': { zh: '关闭后所有网站都不再自动弹预览', en: 'When off, automatic previews are disabled everywhere' },
+    'popup.switch.sitePaused': { zh: '暂停当前站点', en: 'Pause this site' },
+    'popup.switch.sitePausedDesc': { zh: '只影响这个域名，设置页仍可打开', en: 'Only affects this host; settings remain available' },
+    'popup.switch.hoverPeek': { zh: '悬停预览小窗', en: 'Hover preview' },
+    'popup.switch.hoverPeekDesc': { zh: '鼠标停留 600ms 出现整屏缩略图', en: 'Show a full-page thumbnail after hovering for 600ms' },
+    'popup.switch.linkButton': { zh: '链接旁浮出按钮', en: 'Link action button' },
+    'popup.switch.linkButtonDesc': { zh: '链接右侧的小预览按钮', en: 'Small preview button beside links' },
+    'popup.actions': { zh: '常用操作', en: 'Quick actions' },
+    'popup.action.summaryPage': { zh: '总结当前网页', en: 'Summarize this page' },
+    'popup.action.summaryPageDesc': { zh: '提炼正文要点与结论', en: 'Key points and conclusions from the page' },
+    'popup.action.downloadMedia': { zh: '下载页面视频', en: 'Download page video' },
+    'popup.action.downloadMediaDesc': { zh: '选择清晰度保存到本地', en: 'Pick a quality and save locally' },
+    'popup.more': { zh: '更多操作', en: 'More actions' },
+    'popup.action.summaryMedia': { zh: '总结页面音视频', en: 'Summarize page media' },
+    'popup.action.captureFullPage': { zh: '整页长截图', en: 'Full-page screenshot' },
+    'popup.action.downloads': { zh: '下载任务', en: 'Download tasks' },
+    'popup.action.sidePanel': { zh: '打开总结侧边栏', en: 'Open summary side panel' },
+    'popup.action.help': { zh: '使用说明', en: 'Help' },
+    'popup.action.settings': { zh: '设置与诊断', en: 'Settings & diagnostics' },
+    'popup.history.title': { zh: '最近预览', en: 'Recent previews' },
+    'popup.history.empty': { zh: '暂无记录', en: 'No history yet' },
+    'popup.footer.local': { zh: '设置与数据仅保存在本机', en: 'Settings and data stay on this device' },
+
+    // Options page
+    'options.eyebrow': { zh: '链接预览 · 内容总结 · 媒体下载', en: 'Link previews · Summaries · Media downloads' },
+    'options.diag.background': { zh: '后台独立抓取，不受页面跨域限制', en: 'Fetches in the background, free from page cross-origin limits' },
+    'options.footer.local': { zh: '数据与设置仅保存在本机', en: 'Data and settings stay on this device' }
+  };
+
   const EXACT_ZH = {};
   for (const [zh, en] of Object.entries(EXACT_EN)) {
     // Values that are already English are useful as English UI labels but
@@ -338,10 +381,32 @@
   function lang() { return language; }
   function isEnglish() { return language === 'en'; }
   function tr(zh, en) { return isEnglish() ? en : zh; }
+  function hasMessage(key) {
+    return !!(MESSAGES[key] && typeof MESSAGES[key] === 'object');
+  }
   function t(key, vars) {
-    const table = (window.LinkDragI18N && window.LinkDragI18N.messages) || {};
-    const value = (table[key] && table[key][isEnglish() ? 'en' : 'zh']) || key;
-    return vars ? String(value).replace(/\{(\w+)\}/g, (_, name) => vars[name] == null ? '' : vars[name]) : value;
+    const value = hasMessage(key) ? (MESSAGES[key][isEnglish() ? 'en' : 'zh'] || MESSAGES[key].zh) : key;
+    return vars ? String(value).replace(/\{(\w+)\}/g, (_, name) => vars[name] == null ? '' : vars[name]) : String(value);
+  }
+
+  function applyKeyedAttributes(node) {
+    if (!node || typeof node.getAttribute !== 'function') return;
+    const key = node.getAttribute('data-i18n');
+    if (key && hasMessage(key)) node.textContent = t(key);
+    const titleKey = node.getAttribute('data-i18n-title');
+    if (titleKey && hasMessage(titleKey)) node.setAttribute('title', t(titleKey));
+    const ariaKey = node.getAttribute('data-i18n-aria-label');
+    if (ariaKey && hasMessage(ariaKey)) node.setAttribute('aria-label', t(ariaKey));
+  }
+
+  function translateKeyed(root) {
+    if (!root || typeof root.querySelectorAll !== 'function') return;
+    try {
+      if (typeof root.matches === 'function' && root.matches('[data-i18n],[data-i18n-title],[data-i18n-aria-label]')) {
+        applyKeyedAttributes(root);
+      }
+      root.querySelectorAll('[data-i18n],[data-i18n-title],[data-i18n-aria-label]').forEach(applyKeyedAttributes);
+    } catch (e) { /* ignore */ }
   }
 
   function translateText(value) {
@@ -363,6 +428,7 @@
     if (!root) return;
     if (typeof Node === 'undefined') return;
     try {
+      translateKeyed(root);
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
       const nodes = [];
       let node;
@@ -414,10 +480,8 @@
     DEFAULT_LANGUAGE,
     SETTINGS_KEY,
     EXACT_EN,
-    messages: {
-      previews: { zh: '个预览', en: 'previews' },
-      language: { zh: '界面语言', en: 'Interface language' }
-    },
+    messages: MESSAGES,
+    hasMessage,
     init,
     lang,
     isEnglish,

@@ -9,7 +9,7 @@ const assert = require('node:assert');
 const path = require('node:path');
 const fs = require('node:fs');
 
-const hls = require(path.join(__dirname, '..', 'extension', 'hls.js'));
+const hls = require(path.join(__dirname, 'helpers', 'hls_legacy.js'));
 
 const MPD_BASEURL = `<?xml version="1.0" encoding="UTF-8"?>
 <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT10S">

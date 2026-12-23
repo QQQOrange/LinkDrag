@@ -132,9 +132,9 @@ async function transcribeRemote(request) {
   }
   if (bytes.byteLength > maxBytes) return { ok: false, reason: 'too-large', size: bytes.byteLength, detail: '音频超过 ' + Math.round(maxBytes / 1048576) + 'MB' };
   let audio;
+  let context = null;
   try {
     const AudioCtor = window.AudioContext || window.webkitAudioContext;
-    let context;
     // Long podcasts can be 30–60 minutes.  Decoding them at 48 kHz creates a
     // huge AudioBuffer; 16 kHz is all the ASR pipeline needs and cuts memory
     // to one third.
@@ -144,9 +144,12 @@ async function transcribeRemote(request) {
       context.decodeAudioData(bytes.slice(0)),
       new Promise((resolve, reject) => setTimeout(() => reject(new Error('音频解码超时')), 90000))
     ]);
-    try { context.close(); } catch (e) { /* ignore */ }
   } catch (e) {
     return { ok: false, reason: 'decode', detail: e && e.message ? String(e.message).slice(0, 160) : '无法解码音频' };
+  } finally {
+    // Chromium caps the number of live AudioContexts per document (~6), so a
+    // failed or timed-out decode must release its context as well.
+    if (context) { try { await context.close(); } catch (e) { /* ignore */ } }
   }
   const sampleRate = 16000;
   const chunkSeconds = Number(request.chunkSeconds) || 300;
@@ -247,14 +250,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     // download complete/interrupted (or failed to start), so the blob URL is no
     // longer needed and can be freed right away.
     const url = String(message.url || '');
-    if (url) {
-      try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
-      for (const [jobId, entry] of completedDownloadResults) {
-        if (entry && Array.isArray(entry.files) && entry.files.some(file => file && file.objectUrl === url)) {
-          completedDownloadResults.delete(jobId);
-        }
-      }
-    }
+    if (url) releaseCompletedResultByUrl(url);
     sendResponse({ ok: true });
     return false;
   }
@@ -279,12 +275,62 @@ const runningDownloadJobs = new Map();
  */
 const completedDownloadResults = new Map();
 const COMPLETED_RESULT_TTL = 2 * 60 * 60 * 1000;
+// An object URL handed to <a download> only needs to stay alive until the
+// browser's download manager has picked up the blob; there is no completion
+// event for that path, so release on a conservative timer instead of never.
+const ANCHOR_RELEASE_DELAY_MS = 60 * 1000;
+const SHA256_MAX_BYTES = 64 * 1024 * 1024;
+let completedPruneTimer = 0;
 
 function pruneCompletedDownloadResults() {
   const now = Date.now();
   for (const [jobId, entry] of completedDownloadResults) {
-    if (!entry || now - Number(entry.at || 0) > COMPLETED_RESULT_TTL) completedDownloadResults.delete(jobId);
+    if (!entry || now - Number(entry.at || 0) > COMPLETED_RESULT_TTL) releaseCompletedResult(jobId);
   }
+  if (!completedDownloadResults.size && completedPruneTimer) {
+    clearInterval(completedPruneTimer);
+    completedPruneTimer = 0;
+  }
+}
+
+function stopCompletedPruneIfIdle() {
+  if (!completedDownloadResults.size && completedPruneTimer) {
+    clearInterval(completedPruneTimer);
+    completedPruneTimer = 0;
+  }
+}
+
+function releaseCompletedResult(jobId) {
+  const entry = completedDownloadResults.get(jobId);
+  if (!entry) return;
+  for (const file of (entry.files || [])) {
+    if (file && file.objectUrl) { try { URL.revokeObjectURL(file.objectUrl); } catch (e) { /* ignore */ } }
+  }
+  completedDownloadResults.delete(jobId);
+  stopCompletedPruneIfIdle();
+}
+
+function releaseCompletedResultByUrl(url) {
+  const target = String(url || '');
+  if (!target) return;
+  try { URL.revokeObjectURL(target); } catch (e) { /* ignore */ }
+  for (const [jobId, entry] of completedDownloadResults) {
+    if (entry && Array.isArray(entry.files) && entry.files.some(file => file && file.objectUrl === target)) {
+      completedDownloadResults.delete(jobId);
+    }
+  }
+  stopCompletedPruneIfIdle();
+}
+
+function rememberCompletedResult(jobId, files, blobs) {
+  completedDownloadResults.set(jobId, { files, blobs, at: Date.now() });
+  if (!completedPruneTimer) completedPruneTimer = setInterval(pruneCompletedDownloadResults, 5 * 60 * 1000);
+}
+
+function scheduleAnchorRelease(url, delayMs) {
+  const target = String(url || '');
+  if (!target) return;
+  setTimeout(() => releaseCompletedResultByUrl(target), Math.max(1000, Number(delayMs) || ANCHOR_RELEASE_DELAY_MS));
 }
 
 async function readDownloadChunk(request) {
@@ -324,36 +370,41 @@ function offlineReportProgress(jobId, percent, info) {
 }
 
 async function transcodeAudioToMp3(blob) {
+  let audioContext = null;
   try {
     if (!window.lamejs || !blob || typeof AudioContext === 'undefined') return null;
-    const audioContext = new AudioContext();
+    audioContext = new AudioContext();
     const audio = await audioContext.decodeAudioData(await blob.arrayBuffer());
     const channels = Math.min(2, Number(audio.numberOfChannels) || 1);
     const sampleRate = Number(audio.sampleRate) || 44100;
     const encoder = new window.lamejs.Mp3Encoder(channels, sampleRate, 192);
     const left = audio.getChannelData(0);
     const right = channels > 1 ? audio.getChannelData(1) : left;
-    const toInt16 = channel => {
-      const out = new Int16Array(channel.length);
-      for (let index = 0; index < channel.length; index += 1) {
-        const value = Math.max(-1, Math.min(1, channel[index]));
-        out[index] = value < 0 ? value * 0x8000 : value * 0x7FFF;
-      }
-      return out;
-    };
-    const left16 = toInt16(left);
-    const right16 = toInt16(right);
-    const parts = [];
+    // Convert one 1152-sample block at a time instead of materialising two
+    // full-track Int16Array copies: a 2-hour stereo track would otherwise add
+    // ~800 MB of temporary buffers on top of the decoded Float32 audio.
     const block = 1152;
-    for (let index = 0; index < left16.length; index += block) {
-      const chunk = encoder.encodeBuffer(left16.subarray(index, index + block), right16.subarray(index, index + block));
+    const leftBlock = new Int16Array(block);
+    const rightBlock = new Int16Array(block);
+    const parts = [];
+    for (let index = 0; index < left.length; index += block) {
+      const count = Math.min(block, left.length - index);
+      for (let i = 0; i < count; i += 1) {
+        const l = Math.max(-1, Math.min(1, left[index + i]));
+        leftBlock[i] = l < 0 ? l * 0x8000 : l * 0x7FFF;
+        const r = Math.max(-1, Math.min(1, right[index + i]));
+        rightBlock[i] = r < 0 ? r * 0x8000 : r * 0x7FFF;
+      }
+      const chunk = encoder.encodeBuffer(leftBlock.subarray(0, count), rightBlock.subarray(0, count));
       if (chunk.length) parts.push(new Uint8Array(chunk));
     }
     const tail = encoder.flush();
     if (tail.length) parts.push(new Uint8Array(tail));
-    try { await audioContext.close(); } catch (e) { /* ignore */ }
     return parts.length ? new Blob(parts, { type: 'audio/mpeg' }) : null;
   } catch (e) { return null; }
+  finally {
+    if (audioContext) { try { await audioContext.close(); } catch (e) { /* ignore */ } }
+  }
 }
 
 function asciiAtBytes(bytes, offset, text) {
@@ -511,8 +562,12 @@ async function runDownloadJob(jobId, request) {
       } catch (e) { /* keep the engine file name */ }
       let sha256 = '';
       try {
-        const digest = await crypto.subtle.digest('SHA-256', await file.data.arrayBuffer());
-        sha256 = Array.from(new Uint8Array(digest)).map(byte => byte.toString(16).padStart(2, '0')).join('');
+        // Reading the whole blob through arrayBuffer() doubles the peak memory
+        // of the finished file; hashing is only a diagnostic aid, so cap it.
+        if ((Number(file.data.size) || 0) <= SHA256_MAX_BYTES) {
+          const digest = await crypto.subtle.digest('SHA-256', await file.data.arrayBuffer());
+          sha256 = Array.from(new Uint8Array(digest)).map(byte => byte.toString(16).padStart(2, '0')).join('');
+        }
       } catch (e) { sha256 = ''; }
       const objectUrl = URL.createObjectURL(file.data);
       blobs.push(file.data);
@@ -525,7 +580,7 @@ async function runDownloadJob(jobId, request) {
       });
     }
     if (!files.length) return { ok: false, reason: 'empty', detail: '没有生成任何文件' };
-    completedDownloadResults.set(jobId, { files, blobs, at: Date.now() });
+    rememberCompletedResult(jobId, files, blobs);
     // Tell the worker autonomously as well: if the MV3 worker was restarted
     // while this long job was running, the promise awaiting the RPC is gone,
     // but this message still reaches a fresh worker and saves the file.
@@ -624,6 +679,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       document.body.appendChild(link);
       link.click();
       link.remove();
+      // Free the finished blob once the download manager has had time to pick
+      // it up (this path has no downloads.onChanged completion event).
+      scheduleAnchorRelease(url, message.releaseAfterMs);
       sendResponse({ ok: true });
     } catch (error) {
       sendResponse({ ok: false, reason: 'exception', detail: String((error && error.message) || error) });
@@ -633,7 +691,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'downloadJob') {
     const jobId = String(message.jobId || '');
     if (!jobId) { sendResponse({ ok: false, reason: 'no-job-id' }); return false; }
-    runDownloadJob(jobId, message.request || {}).then(sendResponse, error => {
+    // A retry from the worker (it times out after 30 minutes) must attach to
+    // the job that is already running instead of starting a second engine
+    // pass over the same segments.
+    const existing = runningDownloadJobs.get(jobId);
+    if (existing && existing.promise) {
+      existing.promise.then(sendResponse, error => {
+        sendResponse({ ok: false, reason: 'exception', detail: String((error && error.message) || error) });
+      });
+      return true;
+    }
+    const promise = runDownloadJob(jobId, message.request || {});
+    const started = runningDownloadJobs.get(jobId);
+    if (started) started.promise = promise;
+    promise.then(sendResponse, error => {
       sendResponse({ ok: false, reason: 'exception', detail: String((error && error.message) || error) });
     });
     return true;
@@ -674,14 +745,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message.type === 'releaseDownloadResult' || message.type === 'releaseDownloadJob') {
-    const jobId = String(message.jobId || '');
-    const entry = completedDownloadResults.get(jobId);
-    if (entry) {
-      for (const file of (entry.files || [])) {
-        if (file && file.objectUrl) { try { URL.revokeObjectURL(file.objectUrl); } catch (e) { /* ignore */ } }
-      }
-      completedDownloadResults.delete(jobId);
-    }
+    releaseCompletedResult(String(message.jobId || ''));
     sendResponse({ ok: true });
     return false;
   }

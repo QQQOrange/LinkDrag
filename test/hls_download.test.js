@@ -1,14 +1,14 @@
 'use strict';
 /**
- * HLS playlist parsing and the sniffer's media classification.
- * Both are shared with the service worker (extension/hls.js) so the browser and
- * these tests exercise exactly the same code.
+ * Legacy HLS playlist parser snapshot (test/helpers/hls_legacy.js) and the
+ * download-channel wiring.  The shipped downloader plans playlists with
+ * extension/engines/hlsplan.js, which is covered by hls_plan.test.js.
  */
 const test = require('node:test');
 const assert = require('node:assert');
 const path = require('node:path');
 
-const hls = require(path.join(__dirname, '..', 'extension', 'hls.js'));
+const hls = require(path.join(__dirname, 'helpers', 'hls_legacy.js'));
 
 const MASTER = `#EXTM3U
 #EXT-X-STREAM-INF:BANDWIDTH=200000,RESOLUTION=320x180
@@ -118,9 +118,13 @@ test('the offscreen engine loads the shared playlist parsers', () => {
 });
 
 test('the manifest ships the parser with the extension', () => {
-  const manifest = JSON.parse(require('node:fs').readFileSync(path.join(__dirname, '..', 'extension', 'manifest.json'), 'utf8'));
-  // A service worker may only importScripts() files that exist alongside it.
-  assert.ok(require('node:fs').existsSync(path.join(__dirname, '..', 'extension', 'hls.js')));
+  const fs = require('node:fs');
+  const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'extension', 'manifest.json'), 'utf8'));
+  // The offscreen document loads the real HLS planner before the downloader.
+  assert.ok(fs.existsSync(path.join(__dirname, '..', 'extension', 'engines', 'hlsplan.js')));
+  assert.match(fs.readFileSync(path.join(__dirname, '..', 'extension', 'offscreen.html'), 'utf8'), /engines\/hlsplan\.js/);
+  // The obsolete standalone extension/hls.js must not come back.
+  assert.ok(!fs.existsSync(path.join(__dirname, '..', 'extension', 'hls.js')));
   assert.ok(manifest.background && manifest.background.service_worker === 'background.js');
 });
 

@@ -6,7 +6,7 @@
   if (!deps) return;
   const {
     el, panelFrame, openWindow, downloadBlob, clampDownloadName, toastStandalone, exportSummaryLongImageRecord,
-    summaryMarkdownDocument, summaryHistoryList, writeStore, SUMMARY_HISTORY_KEY,
+    summaryMarkdownDocument, summaryHistoryList, writeStore, SUMMARY_HISTORY_KEY, deleteSummaryRecord,
     markdownToHtml, T, settings, EXT
   } = deps;
 
@@ -129,7 +129,11 @@
         del.addEventListener('click', event => {
           event.preventDefault();
           event.stopPropagation();
-          writeStore(SUMMARY_HISTORY_KEY, summaryHistoryList().filter(entry => entry.id !== record.id));
+          if (typeof deleteSummaryRecord === 'function') {
+            deleteSummaryRecord(record.id);
+          } else {
+            writeStore(SUMMARY_HISTORY_KEY, summaryHistoryList().filter(entry => entry.id !== record.id));
+          }
           draw(query);
         });
         row.appendChild(del);

@@ -1,11 +1,11 @@
-/* LinkDrag — Chromium extension v5.3.58
+/* LinkDrag — Chromium extension v5.3.59
  * ---------------------------------------------------------------------------
  * Ported from the v20.3.0 userscript.  The core engine is kept intact; this
  * wrapper provides the browser-extension runtime: MV3 messaging, privileged
  * fetch, storage, context menus, toolbar popup and site-level pause controls.
  *
  * This file is the maintained source.  tools/build_content.py stamps the
- * manifest version into 5.3.58 and writes extension/content.js.
+ * manifest version into 5.3.59 and writes extension/content.js.
  * ------------------------------------------------------------------------- */
 (function () {
   'use strict';
@@ -18,8 +18,8 @@
   const LPS_MANIFEST = (() => {
     try {
       const m = chrome.runtime.getManifest();
-      return { version: String(m.version || '5.3.58'), name: String(m.name || '') };
-    } catch (e) { return { version: '5.3.58', name: '' }; }
+      return { version: String(m.version || '5.3.59'), name: String(m.name || '') };
+    } catch (e) { return { version: '5.3.59', name: '' }; }
   })();
   // Registered before the core's drag handlers so the drop handler can tell
   // an in-page link/image drag from an external tab/OS drop.  A page-internal
@@ -349,7 +349,7 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
         return String(GM_info.script.version);
       }
     } catch (e) { /* 忽略 */ }
-    return '5.3.58';
+    return '5.3.59';
   })();
 
   const TOP = window.self === window.top;
@@ -533,17 +533,16 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     videoButtonScale: 100,
     remember: true, grouping: 'site', theme: 'auto',
     blur: true, blurAmount: 8, glassBlur: 22, windowOpacity: 100, radius: 26,
-    themeSource: 'smart', themeFollow: true, pageTint: false,
-    // v18：界面配色改成恒定中性灰。原来这里是 pageAccent / followPageHue 两个开关，
+    themeSource: 'smart', themeFollow: true,
+    // v18：界面配色改回恒定色相，原来这里是 pageAccent / followPageHue 两个开关，
     // 默认都开着 —— 近白偏蓝的页面（如 #e8f0fe）会越过极差闸门，把整窗染蓝；
     // pageAccent 还会直接把页面 <a> 的默认蓝色拿来当强调色。按用户要求整体删掉，
     // 页面底色只再影响窗口的深浅（明度），不再影响色调（色相/饱和度）。
     // v19：液态玻璃三项（liquidRefract / refractAmount / liquidSheen）整体删除，
     // 旧存档里的字段由 normalizeSettings() 按「不在 DEFAULTS 里就删」自动清理。
-    // v20.1：按用户反馈「深色网页配中性灰窗口，外框跟网页对不上」重新引入色调跟随 ——
-    // 但这次采集源是「网页真实底色」（v18 的问题出在采 <a> 默认蓝 / meta theme-color，
-    // 源本身就是错的），且饱和度封顶 TINT_MAX_S，不会重演整窗染蓝。pageTint 关掉即
-    // 回到 v18 的绝对中性灰。
+    // v20.1 曾临时用 pageTint 开关跟随网页底色；现行 generatePalette() 已固定为
+    // 品牌蓝灰（日间 218° / 夜间 220°），pageTint 不再被读取，字段一并移除，
+    // 旧存档里的 pageTint 由 normalizeSettings() 自动清掉。
     lockScroll: true, lockScrollWhenPip: false, pauseVideos: true,
     backdropClose: true, escapeClose: true,
     animation: 'apple', duration: 300, closeAnimation: 'apple', closeDuration: 320,
@@ -659,9 +658,98 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
       return fallback;
     } catch (e) { return fallback; }
   }
+  let lastStoreWriteErrorAt = 0;
+  /** A failed chrome.storage write (quota, IO, extension context lost) must not vanish silently. */
+  function reportStoreWriteFailure(error) {
+    const now = Date.now();
+    if (now - lastStoreWriteErrorAt < 5000) return;
+    lastStoreWriteErrorAt = now;
+    try { console.warn('[LinkDrag] storage write failed:', error && (error.message || error) || error); } catch (e) { /* ignore */ }
+    try {
+      if (typeof toastStandalone === 'function') {
+        toastStandalone('设置保存失败：' + String((error && error.message) || error || '未知错误').slice(0, 80));
+      }
+    } catch (e) { /* ignore */ }
+  }
+  /**
+   * Persist a batch of keys into chrome.storage.local with one `set()` call.
+   * MV3 returns a Promise from `set()`; calling it without handling that
+   * Promise used to hide quota and IO failures (and trigger unhandled
+   * rejection warnings).  Both the callback (runtime.lastError) and the
+   * Promise rejection paths are observed here.
+   */
+  function persistLocalMap(payload) {
+    try {
+      if (!EXT || !EXT.storage || !EXT.storage.local) return false;
+      let result = null;
+      try {
+        result = EXT.storage.local.set(payload, () => {
+          try {
+            const err = EXT.runtime && EXT.runtime.lastError;
+            if (err) reportStoreWriteFailure(err);
+          } catch (e) { /* ignore */ }
+        });
+      } catch (e) {
+        // Some contexts reject the callback overload; fall back to the Promise form.
+        result = EXT.storage.local.set(payload);
+      }
+      if (result && typeof result.catch === 'function') result.catch(reportStoreWriteFailure);
+      return true;
+    } catch (e) {
+      reportStoreWriteFailure(e);
+      return false;
+    }
+  }
+  function persistLocal(key, value) {
+    return persistLocalMap({ [key]: value });
+  }
+  /* ---- 写入节流合并 ------------------------------------------------------------
+     settings / sessions / 总结历史这些键每次都是整对象写盘。拖透明度滑杆时 input
+     事件一秒能触发上百次 updateSetting，每次都序列化整个 settings 再走一次
+     storage IPC，纯属浪费。这里做成「首写立即、随后 250ms 内的写按 key 合并成
+     一次 set()」：
+       · 单次写入（绝大多数场景）仍然同步落盘，行为和以前一致；
+       · 连续写只保留每个 key 的最新值，窗口结束时打包成一次 storage.local.set；
+       · pagehide / 页面隐藏时立刻冲刷，避免节流窗口里的尾写丢失。
+     extCache 始终在调用 writeStore 的当下同步更新，readStore 永远读到最新值。 */
+  const STORE_WRITE_COALESCE_MS = 250;
+  const pendingStoreWrites = Object.create(null);
+  let pendingStoreCount = 0;
+  let storeFlushTimer = 0;
+  let storeLastFlushAt = -Infinity;
+  function flushStoreWrites() {
+    if (storeFlushTimer) { clearTimeout(storeFlushTimer); storeFlushTimer = 0; }
+    const keys = Object.keys(pendingStoreWrites);
+    pendingStoreCount = 0;
+    if (!keys.length) return false;
+    const payload = {};
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      payload[key] = pendingStoreWrites[key];
+      delete pendingStoreWrites[key];
+    }
+    storeLastFlushAt = Date.now();
+    return persistLocalMap(payload);
+  }
+  /** 扩展环境的统一写入入口：缓存同步更新，落盘走首写立即 + 250ms 尾写合并。 */
+  function writeExtKey(key, value) {
+    extCache[key] = value;
+    const now = Date.now();
+    if (!storeFlushTimer && !pendingStoreCount && now - storeLastFlushAt >= STORE_WRITE_COALESCE_MS) {
+      storeLastFlushAt = now;
+      return persistLocal(key, value);
+    }
+    if (!(key in pendingStoreWrites)) pendingStoreCount += 1;
+    pendingStoreWrites[key] = value;
+    if (!storeFlushTimer) {
+      const wait = Math.max(16, storeLastFlushAt + STORE_WRITE_COALESCE_MS - now);
+      storeFlushTimer = setTimeout(() => { storeFlushTimer = 0; flushStoreWrites(); }, wait);
+    }
+    return true;
+  }
   function writeStore(key, value) {
     try {
-      if (HAS.extStore) { extCache[key] = value; EXT.storage.local.set({ [key]: value }); return true; }
+      if (HAS.extStore) return writeExtKey(key, value);
       GM_setValue(key, value);
       return true;
     } catch (e) { return false; }
@@ -675,11 +763,22 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
   }
   function writeRaw(key, value) {
     try {
-      if (HAS.extStore) { extCache[key] = value; EXT.storage.local.set({ [key]: value }); return true; }
+      if (HAS.extStore) return writeExtKey(key, value);
       GM_setValue(key, value);
       return true;
     } catch (e) { return false; }
   }
+  try {
+    if (HAS.extStore && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      const flushOnHide = () => { try { flushStoreWrites(); } catch (e) { /* ignore */ } };
+      window.addEventListener('pagehide', flushOnHide, true);
+      if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'hidden') flushOnHide();
+        }, true);
+      }
+    }
+  } catch (e) { /* ignore */ }
   /** v12 / v13 → 现有存储键的一次性搬运 */
   function migrateLegacy() {
     if (HAS.extStore) return;   // extension uses chrome.storage, not GM_* legacy keys
@@ -1325,22 +1424,15 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     };
   }
   /**
-   * 调色板 —— 明度与色调都来自页面，只是色调被严格封顶。
+   * 调色板 —— 明度来自页面，色相/饱和度固定为品牌蓝灰。
    *
-   * v18–v20.0 是「恒定中性灰」：hue / sat 恒为 0，只有明度跟随页面。当时的理由是
-   * v17 的采集源错了（去取 <a> 的默认蓝 #0000EE、meta theme-color 的站点主色），
-   * 于是整窗被染成纯蓝，用户原话「这个蓝色是我肯定不想要的」。
+   * v18 曾因为采集源取错（<a> 默认蓝 #0000EE、meta theme-color 站点主色）把整窗
+   * 染蓝；v20.1 短暂用 pageTint 跟随网页底色后又收回。现在色相/饱和度是固定值
+   * （夜间 220° / 0.08，日间 218° / 0.16），自动取色只决定日间或夜间；
+   * TINT_MAX_S 仅为历史常量保留（旧存档迁移时被引用），不参与当前调色。
    *
-   * v20.1 重新引入色调跟随，但换了个前提 —— 采集源改成「网页真实底色」：
-   *   · 底色 = collectThemeSignals() 里面积加权后选出的那一个（body / html / #app…），
-   *     它本来就是页面上面积最大、最实在的那块颜色，不存在「主色冒充底色」的问题；
-   *   · 饱和度封顶 TINT_MAX_S（12%）—— 页面再艳，窗口也只沾一点点，同色系但不刺眼；
-   *   · 底色本身接近灰（饱和度 < 4%）时无色相可取，自动落回中性灰；
-   *   · 文字类令牌只取 35% 的封顶饱和度，保证可读性。
-   * 设置里 pageTint 一关，就完全回到 v18 的绝对中性灰。
-   *
-   * 明度映射（v20.1 同时放宽）：旧区间暗色 0.05–0.16、亮色 0.84–0.982 太窄，
-   * 中间调的页面（#4d4d4d、#cccccc 之类）会被硬拽到区间边缘，窗口与页面明显错位。
+   * 明度映射：中间调的页面（#4d4d4d、#cccccc 之类）不应被硬拽到区间边缘，
+   * 所以暗色 / 亮色的明度区间都留得较宽，保证窗口与页面底色错位不明显。
    */
   const TINT_MAX_S = 0.12;
   function generatePalette(baseColor, isDark) {

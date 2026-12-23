@@ -2652,6 +2652,214 @@
     } catch (e) { /* ignore */ }
   }
 
+  /* ----------------------------------------------------------------------- */
+  /* Message hardening                                                        */
+  /* ----------------------------------------------------------------------- */
+  // Messages posted on `window` are readable by every page script, so the
+  // HELLO token is only a noise filter.  Everything crossing this boundary is
+  // treated as untrusted input: request URLs must belong to the current origin,
+  // media URLs must be public http(s) URLs on the current site's known CDNs,
+  // and descriptors are rebuilt from a whitelist of plain JSON fields.
+
+  const SITE_MEDIA_HOSTS = {
+    bilibili: /(?:^|\.)(?:bilibili\.com|bilivideo\.com|bilivideo\.cn|hdslb\.com|biliapi\.net|biliapi\.com|akamaized\.net|biliimg\.com)$/i,
+    youtube: /(?:^|\.)(?:youtube\.com|youtu\.be|youtube-nocookie\.com|googlevideo\.com|googleusercontent\.com|ytimg\.com|ggpht\.com)$/i,
+    douyin: /(?:^|\.)(?:douyin\.com|iesdouyin\.com|douyinvod\.com|douyincdn\.com|byteicdn\.com|douyinpic\.com|zjcdn\.com|snssdk\.com|pstatp\.com|byteimg\.com|bytecdn\.cn)$/i,
+    kuaishou: /(?:^|\.)(?:kuaishou\.com|gifshow\.com|chenzhongtech\.com|kwaicdn\.com|kwimgs\.com|yximgs\.com|kspkg\.com)$/i,
+    xiaohongshu: /(?:^|\.)(?:xiaohongshu\.com|xhscdn\.com)$/i,
+    xigua: /(?:^|\.)(?:ixigua\.com|xiguavideo\.cn|ixiguavideo\.com|byteimg\.com|byteicdn\.com|bytecdn\.cn|snssdk\.com|zjcdn\.com|pstatp\.com)$/i,
+    tiktok: /(?:^|\.)(?:tiktok\.com|tiktokcdn\.com|tiktokcdn-us\.com|tiktokv\.com|muscdn\.com|ibytedtos\.com|byteoversea\.com|byteicdn\.com)$/i,
+    instagram: /(?:^|\.)(?:instagram\.com|cdninstagram\.com|fbcdn\.net)$/i,
+    twitter: /(?:^|\.)(?:twitter\.com|x\.com|twimg\.com|t\.co)$/i,
+    facebook: /(?:^|\.)(?:facebook\.com|fb\.watch|fbcdn\.net)$/i
+  };
+
+  function cleanText(value, max) {
+    return text(value).replace(/[\u0000-\u001f\u007f]+/g, ' ').slice(0, max || 200);
+  }
+
+  function isPublicHttpUrl(value) {
+    let parsed = null;
+    try { parsed = new URL(String(value || ''), location.href); } catch (e) { return false; }
+    if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) return false;
+    const host = String(parsed.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+    if (!host || host === 'localhost' || host === '::1' || host === '0.0.0.0') return false;
+    if (/(?:^|\.)(?:localhost|local|internal)$/i.test(host)) return false;
+    if (/^127\.|^10\.|^192\.168\.|^169\.254\.|^172\.(?:1[6-9]|2\d|3[01])\./.test(host)) return false;
+    if (/^(?:fc|fd|fe8|fe9|fea|feb)/i.test(host)) return false;
+    return true;
+  }
+
+  function allowedMediaUrl(value, site) {
+    const url = httpUrl(value);
+    if (!url || !isPublicHttpUrl(url)) return '';
+    const rule = SITE_MEDIA_HOSTS[site];
+    if (!rule) return url;
+    try {
+      const host = String(new URL(url).hostname || '').toLowerCase();
+      return rule.test(host) ? url : '';
+    } catch (e) { return ''; }
+  }
+
+  function sanitizeSource(source, site) {
+    if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
+    const urls = [];
+    const add = value => {
+      const url = allowedMediaUrl(value, site);
+      if (url && urls.indexOf(url) < 0 && urls.length < 8) urls.push(url);
+    };
+    add(source.url);
+    if (Array.isArray(source.urls)) source.urls.slice(0, 8).forEach(add);
+    if (!urls.length) return null;
+    const out = { url: urls[0] };
+    if (source.urls !== undefined) out.urls = urls;
+    if (source.type !== undefined) {
+      const type = cleanText(source.type, 12).toLowerCase();
+      if (/^[a-z][a-z0-9_-]*$/.test(type)) out.type = type;
+    }
+    if (source.variantUrl !== undefined) {
+      const variant = allowedMediaUrl(source.variantUrl, site);
+      if (variant) out.variantUrl = variant;
+    }
+    if (source.referer !== undefined && isPublicHttpUrl(source.referer)) out.referer = cleanText(source.referer, 1024);
+    if (typeof source.parallel === 'boolean') out.parallel = source.parallel;
+    return out;
+  }
+
+  function sanitizeOption(option, site, index) {
+    if (!option || typeof option !== 'object' || Array.isArray(option)) return null;
+    const kind = option.kind === 'audio' ? 'audio' : (option.kind === 'video' ? 'video' : '');
+    if (!kind) return null;
+    const video = sanitizeSource(option.video, site);
+    const audio = sanitizeSource(option.audio, site);
+    if (kind === 'video' ? !video : !(audio || video)) return null;
+    const ext = cleanText(option.ext, 8).toLowerCase();
+    const out = {
+      id: cleanText(option.id, 80) || ('opt-' + index),
+      kind,
+      label: cleanText(option.label, 120),
+      ext: /^[a-z0-9]{1,8}$/.test(ext) ? ext : '',
+      codec: cleanText(option.codec, 24),
+      height: Math.max(0, Math.round(Number(option.height) || 0)),
+      width: Math.max(0, Math.round(Number(option.width) || 0)),
+      bandwidth: Math.max(0, Math.round(Number(option.bandwidth) || 0)),
+      merge: option.merge !== false,
+      role: cleanText(option.role, 16),
+      orientation: cleanText(option.orientation, 16),
+      title: cleanText(option.title, 200)
+    };
+    if (video) out.video = video;
+    if (audio) out.audio = audio;
+    return out;
+  }
+
+  function sanitizeDescriptor(descriptor, site) {
+    if (!descriptor || typeof descriptor !== 'object' || Array.isArray(descriptor)) {
+      return { ok: false, site, pageUrl: location.href, error: 'empty descriptor', options: [], subtitles: [], danmaku: null, parts: [] };
+    }
+    const out = {
+      ok: !!descriptor.ok,
+      site,
+      pageUrl: location.href,
+      title: cleanText(descriptor.title, 300) || cleanText(document.title, 300),
+      author: cleanText(descriptor.author, 120),
+      duration: Math.max(0, Number(descriptor.duration) || 0),
+      cover: allowedMediaUrl(descriptor.cover, site),
+      defaultOption: cleanText(descriptor.defaultOption, 80),
+      options: [],
+      subtitles: [],
+      danmaku: null,
+      parts: []
+    };
+    if (descriptor.error) out.error = cleanText(descriptor.error, 300);
+    if (Array.isArray(descriptor.options)) {
+      descriptor.options.slice(0, 60).forEach((option, index) => {
+        const clean = sanitizeOption(option, site, index);
+        if (clean) out.options.push(clean);
+      });
+    }
+    if (Array.isArray(descriptor.subtitles)) {
+      descriptor.subtitles.slice(0, 30).forEach(item => {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) return;
+        const url = allowedMediaUrl(item.url, site);
+        if (!url) return;
+        const ext = cleanText(item.ext, 8).toLowerCase();
+        out.subtitles.push({
+          lang: cleanText(item.lang, 24),
+          label: cleanText(item.label, 120) || '字幕',
+          url,
+          ext: /^[a-z0-9]{1,8}$/.test(ext) ? ext : '',
+          kind: cleanText(item.kind, 24)
+        });
+      });
+    }
+    if (descriptor.danmaku && typeof descriptor.danmaku === 'object' && !Array.isArray(descriptor.danmaku)) {
+      const url = allowedMediaUrl(descriptor.danmaku.url, site);
+      if (url) out.danmaku = { url, ext: 'xml', label: cleanText(descriptor.danmaku.label, 40) || '弹幕 XML' };
+    }
+    if (Array.isArray(descriptor.parts)) {
+      descriptor.parts.slice(0, 200).forEach((part, index) => {
+        if (!part || typeof part !== 'object' || Array.isArray(part)) return;
+        out.parts.push({
+          index: Math.max(1, Math.round(Number(part.index) || (index + 1))),
+          title: cleanText(part.title, 120),
+          duration: Math.max(0, Number(part.duration) || 0),
+          videoId: cleanText(part.videoId, 64),
+          cid: cleanText(part.cid, 40)
+        });
+      });
+    }
+    ['collectionTitle', 'collectionKey', 'collectionKind'].forEach(field => {
+      if (descriptor[field] === undefined) return;
+      const value = cleanText(descriptor[field], field === 'collectionTitle' ? 120 : 160);
+      if (value) out[field] = value;
+    });
+    if (!out.defaultOption || !out.options.some(option => option.id === out.defaultOption)) {
+      out.defaultOption = out.options[0] ? out.options[0].id : '';
+    }
+    return out;
+  }
+
+  function normalizeExtractRequest(data) {
+    if (!data || typeof data !== 'object') return null;
+    const id = cleanText(data.id, 64);
+    if (!id) return null;
+    // The content script only ever asks about the page it runs on.  A request
+    // naming another origin can only come from a page script and is ignored.
+    let requested = '';
+    if (data.url !== undefined && data.url !== '') {
+      try {
+        const parsed = new URL(String(data.url), location.href);
+        const here = new URL(location.href);
+        if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.host === here.host) requested = parsed.href;
+      } catch (e) { requested = ''; }
+      if (!requested) return null;
+    }
+    const candidates = [];
+    if (Array.isArray(data.candidates)) {
+      data.candidates.slice(0, 30).forEach(item => {
+        const rawUrl = item && typeof item === 'object' ? item.url : item;
+        const url = isPublicHttpUrl(rawUrl) ? httpUrl(rawUrl) : '';
+        if (!url || candidates.length >= 30) return;
+        candidates.push({
+          url,
+          kind: cleanText(item && typeof item === 'object' ? item.kind : '', 16),
+          srcKind: cleanText(item && typeof item === 'object' ? item.srcKind : '', 16)
+        });
+      });
+    }
+    const videoId = cleanText(data.videoId || data.awemeId, 64);
+    return {
+      source: 'LPS_SITE_EXTRACT',
+      id,
+      url: requested || location.href,
+      partIndex: Math.max(0, Math.min(10000, Math.floor(Number(data.partIndex) || 0))),
+      videoId: /^[A-Za-z0-9_-]*$/.test(videoId) ? videoId : '',
+      maxHeight: Math.max(0, Math.round(Number(data.maxHeight) || 0)),
+      candidates
+    };
+  }
+
   window.addEventListener('message', event => {
     if (event.source !== window || !event.data) return;
     if (event.data.source === 'LPS_HOOK_HELLO') {
@@ -2659,15 +2867,15 @@
       return;
     }
     if (event.data.source !== 'LPS_SITE_EXTRACT') return;
-    const id = String(event.data.id || '');
-    const url = String(event.data.url || location.href);
-    // Echo the caller's one-time token so the content script can tell a real
-    // reply from a page-forged LPS_SITE_RESULT message.
-    const token = typeof event.data.token === 'string' && event.data.token ? event.data.token : hookToken;
-    if (event.data.token) hookToken = token;
-    extract(event.data).then(descriptor => respond(id, token, Object.assign({ site: detectSite(), pageUrl: location.href }, descriptor, { url: undefined })),
-      error => respond(id, token, { ok: false, error: String((error && error.message) || error) }));
-    void url;
+    const request = normalizeExtractRequest(event.data);
+    if (!request) return;
+    // A request may carry the token it expects echoed, but it must never
+    // replace the session token: page scripts can post requests too, and
+    // overwriting it would let them silence every later captured-media push.
+    const token = hookToken || (typeof event.data.token === 'string' ? event.data.token : '');
+    const site = detectSite();
+    extract(request).then(descriptor => respond(request.id, token, sanitizeDescriptor(descriptor, site)),
+      error => respond(request.id, token, { ok: false, site, pageUrl: location.href, error: cleanText((error && error.message) || error, 200), options: [], subtitles: [], danmaku: null, parts: [] }));
   });
 
   // Tell the isolated world that the hook is ready, so it does not have to

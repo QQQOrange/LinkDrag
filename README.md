@@ -1,8 +1,8 @@
 # LinkDrag
 
-**LinkDrag** is a Chromium Manifest V3 extension for previewing links in place, inspecting images at full resolution, generating AI summaries for pages and media, and downloading videos from the supported platforms. This is **v5.3.58**.
+**LinkDrag** is a Chromium Manifest V3 extension for previewing links in place, inspecting images at full resolution, generating AI summaries for pages and media, and downloading videos from the supported platforms. This is **v5.3.59**.
 
-**LinkDrag** 是一款 Chromium Manifest V3 扩展：直接在网页中预览链接、查看高清原图、为网页正文和音视频生成 AI 总结，并把支持平台上的视频下载下来。这是 **v5.3.58**。
+**LinkDrag** 是一款 Chromium Manifest V3 扩展：直接在网页中预览链接、查看高清原图、为网页正文和音视频生成 AI 总结，并把支持平台上的视频下载下来。这是 **v5.3.59**。
 
 <p>
   <a href="#中文">简体中文</a> ·
@@ -88,6 +88,7 @@
 
 - 亮色/暗色 UI 自动主题只看**页面 UI 的颜色**（页头、导航、侧栏、页面底色等），并排除视频、音频、画布和播放器舞台；深色视频不会把浅色页面误判成夜间 UI。系统偏好作为辅助，也可以强制日间或强制夜间。
 - 中文/英文两种界面语言，默认简体中文，可在「选项与诊断」或页面内完整设置中切换为 English。
+- 工具栏弹窗、选项页与总结侧边栏共用 `tokens.css` / `components.css` 的设计令牌与组件样式，按钮焦点、禁用态和暗色次级文字对比度保持一致；弹窗里的「下载任务」会显示进行中的任务数。选项页的字段改动后会标记并可直接「恢复默认」，搜索命中标题会高亮。
 - 总结窗口采用单滚动内容区和独立底部操作栏，长内容不会被按钮遮挡；章节较多时，吸顶的「当前章节」标题前会出现一个小目录图标：点开章节列表可直接跳转，当前章节吸顶并高亮「当前」。
 - 设置、帮助、AI 配置、动画和快捷键均可在扩展中调整。
 
@@ -95,7 +96,7 @@
 
 #### 从 ZIP 安装（开发版）
 
-1. 下载 `dist/LinkDrag-v5.3.58.zip` 并解压。
+1. 下载 `dist/LinkDrag-v5.3.59.zip` 并解压。
 2. 打开 `edge://extensions` 或 `chrome://extensions`。
 3. 开启右上角「开发人员模式」。
 4. 点击「加载解压缩的扩展」，选择解压后的 `LinkDrag` 文件夹。
@@ -316,6 +317,7 @@ LinkDrag/
 
 - Automatic light/dark UI samples **page UI surfaces** (header, navigation, sidebar, page background) and explicitly excludes video, audio, canvas and player stages; a dark video cannot make a light page switch to the night UI. The OS preference is a secondary signal; explicit light/dark remains available.
 - Simplified Chinese and English UI. Simplified Chinese is the default; English can be selected and becomes the persisted default for subsequent pages.
+- The toolbar popup, options page and summary side panel share the design tokens and primitives in `tokens.css` / `components.css`, keeping focus rings, disabled states and dark secondary text contrast consistent; the popup's **Download tasks** row shows how many jobs are running. In the options page, changed fields are marked with a one-click **Reset**, and search matches in field labels are highlighted.
 - Summary windows use one content scroller with a separate fixed action bar, so long content is never hidden behind buttons. Long answers get a small **目录 / Contents** icon in front of the pinned chapter title: it opens the chapter list, jumps to a section, pins the current heading and marks it as current.
 - Settings, help, AI configuration, animation and shortcuts are configurable.
 
@@ -323,7 +325,7 @@ LinkDrag/
 
 #### Install from ZIP (development build)
 
-1. Download and extract `dist/LinkDrag-v5.3.58.zip`.
+1. Download and extract `dist/LinkDrag-v5.3.59.zip`.
 2. Open `edge://extensions` or `chrome://extensions`.
 3. Enable **Developer mode**.
 4. Click **Load unpacked** and select the extracted `LinkDrag` folder.

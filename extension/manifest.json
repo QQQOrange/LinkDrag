@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "LinkDrag",
   "short_name": "LinkDrag",
-  "version": "5.3.58",
+  "version": "5.3.59",
   "description": "LinkDrag — preview links in place, view original images, AI page/media summaries, and download videos from Bilibili, YouTube, Douyin, Kuaishou, Xiaohongshu, Xigua, TikTok, Instagram and X with real quality selection.",
   "minimum_chrome_version": "120",
   "author": "FOX / QQQOrange / 完全体 (extension port)",

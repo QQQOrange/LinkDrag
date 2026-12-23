@@ -25,7 +25,6 @@
     ['theme', '界面颜色', 'select', [['auto', '自动取色'], ['light', '强制日间'], ['dark', '强制夜间']]],
     ['themeSource', '取色依据', 'select', [['smart', '智能（页面+系统）'], ['page', '只看页面颜色'], ['scheme', '只看 color-scheme'], ['system', '只看系统偏好']]],
     ['themeFollow', '跟随页面主题变化', 'checkbox'],
-    ['pageTint', '色调跟随网页已停用：自动取色只决定日间/夜间界面', 'note'],
     ['blur', '背景毛玻璃', 'checkbox'],
     ['blurAmount', '背景柔化强度(px)', 'number'],
     ['glassBlur', '界面玻璃磨砂(px)', 'number'],
@@ -102,7 +101,7 @@
     ['summaryLanguage', '总结语言', 'select', [['auto', '跟随原文'], ['zh', '简体中文'], ['en', 'English'], ['ja', '日本語']]],
     ['captureRate', '后台音轨捕获倍速', 'number'],
     ['导出与同步'],
-    ['cloudSync', '自动同步设置到云端（不含 AI 密钥）', 'checkbox'],
+    ['cloudSync', '自动同步设置到云端（不含各类 API 密钥）', 'checkbox'],
     ['exportWebhook', '总结导出 Webhook（可接飞书/Slack 自动化）', 'text', null, 'https://…'],
     ['notionToken', 'Notion 集成 Token', 'text', null, 'secret_…'],
     ['notionDatabaseId', 'Notion 数据库 ID', 'text', null, '32 位数据库 ID'],
@@ -136,17 +135,16 @@
     videoButtonScale: 100,
     remember: true, grouping: 'site', theme: 'auto',
     blur: true, blurAmount: 8, glassBlur: 22, windowOpacity: 100, radius: 26,
-    themeSource: 'smart', themeFollow: true, pageTint: false,
-    // v18：界面配色改成恒定中性灰。原来这里是 pageAccent / followPageHue 两个开关，
+    themeSource: 'smart', themeFollow: true,
+    // v18：界面配色改回恒定色相，原来这里是 pageAccent / followPageHue 两个开关，
     // 默认都开着 —— 近白偏蓝的页面（如 #e8f0fe）会越过极差闸门，把整窗染蓝；
     // pageAccent 还会直接把页面 <a> 的默认蓝色拿来当强调色。按用户要求整体删掉，
     // 页面底色只再影响窗口的深浅（明度），不再影响色调（色相/饱和度）。
     // v19：液态玻璃三项（liquidRefract / refractAmount / liquidSheen）整体删除，
     // 旧存档里的字段由 normalizeSettings() 按「不在 DEFAULTS 里就删」自动清理。
-    // v20.1：按用户反馈「深色网页配中性灰窗口，外框跟网页对不上」重新引入色调跟随 ——
-    // 但这次采集源是「网页真实底色」（v18 的问题出在采 <a> 默认蓝 / meta theme-color，
-    // 源本身就是错的），且饱和度封顶 TINT_MAX_S，不会重演整窗染蓝。pageTint 关掉即
-    // 回到 v18 的绝对中性灰。
+    // v20.1 曾临时用 pageTint 开关跟随网页底色；现行 generatePalette() 已固定为
+    // 品牌蓝灰（日间 218° / 夜间 220°），pageTint 不再被读取，字段一并移除，
+    // 旧存档里的 pageTint 由 normalizeSettings() 自动清掉。
     lockScroll: true, lockScrollWhenPip: false, pauseVideos: true,
     backdropClose: true, escapeClose: true,
     animation: 'apple', duration: 300, closeAnimation: 'apple', closeDuration: 320,

@@ -41,7 +41,32 @@ const MAX_FETCH_BYTES = 12 * 1024 * 1024;
 const capturedMediaByTab = new Map();
 /** Last chrome.tabs.captureVisibleTab time (rate limit is 2 calls/second). */
 let lastCaptureAt = 0;
-const MEDIA_REQUEST_RE = /(douyinvod|video\/tos|aweme\/v1\/play|mime_type=video|mime_type=audio|\.mp4(?:$|\?)|\.m4s(?:$|\?)|\.flv(?:$|\?)|\.mp3(?:$|\?)|\.m4a(?:$|\?)|\.webm(?:$|\?)|\.ts(?:$|\?)|\.aac(?:$|\?)|\.m3u8(?:$|\?)|\.mpd(?:$|\?))/i;
+const MEDIA_URL_HINTS = ['douyinvod', 'video/tos', 'aweme/v1/play'];
+const MEDIA_URL_EXTENSIONS = new Set(['mp4', 'm4s', 'flv', 'mp3', 'm4a', 'webm', 'ts', 'aac', 'm3u8', 'mpd']);
+/**
+ * Cheap pre-filter run on every webRequest in every tab.  Only URLs whose path
+ * extension is a media extension, or that carry one of a few platform-specific
+ * markers, are worth classifying.  The equivalent regex was scanned over every
+ * URL; this keeps the common case to one lowercase pass plus a Set lookup.
+ */
+function looksLikeMediaRequest(url) {
+  const target = String(url || '');
+  if (!target) return false;
+  const lower = target.toLowerCase();
+  const query = lower.indexOf('?');
+  const path = query >= 0 ? lower.slice(0, query) : lower;
+  const dot = path.lastIndexOf('.');
+  if (dot > path.lastIndexOf('/') && MEDIA_URL_EXTENSIONS.has(path.slice(dot + 1))) return true;
+  for (let index = 0; index < MEDIA_URL_HINTS.length; index += 1) {
+    if (lower.indexOf(MEDIA_URL_HINTS[index]) >= 0) return true;
+  }
+  const mime = lower.indexOf('mime_type=');
+  if (mime >= 0) {
+    const value = lower.slice(mime + 10);
+    if (value.startsWith('video') || value.startsWith('audio')) return true;
+  }
+  return false;
+}
 const HLS_REQUEST_RE = /\.m3u8(?:$|\?)|[?&](?:format|type)=m3u8/i;
 const DASH_REQUEST_RE = /\.mpd(?:$|\?)/i;
 /**
@@ -161,7 +186,7 @@ try {
 if (chrome.webRequest && chrome.webRequest.onBeforeRequest) {
   chrome.webRequest.onBeforeRequest.addListener(details => {
     try {
-      if (!MEDIA_REQUEST_RE.test(String(details.url || ''))) return;
+      if (!looksLikeMediaRequest(details.url)) return;
       rememberCapturedMedia(details.tabId, details.url, details.type, '');
     } catch (e) { /* ignore */ }
   }, { urls: ['<all_urls>'], types: ['media', 'xmlhttprequest', 'other'] }, []);
@@ -3412,91 +3437,97 @@ function normalizeDownloadMeta(meta) {
 async function finalizeDownload(jobId, files, note, tabIdHint) {
   if (!jobId || finalizingDownloads.has(jobId)) return false;
   finalizingDownloads.add(jobId);
-  // Snapshot the job's tab and metadata synchronously, before any await: both
-  // the RPC response and the autonomous `downloadFilesReady` message call this
-  // function, and the losing call must still see the tab id and meta even if
-  // the winner's caller has already deleted the in-memory job / marker.
-  let tabId = Number.isInteger(tabIdHint) ? tabIdHint : -1;
-  let meta = null;
-  let saveMode = 'downloads';
-  let jobSnapshot = null;
-  const activeJob = downloadJobs.get(jobId);
-  if (activeJob) {
-    if (tabId < 0) tabId = activeJob.tabId;
-    if (activeJob.meta) meta = activeJob.meta;
-    if (activeJob.saveMode === 'picker') saveMode = 'picker';
-    if (activeJob.job) jobSnapshot = activeJob.job;
-  }
-  const marker = 'ldp:dldone:' + jobId;
   try {
-    const stored = await chrome.storage.session.get(marker);
-    if (stored && stored[marker]) { finalizingDownloads.delete(jobId); return false; }
-    await chrome.storage.session.set({ [marker]: Date.now() });
-  } catch (e) { /* session storage is best-effort */ }
-  if (tabId < 0 || !meta || saveMode === 'downloads') {
-    try {
-      const key = 'ldp:dljob:' + jobId;
-      const stored = await chrome.storage.session.get(key);
-      const entry = stored && stored[key];
-      if (entry) {
-        if (tabId < 0 && Number.isInteger(entry.tabId)) tabId = entry.tabId;
-        if (!meta && entry.meta) meta = entry.meta;
-        if (entry.saveMode === 'picker') saveMode = 'picker';
-        if (!jobSnapshot && entry.job) jobSnapshot = entry.job;
-      }
-    } catch (e) { /* ignore */ }
-  }
-  const info = typeof normalizeDownloadMeta === 'function' ? normalizeDownloadMeta(meta) : null;
-  const saved = [];
-  const list = Array.isArray(files) ? files : [];
-  const saveable = list.filter(file => file && file.objectUrl);
-  if (saveable.length && saveMode === 'picker' && tabId >= 0 && typeof beginNativePickerSave === 'function') {
-    // The page holds the Windows folder handle chosen in its click handler and
-    // streams the blobs from the offscreen document itself.  Wait for its
-    // `ldp:saveFinished` message (which may arrive after a worker restart).
-    beginNativePickerSave(jobId, tabId, list, note, info, jobSnapshot);
-    try { await chrome.storage.session.remove('ldp:dljob:' + jobId); } catch (e) { /* ignore */ }
-    return true;
-  }
-  const historyStartedAt = (activeJob && Number(activeJob.startedAt)) || Date.now();
-  for (let index = 0; index < list.length; index++) {
-    const file = list[index] || {};
-    if (!file.objectUrl) continue;
-    downloadEvent(tabId, {
-      event: 'progress',
-      jobId,
-      percent: 96 + Math.round((index / Math.max(1, list.length)) * 4),
-      label: list.length > 1 ? ('保存 ' + (index + 1) + '/' + list.length) : '保存中'
-    });
-    const write = await saveDownloadUrl(file.objectUrl, String(file.name || 'media'));
-    // On success the blob URL is released by the downloads.onChanged listener
-    // once the browser finishes reading it; if the download could not even be
-    // started there is nothing to wait for, so free it immediately.
-    if (!write.ok) releaseObjectUrl(file.objectUrl);
-    if (write.ok) saved.push({ name: file.name, id: write.id, sha256: String(file.sha256 || ''), size: Math.max(0, Number(file.size) || 0), kind: String(file.kind || 'file') });
-    else saved.push({ name: file.name, error: write.detail || 'saved-failed', sha256: String(file.sha256 || '') });
-  }
-  try {
-    if (typeof recordAutoSaveHistory === 'function') {
-      await recordAutoSaveHistory(jobId, jobSnapshot, info, note, saved, historyStartedAt);
+    // Snapshot the job's tab and metadata synchronously, before any await: both
+    // the RPC response and the autonomous `downloadFilesReady` message call this
+    // function, and the losing call must still see the tab id and meta even if
+    // the winner's caller has already deleted the in-memory job / marker.
+    let tabId = Number.isInteger(tabIdHint) ? tabIdHint : -1;
+    let meta = null;
+    let saveMode = 'downloads';
+    let jobSnapshot = null;
+    const activeJob = downloadJobs.get(jobId);
+    if (activeJob) {
+      if (tabId < 0) tabId = activeJob.tabId;
+      if (activeJob.meta) meta = activeJob.meta;
+      if (activeJob.saveMode === 'picker') saveMode = 'picker';
+      if (activeJob.job) jobSnapshot = activeJob.job;
     }
-  } catch (e) { /* history is best-effort */ }
-  downloadEvent(tabId, {
-    event: 'done',
-    jobId,
-    files: saved.map(file => ({ name: file.name, id: file.id, error: file.error, sha256: file.sha256 })),
-    note: String(note || ''),
-    percent: 100,
-    label: '完成'
-  });
-  try {
-    await chrome.storage.session.remove('ldp:dljob:' + jobId);
-  } catch (e) { /* ignore */ }
-  // `ldp:dldone:<jobId>` stays behind on purpose: the RPC response and the
-  // autonomous `downloadFilesReady` message can arrive seconds apart, and the
-  // done marker is what stops the second one from saving a duplicate file.
-  // Old markers are pruned when the worker starts.
-  return true;
+    const marker = 'ldp:dldone:' + jobId;
+    try {
+      const stored = await chrome.storage.session.get(marker);
+      if (stored && stored[marker]) return false;
+      await chrome.storage.session.set({ [marker]: Date.now() });
+    } catch (e) { /* session storage is best-effort */ }
+    if (tabId < 0 || !meta || saveMode === 'downloads') {
+      try {
+        const key = 'ldp:dljob:' + jobId;
+        const stored = await chrome.storage.session.get(key);
+        const entry = stored && stored[key];
+        if (entry) {
+          if (tabId < 0 && Number.isInteger(entry.tabId)) tabId = entry.tabId;
+          if (!meta && entry.meta) meta = entry.meta;
+          if (entry.saveMode === 'picker') saveMode = 'picker';
+          if (!jobSnapshot && entry.job) jobSnapshot = entry.job;
+        }
+      } catch (e) { /* ignore */ }
+    }
+    const info = typeof normalizeDownloadMeta === 'function' ? normalizeDownloadMeta(meta) : null;
+    const saved = [];
+    const list = Array.isArray(files) ? files : [];
+    const saveable = list.filter(file => file && file.objectUrl);
+    if (saveable.length && saveMode === 'picker' && tabId >= 0 && typeof beginNativePickerSave === 'function') {
+      // The page holds the Windows folder handle chosen in its click handler and
+      // streams the blobs from the offscreen document itself.  Wait for its
+      // `ldp:saveFinished` message (which may arrive after a worker restart).
+      beginNativePickerSave(jobId, tabId, list, note, info, jobSnapshot);
+      try { await chrome.storage.session.remove('ldp:dljob:' + jobId); } catch (e) { /* ignore */ }
+      return true;
+    }
+    const historyStartedAt = (activeJob && Number(activeJob.startedAt)) || Date.now();
+    for (let index = 0; index < list.length; index++) {
+      const file = list[index] || {};
+      if (!file.objectUrl) continue;
+      downloadEvent(tabId, {
+        event: 'progress',
+        jobId,
+        percent: 96 + Math.round((index / Math.max(1, list.length)) * 4),
+        label: list.length > 1 ? ('保存 ' + (index + 1) + '/' + list.length) : '保存中'
+      });
+      const write = await saveDownloadUrl(file.objectUrl, String(file.name || 'media'));
+      // On success the blob URL is released by the downloads.onChanged listener
+      // once the browser finishes reading it; if the download could not even be
+      // started there is nothing to wait for, so free it immediately.
+      if (!write.ok) releaseObjectUrl(file.objectUrl);
+      if (write.ok) saved.push({ name: file.name, id: write.id, sha256: String(file.sha256 || ''), size: Math.max(0, Number(file.size) || 0), kind: String(file.kind || 'file') });
+      else saved.push({ name: file.name, error: write.detail || 'saved-failed', sha256: String(file.sha256 || '') });
+    }
+    try {
+      if (typeof recordAutoSaveHistory === 'function') {
+        await recordAutoSaveHistory(jobId, jobSnapshot, info, note, saved, historyStartedAt);
+      }
+    } catch (e) { /* history is best-effort */ }
+    downloadEvent(tabId, {
+      event: 'done',
+      jobId,
+      files: saved.map(file => ({ name: file.name, id: file.id, error: file.error, sha256: file.sha256 })),
+      note: String(note || ''),
+      percent: 100,
+      label: '完成'
+    });
+    try {
+      await chrome.storage.session.remove('ldp:dljob:' + jobId);
+    } catch (e) { /* ignore */ }
+    // `ldp:dldone:<jobId>` stays behind on purpose: the RPC response and the
+    // autonomous `downloadFilesReady` message can arrive seconds apart, and the
+    // done marker is what stops the second one from saving a duplicate file.
+    // Old markers are pruned when the worker starts.
+    return true;
+  } finally {
+    // The session-storage done marker guards duplicates; this in-memory set
+    // only needs to cover concurrent calls, so always release the slot.
+    finalizingDownloads.delete(jobId);
+  }
 }
 
 /** Drop done-markers from previous sessions so session storage stays small. */
@@ -3781,6 +3812,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (type === 'ldp:getUpdateStatus') {
     readUpdateConfig().then(config => sendResponse(publicUpdateStatus(config)), () => sendResponse({ ok: false }));
     return true;
+  }
+
+  if (type === 'ldp:getDownloadStatus') {
+    // Lightweight counter for the toolbar popup badge: count jobs that are
+    // still running (cancelled jobs are winding down and no longer "active").
+    let active = 0;
+    for (const job of downloadJobs.values()) {
+      if (job && !job.cancelled) active += 1;
+    }
+    sendResponse({ ok: true, active });
+    return false;
   }
 
   if (type === 'ldp:checkUpdate') {

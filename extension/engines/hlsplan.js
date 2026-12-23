@@ -1,12 +1,11 @@
 /**
  * HLS playlist planning — pure functions, no browser APIs.
  *
- * `extension/hls.js` answers "what kind of playlist is this?"; a downloader
- * needs more: byte ranges (`EXT-X-BYTERANGE`), fMP4 init maps
- * (`EXT-X-MAP`), AES-128 keys (`EXT-X-KEY`) and audio renditions
- * (`EXT-X-MEDIA`).  This module turns a playlist into a concrete download
- * plan, and is shared by the service worker, the offscreen downloader and the
- * Node tests.
+ * A playlist carries more than a list of URIs: byte ranges
+ * (`EXT-X-BYTERANGE`), fMP4 init maps (`EXT-X-MAP`), AES-128 keys
+ * (`EXT-X-KEY`) and audio renditions (`EXT-X-MEDIA`).  This module turns a
+ * playlist into a concrete download plan, and is shared by the service
+ * worker, the offscreen downloader and the Node tests.
  */
 (function (root) {
   'use strict';
@@ -112,6 +111,8 @@
     let rangeEnd = 0;
     let variantTag = null;
     let pendingStreamProgram = '';
+    let pendingDiscontinuity = false;
+    let invalidMap = false;
 
     for (const line of lines) {
       if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
@@ -144,7 +145,14 @@
         const attrs = attributes(line.slice('#EXT-X-MAP:'.length));
         const mapUrl = attrs.URI ? absolute(attrs.URI, base) : '';
         const range = attrs.BYTERANGE ? byteRange(attrs.BYTERANGE, 0) : null;
+        // EXT-X-MAP without a usable URI cannot be resolved; fail the plan
+        // instead of silently dropping the initialisation section.
+        if (!mapUrl || (attrs.BYTERANGE && !range)) invalidMap = true;
         pendingMap = mapUrl ? { url: mapUrl, range } : null;
+        continue;
+      }
+      if (line === '#EXT-X-DISCONTINUITY' || line.startsWith('#EXT-X-DISCONTINUITY:')) {
+        pendingDiscontinuity = true;
         continue;
       }
       if (line.startsWith('#EXT-X-BYTERANGE:')) {
@@ -178,6 +186,9 @@
         variantTag = null;
         continue;
       }
+      if (invalidMap) {
+        return { ok: false, reason: 'invalid-map', kind: '', variants: [], renditions, segments: [], duration: 0, live: false, endList };
+      }
       const range = pendingRange ? byteRange(pendingRange, rangeEnd) : null;
       if (range) rangeEnd = range.end + 1;
       else rangeEnd = 0;
@@ -189,12 +200,16 @@
         url,
         range,
         key,
+        // Each segment keeps the init map that was in effect when it was
+        // listed: EXT-X-MAP may change mid-playlist (ad breaks, codec switch).
         map: pendingMap ? { url: pendingMap.url, range: pendingMap.range } : null,
+        discontinuity: pendingDiscontinuity,
         duration: pendingDuration,
         programDateTime: pendingStreamProgram
       });
       pendingRange = '';
       pendingStreamProgram = '';
+      pendingDiscontinuity = false;
       duration += pendingDuration;
       pendingDuration = 0;
     }

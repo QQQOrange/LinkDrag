@@ -178,3 +178,19 @@ test('task items keep the checkbox inline', () => {
   assert.match(html, /<li class="md-task md-task-done"><input type="checkbox" disabled checked> done<\/li>/);
   assert.doesNotMatch(html, /<li[^>]*><input[^>]*> <p>/);
 });
+
+test('attribute escaping also neutralises single quotes', () => {
+  const html = markdownToHtml('[t](https://e.example/a\'b "it\'s")');
+  assert.match(html, /href="https:\/\/e\.example\/a&#39;b"/);
+  assert.match(html, /title="it&#39;s"/);
+  assert.ok(html.indexOf("a'b") === -1);
+});
+
+test('inline images refuse svg data urls but keep raster data urls', () => {
+  const svg = markdownToHtml('![x](data:image/svg+xml;base64,PHN2Zz48c2NyaXB0PmFsZXJ0KDEpPC9zY3JpcHQ+PC9zdmc+)');
+  assert.doesNotMatch(svg, /<img/);
+  const png = markdownToHtml('![x](data:image/png;base64,iVBORw0KGgo=)');
+  assert.match(png, /<img src="data:image\/png;base64,iVBORw0KGgo="/);
+  const remote = markdownToHtml('![x](https://img.example/a.webp)');
+  assert.match(remote, /<img src="https:\/\/img\.example\/a\.webp"/);
+});

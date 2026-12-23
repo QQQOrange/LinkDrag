@@ -15,6 +15,8 @@ const popup = read('extension/popup.css');
 const content = read('src/extension.content.js') + read('extension/content.css');
 const options = read('extension/options.css');
 const sidepanel = read('extension/sidepanel.css');
+const tokens = read('extension/tokens.css');
+const components = read('extension/components.css');
 
 const hostBlock = (css, selector) => {
   const start = css.indexOf(selector);
@@ -37,9 +39,20 @@ test('light palette matches the toolbar popup everywhere', () => {
   assert.equal(token(content, 'bg'), '#f4f6fb');
   assert.equal(token(content, 'text'), '#172033');
   assert.equal(token(content, 'muted'), '#69758c');
-  for (const css of [options, sidepanel]) {
-    assert.equal(token(css, 'accent'), '#4c6fe8');
+  // Extension pages share one token sheet instead of repeating the palette.
+  assert.equal(token(tokens, 'accent'), '#4c6fe8');
+  assert.equal(token(tokens, 'muted'), '#69758c');
+  for (const file of ['popup.html', 'options.html', 'sidepanel.html']) {
+    const html = read('extension/' + file);
+    assert.match(html, /<link rel="stylesheet" href="tokens\.css">/, file + ' loads tokens.css');
+    assert.match(html, /<link rel="stylesheet" href="components\.css">/, file + ' loads components.css');
   }
+  for (const css of [popup, options, sidepanel]) {
+    assert.doesNotMatch(css, /--muted:\s*#a0aac0/, 'dark secondary text must not fall back to the low-contrast grey');
+  }
+  // Dark secondary text stays readable on the navy surfaces (>= #b6c0d6).
+  const dark = tokens.slice(tokens.indexOf('prefers-color-scheme: dark'));
+  assert.match(dark, /--muted:\s*#b6c0d6/);
 });
 
 test('dark palette is the popup navy palette, not neutral grey', () => {
@@ -59,8 +72,10 @@ test('disabled buttons keep readable text instead of fading everything', () => {
   // The old rules faded the whole control to ~50%, which made the label vanish.
   assert.doesNotMatch(content, /\.summary-actions \.text-button:disabled\{opacity:\.48/);
   assert.doesNotMatch(content, /\.ldp-dl-btn:disabled\{opacity:\.55/);
-  assert.match(options, /button:disabled/);
-  assert.match(sidepanel, /button:disabled/);
+  // Extension pages share the same disabled rule through components.css.
+  assert.match(components, /button:disabled/);
+  assert.match(components, /color:color-mix\(in srgb,var\(--text\) 62%,var\(--muted\)\)!important/);
+  assert.match(components, /background:color-mix\(in srgb,var\(--muted\) 10%,var\(--surface\)\)!important/);
 });
 
 test('primary actions use the popup gradient, secondary actions stay neutral', () => {

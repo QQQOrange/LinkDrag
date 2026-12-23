@@ -6,6 +6,8 @@
   <title>LinkDrag</title>
   <link rel="icon" type="image/png" sizes="32x32" href="icons/32.png">
   <link rel="icon" type="image/png" sizes="128x128" href="icons/128.png">
+  <link rel="stylesheet" href="tokens.css">
+  <link rel="stylesheet" href="components.css">
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
@@ -13,71 +15,94 @@
     <img src="icons/48.png" alt="" width="34" height="34">
     <div class="brand-text">
       <strong>LinkDrag</strong>
-      <span>LinkDrag · <span id="version"></span></span>
+      <span><span data-i18n="popup.tagline">链接预览与内容工具</span> · <span id="version"></span></span>
     </div>
   </header>
 
   <div id="updateBanner" class="update-banner" hidden>
-    <div><strong>发现新版本</strong><span id="updateVersion"></span></div>
-    <button type="button" id="openUpdate">查看更新</button>
+    <div><strong data-i18n="popup.update.available">发现新版本</strong><span id="updateVersion"></span></div>
+    <button type="button" id="openUpdate" data-i18n="popup.update.view">查看更新</button>
   </div>
 
   <div id="unsupported" class="notice" hidden>
-    <strong>这个页面不能运行内容脚本</strong>
-    <p>chrome://、edge://、扩展商店和 PDF 内置查看器属于浏览器保护页面。请打开普通网页后再使用。</p>
+    <strong data-i18n="popup.unsupported.title">这个页面不能运行内容脚本</strong>
+    <p data-i18n="popup.unsupported.body">chrome://、edge://、扩展商店和 PDF 内置查看器属于浏览器保护页面。请打开普通网页后再使用。</p>
   </div>
 
   <main id="main" hidden>
     <section class="site-card">
       <div class="site-line">
-        <div class="site-name" id="siteName">当前站点</div>
+        <div class="site-name" id="siteName" data-i18n="popup.site.current">当前站点</div>
         <span id="statusPill" class="pill">读取中</span>
       </div>
       <div class="site-url" id="siteUrl"></div>
-      <div class="site-meta"><span id="previewCount">0 个预览</span><span id="shortcutHint">Alt+Shift+L 暂停/恢复本站</span></div>
+      <div class="site-meta"><span id="previewCount">0 个预览</span><span data-i18n="popup.site.shortcut">Alt+Shift+L 暂停/恢复本站</span></div>
     </section>
 
-    <section class="panel">
+    <section class="panel" aria-label="快捷开关" data-i18n-aria-label="popup.switches">
       <label class="switch-row">
-        <span><b>全局启用</b><small>关闭后所有网站都不再自动弹预览</small></span>
-        <input type="checkbox" id="globalEnabled">
+        <span><b data-i18n="popup.switch.global">全局启用</b><small data-i18n="popup.switch.globalDesc">关闭后所有网站都不再自动弹预览</small></span>
+        <input type="checkbox" id="globalEnabled" role="switch">
         <i class="switch" aria-hidden="true"></i>
       </label>
       <label class="switch-row">
-        <span><b>暂停当前站点</b><small>只影响这个域名，设置页仍可打开</small></span>
-        <input type="checkbox" id="sitePaused">
+        <span><b data-i18n="popup.switch.sitePaused">暂停当前站点</b><small data-i18n="popup.switch.sitePausedDesc">只影响这个域名，设置页仍可打开</small></span>
+        <input type="checkbox" id="sitePaused" role="switch">
         <i class="switch" aria-hidden="true"></i>
       </label>
       <label class="switch-row">
-        <span><b>悬停预览小窗</b><small>鼠标停留 600ms 出现整屏缩略图</small></span>
-        <input type="checkbox" id="hoverPeek">
+        <span><b data-i18n="popup.switch.hoverPeek">悬停预览小窗</b><small data-i18n="popup.switch.hoverPeekDesc">鼠标停留 600ms 出现整屏缩略图</small></span>
+        <input type="checkbox" id="hoverPeek" role="switch">
         <i class="switch" aria-hidden="true"></i>
       </label>
       <label class="switch-row">
-        <span><b>链接旁浮出按钮</b><small>链接右侧的小预览按钮</small></span>
-        <input type="checkbox" id="linkButton">
-        <i class="switch" aria-hidden="true"></i>
-      </label>
-      <label class="switch-row">
-        <span><b>图片拖拽高清预览</b><small>拖图片直接看原图，不打开缩略网页</small></span>
+        <span><b data-i18n="popup.switch.linkButton">链接旁浮出按钮</b><small data-i18n="popup.switch.linkButtonDesc">链接右侧的小预览按钮</small></span>
+        <input type="checkbox" id="linkButton" role="switch">
         <i class="switch" aria-hidden="true"></i>
       </label>
     </section>
 
-    <section class="quick-actions">
-      <button type="button" id="summaryPage" class="primary">总结当前网页</button>
-      <button type="button" id="summaryMedia">总结页面音视频</button>
-      <button type="button" id="downloadMedia" class="primary">下载页面视频</button>
-      <button type="button" id="captureFullPage">整页长截图</button>
-      <button type="button" id="openSidePanel">打开总结侧边栏</button>
-      <button type="button" id="openDownloadCenter" title="查看下载任务与下载历史">下载任务</button>
-      <button type="button" id="openSettings">页面内完整设置</button>
-      <button type="button" id="openHelp">使用说明</button>
-      <button type="button" id="openOptions">选项与诊断</button>
+    <section class="action-cards" aria-label="常用操作" data-i18n-aria-label="popup.actions">
+      <button type="button" id="summaryPage" class="action-card primary">
+        <svg class="action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3.5h8.5L19 8v12.5H6z"/><path d="M14.5 3.5V8H19"/><path d="M9 12.5h6M9 16h4"/></svg>
+        <span class="action-copy"><b data-i18n="popup.action.summaryPage">总结当前网页</b><small data-i18n="popup.action.summaryPageDesc">提炼正文要点与结论</small></span>
+      </button>
+      <button type="button" id="downloadMedia" class="action-card">
+        <svg class="action-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3.5v11"/><path d="M7.5 11 12 15.5 16.5 11"/><path d="M5 19.5h14"/></svg>
+        <span class="action-copy"><b data-i18n="popup.action.downloadMedia">下载页面视频</b><small data-i18n="popup.action.downloadMediaDesc">选择清晰度保存到本地</small></span>
+      </button>
+    </section>
+
+    <section class="action-list" aria-label="更多操作" data-i18n-aria-label="popup.more">
+      <button type="button" id="summaryMedia">
+        <svg class="list-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="8.5"/><path d="M10 8.8 15.2 12 10 15.2z"/></svg>
+        <span class="action-label" data-i18n="popup.action.summaryMedia">总结页面音视频</span>
+      </button>
+      <button type="button" id="captureFullPage">
+        <svg class="list-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 9V5.5A1.5 1.5 0 0 1 5.5 4H9M15 4h3.5A1.5 1.5 0 0 1 20 5.5V9M20 15v3.5a1.5 1.5 0 0 1-1.5 1.5H15M9 20H5.5A1.5 1.5 0 0 1 4 18.5V15M8 12h8"/></svg>
+        <span class="action-label" data-i18n="popup.action.captureFullPage">整页长截图</span>
+      </button>
+      <button type="button" id="openDownloadCenter" title="查看下载任务与下载历史">
+        <svg class="list-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4.5 6.5h15M4.5 12h9M4.5 17.5h6"/><path d="M15.5 11v8"/><path d="M13 16.5l2.5 2.5 2.5-2.5"/></svg>
+        <span class="action-label" data-i18n="popup.action.downloads">下载任务</span>
+        <span id="downloadBadge" class="action-badge" hidden></span>
+      </button>
+      <button type="button" id="openSidePanel">
+        <svg class="list-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="4" y="4.5" width="16" height="15" rx="2"/><path d="M14.5 4.5v15"/></svg>
+        <span class="action-label" data-i18n="popup.action.sidePanel">打开总结侧边栏</span>
+      </button>
+      <button type="button" id="openHelp">
+        <svg class="list-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="8.5"/><path d="M9.7 9.4a2.4 2.4 0 1 1 3.6 2c-.8.5-1.3 1-1.3 2"/><path d="M12 16.8h.01"/></svg>
+        <span class="action-label" data-i18n="popup.action.help">使用说明</span>
+      </button>
+      <button type="button" id="openSettings">
+        <svg class="list-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 7h10M18 7h2M4 17h2M10 17h10M4 12h6M14 12h6"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/><circle cx="12" cy="12" r="2"/></svg>
+        <span class="action-label" data-i18n="popup.action.settings">设置与诊断</span>
+      </button>
     </section>
 
     <section class="history">
-      <div class="section-head"><h2>最近预览</h2><span id="historyEmpty">暂无记录</span></div>
+      <div class="section-head"><h2 data-i18n="popup.history.title">最近预览</h2><span id="historyEmpty" data-i18n="popup.history.empty">暂无记录</span></div>
       <div id="historyList" class="history-list"></div>
     </section>
 
@@ -85,8 +110,7 @@
   </main>
 
   <footer>
-    <span>MV3 · 高权限扩展版</span>
-    <button type="button" id="footerOptions">设置</button>
+    <span data-i18n="popup.footer.local">设置与数据仅保存在本机</span>
   </footer>
 
   <script src="i18n.js"></script>

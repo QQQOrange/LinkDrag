@@ -1,5 +1,47 @@
 # 变更记录
 
+## v5.3.59 — 全量审计修复（下载内存与重复任务、密钥同步、流式渲染、权限边界）与扩展页视觉统一（2026-12-23）
+
+### 下载与内存
+
+- **离屏 Blob 与内存峰值**：默认下载路径的 object URL 过去只在 2 小时 TTL 后清理且从不 `revokeObjectURL`，长时间使用会持续占用内存。现在 `releaseCompletedResult()` 统一 revoke 并删除记录，`<a download>` 路径在 60 秒后自动释放（`scheduleAnchorRelease`），`releaseDownloadResult` 复用同一出口；离屏结果表清空后自动停掉 5 分钟定时器。
+- **大文件峰值**：`transcodeAudioToMp3` 改为逐 1152 采样块转 Int16，不再为整轨生成两份 `Int16Array`；离屏 SHA-256 只对 ≤64MB 的文件计算，避免 `arrayBuffer()` 让峰值翻倍；`downloader.js` 新增 `concatAndRelease` 并逐段释放分片引用，单分片不再复制，DASH/HLS 合流后及时丢弃原始流引用。
+- **AudioContext 泄漏**：`transcribeRemote` 与 `transcodeAudioToMp3` 在 `finally` 中关闭 `AudioContext`，解码失败或超时也不再占用 Chromium 每文档约 6 个的上限。
+- **重复下载**：后台 30 分钟超时重试同一 `jobId` 时，`offscreen.js` 会复用 `runningDownloadJobs` 中仍在运行的 Promise，不再启动第二次引擎下载；`finalizingDownloads` 改为 `finally` 释放，仍由 session 存活的 `ldp:dldone:<jobId>` 标记阻止重复保存。
+- **前端队列看门狗**：`dispatchDownloadTask` 增加 10 秒启动超时与 10 分钟无进度超时，后台/服务工作线程无响应时释放队列槽位、把任务标为失败并保留「重试」，不再永久卡住下载队列。
+- **Range 与 HLS 正确性**：分片下载中一旦服务端忽略 `Range` 返回 200 整文件，其余并发分片结果会被丢弃，不再拼出损坏文件；`hlsplan.js` 遇到 `EXT-X-MAP` 无可用 URI 时返回 `invalid-map`，并让每段保留当时生效的初始化段与 `EXT-X-DISCONTINUITY` 标记；下载器按段插入对应 init map（支持中途切换 map），不会重复下载 HLS 主清单里已带有的音频轨。
+
+### 隐私、安全与权限边界
+
+- **云同步密钥**：`cloudSyncSettings` 除既有 AI Key、Notion、Readwise、Webhook 外，再剔除 `ocrSiliconflowKey`、`ocrBaiduKey`、`ocrBaiduSecret`、`ocrCustomKey`；设置项文案同步改为「不含各类 API 密钥」。
+- **Hook 回包不再被请求覆盖 token**：`douyin_hook.js`、`media_hook.js` 中普通请求的消息不再改写 `hookToken`（`HELLO` 广播公开，页面脚本可伪造），回包优先使用会话 token。
+- **站点提取结果白名单重建**：`site_hook.js` 与 content 端对 `LPS_SITE_EXTRACT_RESULT` 的站点描述符、画质选项、字幕、封面、弹幕、分集与媒体 URL，按当前站点及已知 CDN 域名白名单重新清洗并限制数量/长度；`B 站/YouTube/抖音` 的 hook 回包 URL 也经过 `isSafeRemoteUrl` 校验，伪造字幕项会被过滤。
+- **Markdown 转义**：单引号转义为 `&#39;`；`safeSrc` 不再允许 `data:image/svg+xml`（可携带脚本），仅保留 png/jpeg/gif/webp。
+
+### 性能与生命周期
+
+- **流式总结增量渲染**：`src/extension.content.js` 新增 `createStreamingMarkdownRenderer`，稳定 Markdown 块只渲染并追加一次，只重绘短尾块；时间戳装饰在流式阶段按 300ms 节流，完成时仍整篇重绘一次，长回答不再每 tick `innerHTML` 全量重建（O(n²) → 近似线性）。
+- **存储写入节流与错误可见**：`writeStore` / `writeRaw` 走 `writeExtKey`，首写立即、250ms 内的连续写按 key 合并为一次 `chrome.storage.local.set`，`pagehide` / 页面隐藏时立刻冲刷；同时监听回调 `runtime.lastError` 与 Promise 拒绝，写入失败时提示「设置保存失败」而不是静默吞掉。
+- **常驻监听器收敛**：OCR 的 document 级 `MutationObserver` 仅在 OCR 按钮可见时挂载、隐藏即 `disconnect`；内容脚本的 4 个 `scroll` 监听合并为 1 个捕获阶段监听（`addGlobalScroll`），2 个 `mousemove` 监听合并为 1 个（`addGlobalMouseMove`）；会话兜底定时器发现窗口组合未变化时跳过整对象写盘。
+- **总结历史分片**：历史索引与每条回答分开存储（`_SUMMARY_HISTORY` 存 id 列表，回答存 `_SUMMARY_HISTORY_E_<id>`），旧数组格式首次读取自动迁移；删除记录同步清理分片；扩展存储未就绪时写入延后重试，避免空列表覆盖旧历史。
+- **后台请求预筛**：`background.js` 的媒体请求识别由逐 URL 正则改为 `looksLikeMediaRequest`（扩展名 Set + 子串预筛），所有 `webRequest` 不再跑正则。
+- **下载中心增量刷新**：任务行与合集组按 `jobId` / 合集键复用 DOM 节点，180ms 进度 tick 只就地更新文字与进度条宽度；合集展开/收起保留组内行状态。
+- **弹窗下载徽标**：后台新增 `ldp:getDownloadStatus`（统计未取消的运行中任务），弹窗「下载任务」显示进行中数量。
+
+### 界面与文案
+
+- **共享样式表**：新增 `extension/tokens.css`（与页面内 UI 同源的色板、字体、圆角与阴影；暗色 `--muted` 提升到 `#b6c0d6`，不再低于 7:1 对比度）与 `extension/components.css`（`focus-visible`、`sr-only`、保持文字可读的 `button:disabled`）；`popup.css`、`options.css`、`sidepanel.css` 只保留各自页面样式，`options.css` / `sidepanel.css` 不再重复定义色板与禁用按钮；三个页面统一先加载这两个共享文件。
+- **工具栏弹窗重做**：开关加上 `role="switch"`，主要操作改为带图标的操作卡片，其余操作收进列表；只保留一个「设置与诊断」入口（直接打开选项页，页面脚本未连接时也可用），移除重复的选项/页脚设置按钮与没有对应输入控件的「图片拖拽高清预览」假开关。
+- **选项页**：字段偏离默认值时高亮并出现「恢复默认」按钮；搜索命中的字段标题用 `<mark>` 高亮且切换语言后仍保留；「清除全部扩展数据」增加二次确认；移除已废弃的 `pageTint` 说明行与默认值（旧存档由 `normalizeSettings()` 清理）；字段标签支持两行显示。
+- **i18n**：`i18n.js` 新增 `MESSAGES` 键表与 `data-i18n` / `data-i18n-title` / `data-i18n-aria-label` 翻译，新界面不再依赖中文原文匹配，同时保留旧 `EXACT_EN` 兜底。
+- 说明文案同步：图片能力统一描述为「右键图片查看高清原图」，选项页页脚改为「数据与设置仅保存在本机」，移除「MV3 · 高权限扩展版」等旧标签。
+- 仓库整理：退役的 `extension/hls.js` 移入 `test/helpers/hls_legacy.js`，不再随扩展打包。
+
+### 测试
+
+- 新增 `test/download_center_incremental.test.js`（下载中心增量刷新与节点复用）、`test/media_request_filter.test.js`（新预筛与旧正则等价性）、`test/streaming_persist.test.js`（流式增量渲染与存储写入错误处理）、`test/summary_history_shards.test.js`（历史迁移、分片写入、40 条淘汰与删除）、`test/ui_listener_lifecycle.test.js`（OCR 观察器生命周期与滚动/鼠标监听合并）；扩充 `hook_security`、`downloader_engine`、`download_lifecycle`、`hls_plan`、`hls_download`、`markdown`、`ui_theme`、`settings_layout`、`summary_ui_533`、`image_ocr`、`dash_download` 等断言。
+- 验证：`python tools/build_content.py --check`、`python tools/build_settings_schema.py --check` 通过；`node tools/run_tests.js` 全量 **610/610** 通过；版本号升至 `5.3.59`（`README.md`、`package.json`、`extension/manifest.json`、`test/i18n_static.test.js`）；打包 `dist/LinkDrag-v5.3.59.zip`。
+
 ## v5.3.58 — 12 分钟视频时间戳只到 4 分多钟、总结先给 200 字总体概括、直接提取音轨优先（2026-12-23）
 
 ### 问题与根因（时间戳只覆盖到约 04:5x）

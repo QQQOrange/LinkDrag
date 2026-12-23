@@ -4,7 +4,7 @@
   'use strict';
 function markdownToHtml(source) {
   const esc = value => String(value == null ? '' : value)
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   const NAMED_ENTITIES = {
     amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
     copy: '©', reg: '®', trade: '™', hellip: '…', mdash: '—', ndash: '–',
@@ -29,9 +29,11 @@ function markdownToHtml(source) {
     const value = String(href || '').trim();
     return /^(https?:\/\/|mailto:)/i.test(value) ? value : '';
   };
+  // Inline SVG data URLs are scripts-capable documents; only raster images may
+  // be embedded.  Remote images must be plain http(s).
   const safeSrc = src => {
     const value = String(src || '').trim();
-    return /^(https?:\/\/|data:image\/(?:png|jpe?g|gif|webp|svg\+xml);base64,)/i.test(value) ? value : '';
+    return /^(https?:\/\/|data:image\/(?:png|jpe?g|gif|webp);base64,)/i.test(value) ? value : '';
   };
   const imageTag = (src, alt, title) => {
     const safe = safeSrc(src);
