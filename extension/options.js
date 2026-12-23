@@ -308,11 +308,11 @@ async function load() {
 
   const all = await storageGet(SETTINGS_KEY);
   const s = all[SETTINGS_KEY] && typeof all[SETTINGS_KEY] === 'object' ? all[SETTINGS_KEY] : {};
-  $('enabled').checked = s.enabled !== false;
-  $('contextMenu').checked = s.contextMenu !== false;
-  $('badgeCount').checked = s.badgeCount !== false;
+  // Extension-wide switches live in the shared schema below ("扩展集成"); the
+  // header only keeps the language quick switch.
   $('language').value = s.language === 'en' ? 'en' : 'zh-CN';
-  $('disabledSites').value = String(s.disabledSites || '');
+
+  loadAllSettings().catch(() => {});
 
   const updateAll = await storageGet(UPDATE_CONFIG_KEY);
   const updateConfig = updateAll[UPDATE_CONFIG_KEY] && typeof updateAll[UPDATE_CONFIG_KEY] === 'object'
@@ -460,22 +460,6 @@ async function load() {
     ? (bytes / 1024 / 1024).toFixed(2) + ' MB'
     : (bytes / 1024).toFixed(1) + ' KB';
 
-  $('saveBasic').addEventListener('click', async () => {
-    const current = await storageGet(SETTINGS_KEY);
-    const next = Object.assign({}, current[SETTINGS_KEY] && typeof current[SETTINGS_KEY] === 'object' ? current[SETTINGS_KEY] : {});
-    next.enabled = $('enabled').checked;
-    next.contextMenu = $('contextMenu').checked;
-    next.badgeCount = $('badgeCount').checked;
-    next.language = $('language').value === 'en' ? 'en' : 'zh-CN';
-    next.disabledSites = $('disabledSites').value.trim();
-    await storageSet({ [SETTINGS_KEY]: next });
-    if (I18N) {
-      I18N.setLanguage(next.language, false);
-      I18N.localizeDocument(document);
-    }
-    setState('saveState', tr('已保存，所有已打开网页会即时收到更新。', 'Saved. Open pages will receive the update immediately.'), 'good');
-  });
-
   $('saveAI').addEventListener('click', async () => {
     const provider = $('aiProvider').value || AI_DEFAULTS.provider;
     const providerMeta = AI_PROVIDERS.find(x => x.id === provider) || AI_PROVIDERS[0];
@@ -611,10 +595,14 @@ async function load() {
     }
   });
 
-  $('language').addEventListener('change', () => {
-    if (!I18N) return;
-    I18N.setLanguage($('language').value, false);
-    I18N.localizeDocument(document);
+  $('language').addEventListener('change', async () => {
+    const value = $('language').value === 'en' ? 'en' : 'zh-CN';
+    $('language').value = value;
+    if (I18N) {
+      I18N.setLanguage(value, false);
+      I18N.localizeDocument(document);
+    }
+    await saveSettingsField('language', value);
   });
 
   $('openPageSettings').addEventListener('click', openPageSettings);
@@ -657,5 +645,388 @@ async function load() {
     location.reload();
   });
 }
+
+
+/* ------------------------------------------------------------------------- *
+ * Full settings (shared schema with the in-page panel)
+ * ------------------------------------------------------------------------- */
+
+const SECRET_KEYS = new Set(['ocrSiliconflowKey', 'ocrBaiduKey', 'ocrBaiduSecret', 'ocrCustomKey']);
+const OCR_ENDPOINT = 'https://api.siliconflow.cn/v1/chat/completions';
+const SCHEMA = Array.isArray(window.__LPS_SETTINGS_SCHEMA__) ? window.__LPS_SETTINGS_SCHEMA__ : [];
+const SETTINGS_DEFAULTS = window.__LPS_SETTINGS_DEFAULTS__ || {};
+let settingsCache = {};
+let settingsSaveTimer = 0;
+let ocrModels = [];
+
+function settingsValue(key) {
+  if (key in settingsCache) return settingsCache[key];
+  if (key in SETTINGS_DEFAULTS) return SETTINGS_DEFAULTS[key];
+  return '';
+}
+
+async function saveSettingsField(key, value) {
+  settingsCache[key] = value;
+  if (key === 'language') {
+    // Keep the header quick switch and the localized document in sync when
+    // the language row inside the schema is edited.
+    const lang = value === 'en' ? 'en' : 'zh-CN';
+    const select = $('language');
+    if (select) select.value = lang;
+    if (I18N) {
+      I18N.setLanguage(lang, false);
+      I18N.localizeDocument(document);
+    }
+  }
+  try {
+    const all = await storageGet(SETTINGS_KEY);
+    const current = all[SETTINGS_KEY] && typeof all[SETTINGS_KEY] === 'object' ? all[SETTINGS_KEY] : {};
+    current[key] = value;
+    await storageSet({ [SETTINGS_KEY]: current });
+    const state = $('settingsState');
+    if (state) { state.textContent = '已保存 · ' + new Date().toLocaleTimeString(); state.className = 'save-state ok'; }
+  } catch (e) {
+    const state = $('settingsState');
+    if (state) { state.textContent = '保存失败：' + String((e && e.message) || e); state.className = 'save-state bad'; }
+  }
+}
+
+function scheduleSave(key, value) {
+  clearTimeout(settingsSaveTimer);
+  settingsSaveTimer = setTimeout(() => saveSettingsField(key, value), 320);
+}
+
+/** One labelled control for a schema field. */
+function buildField(key, label, type, options) {
+  const wrap = document.createElement('label');
+  wrap.className = 'field';
+  wrap.dataset.key = String(key).toLowerCase();
+  wrap.dataset.label = String(label || '').toLowerCase();
+  const title = document.createElement('span');
+  title.className = 'field-label';
+  title.textContent = label || key;
+  wrap.appendChild(title);
+
+  if (type === 'note') {
+    wrap.classList.add('field-note');
+    const note = document.createElement('small');
+    note.textContent = key;
+    wrap.innerHTML = '';
+    wrap.appendChild(note);
+    return wrap;
+  }
+
+  if (type === 'checkbox') {
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.checked = settingsValue(key) !== false;
+    input.addEventListener('change', () => saveSettingsField(key, input.checked));
+    wrap.appendChild(input);
+    return wrap;
+  }
+
+  if (type === 'select') {
+    const select = document.createElement('select');
+    for (const item of options || []) {
+      const option = document.createElement('option');
+      option.value = Array.isArray(item) ? item[0] : item;
+      option.textContent = Array.isArray(item) ? item[1] : item;
+      select.appendChild(option);
+    }
+    select.value = String(settingsValue(key) || '');
+    select.addEventListener('change', () => {
+      saveSettingsField(key, select.value);
+      if (key === 'ocrProvider') applyOcrProviderVisibility();
+    });
+    wrap.appendChild(select);
+    return wrap;
+  }
+
+  if (type === 'number') {
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.value = String(settingsValue(key) === '' ? '' : settingsValue(key));
+    input.addEventListener('input', () => scheduleSave(key, Number(input.value) || 0));
+    wrap.appendChild(input);
+    return wrap;
+  }
+
+  const input = document.createElement('input');
+  input.type = SECRET_KEYS.has(key) ? 'password' : 'text';
+  input.value = String(settingsValue(key) || '');
+  input.autocomplete = 'off';
+  input.spellcheck = false;
+  if (SECRET_KEYS.has(key)) {
+    input.dataset.secret = '1';
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'secret-toggle';
+    toggle.textContent = '显示';
+    toggle.addEventListener('click', () => {
+      const show = input.type === 'password';
+      input.type = show ? 'text' : 'password';
+      toggle.textContent = show ? '隐藏' : '显示';
+    });
+    const row = document.createElement('span');
+    row.className = 'secret-row';
+    row.appendChild(input);
+    row.appendChild(toggle);
+    wrap.appendChild(row);
+  } else {
+    wrap.appendChild(input);
+  }
+  input.addEventListener('input', () => scheduleSave(key, input.value));
+  return wrap;
+}
+
+/** OCR helpers: pull the provider's model list, filter it, and test the setup. */
+function ocrConfigFromForm() {
+  return {
+    provider: settingsValue('ocrProvider') || 'siliconflow',
+    siliconflowKey: settingsValue('ocrSiliconflowKey') || '',
+    siliconflowModel: settingsValue('ocrSiliconflowModel') || '',
+    baiduKey: settingsValue('ocrBaiduKey') || '',
+    baiduSecret: settingsValue('ocrBaiduSecret') || '',
+    baiduEndpoint: settingsValue('ocrBaiduEndpoint') || 'https://aip.baidubce.com',
+    customEndpoint: settingsValue('ocrCustomEndpoint') || '',
+    customKey: settingsValue('ocrCustomKey') || '',
+    customModel: settingsValue('ocrCustomModel') || ''
+  };
+}
+
+function setOcrStatus(text, tone) {
+  const node = $('ocrStatus');
+  if (!node) return;
+  node.textContent = text || '';
+  node.className = 'save-state' + (tone ? ' ' + tone : '');
+}
+
+function renderOcrModels() {
+  const list = $('ocrModelList');
+  const input = $('ocrModelInput');
+  if (!list) return;
+  list.innerHTML = '';
+  for (const name of ocrModels.slice(0, 400)) {
+    const option = document.createElement('option');
+    option.value = name;
+    list.appendChild(option);
+  }
+  if (input && !input.value) input.value = String(settingsValue('ocrSiliconflowModel') || '');
+  const count = $('ocrModelCount');
+  if (count) count.textContent = ocrModels.length ? '已拉取 ' + ocrModels.length + ' 个模型，直接在输入框里输入即过滤' : '';
+}
+
+async function fetchOcrModels() {
+  const button = $('ocrFetchModels');
+  if (button) { button.disabled = true; button.textContent = '拉取中…'; }
+  setOcrStatus('正在从硅基流动拉取模型列表…', '');
+  const reply = await sendBackground({
+    type: 'ldp:listModels',
+    endpoint: OCR_ENDPOINT,
+    apiKey: settingsValue('ocrSiliconflowKey') || ''
+  });
+  if (button) { button.disabled = false; button.textContent = '拉取模型'; }
+  if (!reply || !reply.ok) {
+    setOcrStatus('拉取失败：' + String((reply && (reply.detail || reply.reason)) || '没有返回'), 'bad');
+    return;
+  }
+  ocrModels = Array.isArray(reply.models) ? reply.models : [];
+  renderOcrModels();
+  setOcrStatus('已拉取 ' + ocrModels.length + ' 个模型', 'ok');
+}
+
+async function testOcrConfig() {
+  const button = $('ocrTestBtn');
+  if (button) { button.disabled = true; button.textContent = '测试中…'; }
+  setOcrStatus('正在测试连接…', '');
+  const reply = await sendBackground({ type: 'ldp:testOCR', config: ocrConfigFromForm() });
+  if (button) { button.disabled = false; button.textContent = '测试连接'; }
+  if (!reply || !reply.ok) {
+    setOcrStatus('连接失败：' + String((reply && (reply.detail || reply.reason)) || '没有返回'), 'bad');
+    return;
+  }
+  const elapsed = Number.isFinite(Number(reply.elapsed)) ? ' · ' + Number(reply.elapsed).toFixed(1) + ' 秒' : '';
+  setOcrStatus('连接成功' + elapsed + (reply.text ? ' · ' + String(reply.text).slice(0, 60) : ''), 'ok');
+}
+
+function buildOcrTools() {
+  const box = document.createElement('div');
+  box.className = 'ocr-tools';
+  // One text box only: it holds the model and doubles as the search field.
+  // "拉取模型" fills the datalist underneath, so typing filters the same field.
+  box.innerHTML = ''
+    + '<div class="ocr-tool-row ocr-model-row">'
+    + '  <input type="text" id="ocrModelInput" list="ocrModelList" placeholder="模型，例如 Qwen/Qwen2.5-VL-32B-Instruct" autocomplete="off" spellcheck="false">'
+    + '  <datalist id="ocrModelList"></datalist>'
+    + '  <button type="button" class="primary" id="ocrFetchModels">拉取模型</button>'
+    + '</div>'
+    + '<div class="ocr-tool-row">'
+    + '  <span id="ocrModelCount" class="muted"></span>'
+    + '  <button type="button" id="ocrTestBtn">测试连接</button>'
+    + '</div>'
+    + '<div id="ocrStatus" class="save-state" role="status"></div>';
+  return box;
+}
+
+/** Only the selected provider's fields stay visible. */
+const OCR_PROVIDER_FIELDS = {
+  siliconflow: ['ocrSiliconflowKey', 'ocrSiliconflowModel'],
+  baidu: ['ocrBaiduKey', 'ocrBaiduSecret', 'ocrBaiduEndpoint'],
+  custom: ['ocrCustomEndpoint', 'ocrCustomKey', 'ocrCustomModel']
+};
+
+function applyOcrProviderVisibility() {
+  const provider = String(settingsValue('ocrProvider') || 'siliconflow');
+  const lower = list => new Set(list.map(name => String(name).toLowerCase()));
+  const visible = lower(OCR_PROVIDER_FIELDS[provider] || OCR_PROVIDER_FIELDS.siliconflow);
+  const keys = lower(Object.values(OCR_PROVIDER_FIELDS).flat());
+  const host = $('allSettings');
+  if (!host) return;
+  host.querySelectorAll('.field').forEach(field => {
+    // dataset keys are lower-cased when the row is built.
+    const key = String(field.dataset.key || '').toLowerCase();
+    if (!keys.has(key)) return;
+    field.hidden = !visible.has(key);
+  });
+  // The model picker only makes sense for a vision provider.
+  const tools = $('ocrFetchModels');
+  if (tools && tools.parentElement) tools.parentElement.parentElement.hidden = provider === 'baidu';
+}
+
+function renderAllSettings() {
+  const host = $('allSettings');
+  if (!host || !SCHEMA.length) return;
+  host.innerHTML = '';
+  const nav = document.createElement('nav');
+  nav.className = 'settings-nav';
+  const content = document.createElement('div');
+  content.className = 'settings-content';
+  host.appendChild(nav);
+  host.appendChild(content);
+
+  const groups = [];
+  let group = null;
+  let fields = [];
+  let ocrTools = null;
+
+  const flushGroup = () => {
+    if (!group || !fields.length) return;
+    const grid = document.createElement('div');
+    grid.className = 'field-grid';
+    for (const field of fields) grid.appendChild(field);
+    group.body.appendChild(grid);
+  };
+
+  for (const entry of SCHEMA) {
+    if (!Array.isArray(entry) || !entry.length) continue;
+    if (entry.length === 1) {
+      flushGroup();
+      const section = document.createElement('section');
+      section.className = 'settings-group';
+      section.hidden = true;
+      const head = document.createElement('h3');
+      head.textContent = String(entry[0]);
+      section.appendChild(head);
+      const body = document.createElement('div');
+      section.appendChild(body);
+      content.appendChild(section);
+      group = { title: String(entry[0]), node: section, body, count: 0 };
+      groups.push(group);
+      fields = [];
+      if (String(entry[0]).indexOf('OCR') >= 0) {
+        ocrTools = buildOcrTools();
+        body.appendChild(ocrTools);
+      }
+      continue;
+    }
+    const [key, label, type, options] = entry;
+    fields.push(buildField(key, label, type, options));
+  }
+  flushGroup();
+
+  // One section at a time, with a clickable index on the left.
+  let activeIndex = 0;
+  const show = index => {
+    activeIndex = Math.max(0, Math.min(groups.length - 1, index));
+    groups.forEach((item, position) => { item.node.hidden = position !== activeIndex; });
+    nav.querySelectorAll('.settings-nav-item').forEach((button, position) => {
+      button.classList.toggle('active', position === activeIndex);
+    });
+    try { window.scrollTo({ top: host.getBoundingClientRect().top + window.scrollY - 16, behavior: 'smooth' }); } catch (e) { /* ignore */ }
+  };
+
+  groups.forEach((item, index) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'settings-nav-item' + (index === 0 ? ' active' : '');
+    button.textContent = item.title;
+    button.addEventListener('click', () => show(index));
+    nav.appendChild(button);
+  });
+
+  if (ocrTools) {
+    const input = ocrTools.querySelector('#ocrModelInput');
+    if (input) {
+      input.value = String(settingsValue('ocrSiliconflowModel') || '');
+      input.addEventListener('input', () => scheduleSave('ocrSiliconflowModel', input.value));
+      input.addEventListener('change', () => saveSettingsField('ocrSiliconflowModel', input.value));
+    }
+    const fetchBtn = ocrTools.querySelector('#ocrFetchModels');
+    if (fetchBtn) fetchBtn.addEventListener('click', fetchOcrModels);
+    const testBtn = ocrTools.querySelector('#ocrTestBtn');
+    if (testBtn) testBtn.addEventListener('click', testOcrConfig);
+    renderOcrModels();
+  }
+  applyOcrProviderVisibility();
+  if (groups.length) show(0);
+
+  const count = $('settingsCount');
+  if (count) count.textContent = groups.length + ' 个分组 · ' + content.querySelectorAll('.field').length + ' 项设置';
+  host.dataset.groups = String(groups.length);
+}
+
+function installSettingsFilter() {
+  const input = $('settingsFilter');
+  if (!input) return;
+  input.addEventListener('input', () => {
+    const keyword = input.value.trim().toLowerCase();
+    const host = $('allSettings');
+    if (!host) return;
+    const navButtons = Array.from(host.querySelectorAll('.settings-nav-item'));
+    let firstHit = -1;
+    host.querySelectorAll('.settings-group').forEach((group, index) => {
+      const heading = String((group.querySelector('h3') || {}).textContent || '').toLowerCase();
+      const groupHit = !!keyword && heading.indexOf(keyword) >= 0;
+      let visible = 0;
+      group.querySelectorAll('.field').forEach(field => {
+        const hit = !keyword || groupHit
+          || String(field.dataset.key || '').indexOf(keyword) >= 0
+          || String(field.dataset.label || '').indexOf(keyword) >= 0;
+        field.hidden = !hit;
+        if (hit) visible += 1;
+      });
+      const nav = navButtons[index];
+      if (nav) nav.classList.toggle('has-hit', !!keyword && visible > 0);
+      if (visible > 0 && firstHit < 0) firstHit = index;
+    });
+    if (!keyword) {
+      // Clearing the search must not reveal the OCR fields of other providers.
+      applyOcrProviderVisibility();
+      return;
+    }
+    // Show the group of the first hit instead of leaving the reader on an
+    // empty page.
+    const buttons = navButtons;
+    if (firstHit >= 0 && buttons[firstHit]) buttons[firstHit].click();
+  });
+}
+
+async function loadAllSettings() {
+  const all = await storageGet(SETTINGS_KEY);
+  settingsCache = all[SETTINGS_KEY] && typeof all[SETTINGS_KEY] === 'object' ? all[SETTINGS_KEY] : {};
+  renderAllSettings();
+  installSettingsFilter();
+}
+
 
 document.addEventListener('DOMContentLoaded', load);

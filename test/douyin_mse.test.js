@@ -64,15 +64,19 @@ test('detail extraction returns the audio-only DASH track before background musi
 
 test('content accepts a server detail id that matches the canonical video page', () => {
   assert.match(content, /function douyinDetailBoundId/);
-  assert.match(content, /pageVideoId && detailId === pageVideoId/);
+  assert.match(content, /if \(pageVideoId\) return detailId === pageVideoId \? detailId : '';/);
   assert.match(content, /detail\.audio && detail\.audio\.length/);
   assert.match(content, /candidate\.kind = 'audio'/);
   assert.match(content, /state\.boundAwemeId = detailId/);
+  // Feed overlays without an id in the URL are bound by the duration check
+  // above and by the id the hook resolved from the marked clicked player.
+  assert.match(content, /return detailId;\n  \}/);
 });
 
 test('canonical video pages request detail even without a DOM id', () => {
   assert.match(content, /canonicalVideoPage = \/\\\/video\\\/\\d\+\/\.test\(location\.pathname\)/);
-  assert.match(content, /\(currentId \|\| canonicalVideoPage\) \? await requestDouyinDetail/);
+  assert.match(content, /const detail = await requestDouyinDetail\(currentId, anchorVideo\);/);
+  assert.match(content, /currentDouyinAwemeId\(anchorVideo\) \|\| douyinModalClipId\(\)/);
 });
 
 test('detail download keeps the muxed video and audio-only track as candidates', () => {

@@ -70,30 +70,40 @@ test('a manifest with no usable representations is reported, not silently empty'
   assert.equal(parsed.reason, 'empty-mpd');
 });
 
-test('the background resolves DASH through the shared parser', () => {
-  const source = fs.readFileSync(path.join(__dirname, '..', 'extension', 'background.js'), 'utf8');
-  assert.match(source, /async function resolveDashManifest\(url\)/);
-  assert.match(source, /type === 'ldp:dashManifest'/);
-  assert.match(source, /parser\.parseDash\(text, target\)/);
+test('the sniffer classifies MPD requests and the offscreen engine parses them', () => {
+  const root = path.join(__dirname, '..', 'extension');
+  const background = fs.readFileSync(path.join(root, 'background.js'), 'utf8');
+  const html = fs.readFileSync(path.join(root, 'offscreen.html'), 'utf8');
+  const engine = fs.readFileSync(path.join(root, 'engines', 'downloader.js'), 'utf8');
   // The sniffer must classify .mpd so the panel can offer a download.
-  assert.match(source, /DASH_REQUEST_RE/);
-  assert.match(source, /return 'dash'/);
+  assert.match(background, /DASH_REQUEST_RE/);
+  assert.match(background, /return 'dash'/);
+  // The offscreen engine owns the manifest parsing and track merging.
+  assert.match(html, /engines\/dash\.js/);
+  assert.match(html, /engines\/hlsplan\.js/);
+  assert.match(engine, /function isMpd\(/);
+  assert.match(engine, /async function downloadDash\(env, manifestUrl, source, options\)/);
+  // The legacy background RPC resolver is gone.
+  assert.doesNotMatch(background, /resolveDashManifest/);
+  assert.doesNotMatch(background, /ldp:dashManifest/);
 });
 
-test('the content script downloads DASH video and audio separately', () => {
+test('the content script downloads DASH through the offscreen engine', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'extension.content.js'), 'utf8');
   assert.match(source, /async function downloadDashStream\(item, manifestUrl, options\)/);
-  assert.match(source, /namespace: 'LPS_EXT', type: 'ldp:dashManifest'/);
-  // Both tracks are saved through the extension channel.
-  assert.match(source, /await proxyDownload\(item, \{ url: video\.url/);
-  assert.match(source, /await proxyDownload\(item, \{ url: audio\.url/);
+  // The manifest URL is handed to the engine, which downloads both tracks and
+  // merges them into one MP4 instead of chasing separate manifests in the page.
+  assert.match(source, /runEngineSourceJob\(item, \{ url: manifestUrl, srcKind: 'dash' \}/);
+  assert.match(source, /kind: opts\.kind === 'audio' \? 'audio' : 'video'/);
   assert.match(source, /srcKind = 'dash'/);
   assert.match(source, /srcKind === 'dash'/);
+  assert.doesNotMatch(source, /ldp:dashManifest/);
+  assert.doesNotMatch(source, /type: 'ldp:proxyDownload'/);
 });
 
 test('every bridge call carries the namespace the background requires', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'extension.content.js'), 'utf8');
-  for (const type of ['ldp:proxyDownload', 'ldp:dashManifest', 'ldp:hlsPlaylist', 'ldp:hlsSegment', 'ldp:getCapturedMedia']) {
+  for (const type of ['ldp:downloadJob', 'ldp:downloadCancel', 'ldp:downloadMedia', 'ldp:getCapturedMedia']) {
     const at = source.indexOf("type: '" + type + "'");
     assert.ok(at > 0, type + ' missing');
     const before = source.slice(Math.max(0, at - 300), at);

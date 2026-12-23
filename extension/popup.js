@@ -99,7 +99,6 @@ function render() {
   ui.sitePaused.checked = sitePaused;
   ui.hoverPeek.checked = status.hoverPeek !== false;
   ui.linkButton.checked = status.linkButton !== false;
-  ui.imageDragPreview.checked = status.imageDragPreview !== false;
   ui.openSettings.disabled = !contentReady;
   ui.openHelp.disabled = !contentReady;
 }
@@ -259,10 +258,12 @@ async function init() {
   ui.sitePaused = $('sitePaused');
   ui.hoverPeek = $('hoverPeek');
   ui.linkButton = $('linkButton');
-  ui.imageDragPreview = $('imageDragPreview');
   ui.openSettings = $('openSettings');
   ui.summaryPage = $('summaryPage');
   ui.summaryMedia = $('summaryMedia');
+  ui.downloadMedia = $('downloadMedia');
+  ui.openDownloadCenter = $('openDownloadCenter');
+  ui.captureFullPage = $('captureFullPage');
   ui.openSidePanel = $('openSidePanel');
   ui.openHelp = $('openHelp');
   ui.openOptions = $('openOptions');
@@ -311,7 +312,6 @@ async function init() {
       count: 0,
       hoverPeek: stored.hoverPeek !== false,
       linkButton: stored.linkButton !== false,
-      imageDragPreview: stored.imageDragPreview !== false,
       host: hostOf(activeTab.url)
     };
     setMessage(tr('页面脚本未连接。可刷新页面，或点击下方「选项与诊断」检查权限。', 'The page script is not connected. Refresh the page or open Options & diagnostics to check permissions.'), 'bad');
@@ -326,10 +326,22 @@ async function init() {
   ui.sitePaused.addEventListener('change', () => toggleSite());
   ui.hoverPeek.addEventListener('change', () => applySetting('hoverPeek', ui.hoverPeek.checked));
   ui.linkButton.addEventListener('change', () => applySetting('linkButton', ui.linkButton.checked));
-  ui.imageDragPreview.addEventListener('change', () => applySetting('imageDragPreview', ui.imageDragPreview.checked));
   ui.openSettings.addEventListener('click', () => openInPage('ldp:open-settings'));
   ui.summaryPage.addEventListener('click', () => openInPage('ldp:summary-page'));
   ui.summaryMedia.addEventListener('click', () => openInPage('ldp:summary-media'));
+  ui.downloadMedia.addEventListener('click', () => openInPage('ldp:download-dialog'));
+  ui.openDownloadCenter.addEventListener('click', () => openInPage('ldp:open-download-center'));
+  ui.captureFullPage.addEventListener('click', () => {
+    // Close the popup before capturing: captureVisibleTab only works while the
+    // tab's own window has focus, and the popup window holds it right now.
+    if (!contentReady) {
+      setMessage(tr('页面脚本尚未连接，请刷新页面后重试', 'The page script is not connected yet. Refresh and try again.'), 'bad');
+      return;
+    }
+    sendTab('ldp:capture-fullpage');
+    setMessage(tr('已开始整页截图，进度显示在网页上', 'Full-page capture started; progress is shown on the page'), 'good');
+    setTimeout(() => { try { window.close(); } catch (e) { /* ignore */ } }, 260);
+  });
   ui.openSidePanel.addEventListener('click', async () => {
     try {
       const win = await new Promise(resolve => chrome.windows.getCurrent(resolve));

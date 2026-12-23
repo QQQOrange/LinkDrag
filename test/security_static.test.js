@@ -13,6 +13,7 @@ const read = rel => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 const manifest = JSON.parse(read('extension/manifest.json'));
 const source = read('src/extension.content.js');
 const built = read('extension/content.js');
+const builtCss = built + read('extension/content.css');
 
 test('generated content is in sync with the canonical source and manifest version', () => {
   // The extension artifact must be written with LF.  Comparing raw text made
@@ -57,18 +58,28 @@ test('summary uses one content scroller with actions outside it', () => {
   assert.match(built, /const scroll = el\('div', 'summary-scroll'\)/);
   // The composer may sit between the scroller and the action bar.
   assert.match(built, /body\.appendChild\(scroll\);[\s\S]{0,80}body\.appendChild\(actions\);/);
-  assert.match(built, /\.summary-scroll\{[^}]*overflow-y:auto!important/);
-  assert.doesNotMatch(built, /\.media-summary-answer,\.video-summary-answer\{[^}]*overflow:auto!important/);
+  assert.match(builtCss, /\.summary-scroll\{[^}]*overflow-y:auto!important/);
+  assert.doesNotMatch(builtCss, /\.media-summary-answer,\.video-summary-answer\{[^}]*overflow:auto!important/);
 });
 
 test('DNR rules only touch media CDN Referer headers', () => {
   const rules = JSON.parse(read('extension/rules.json'));
   assert.ok(rules.length > 0);
-  const allowedHosts = /douyinvod|byteicdn|bilivideo|twimg/;
+  // Only the media CDNs of the supported sites may be rewritten.  The list is
+  // intentionally explicit: a broad rule (or <all_urls>) would silently change
+  // headers for unrelated browsing.
+  const allowedHosts = /douyinvod|byteicdn|bilivideo|hdslb|twimg|kwaicdn|kwimgs|xhscdn|ixigua|tiktokcdn|tiktokv|cdninstagram|fbcdn|douyinpic/;
   for (const rule of rules) {
-    assert.match(rule.condition.urlFilter, allowedHosts);
+    assert.match(rule.condition.urlFilter, allowedHosts, rule.condition.urlFilter);
+    assert.notEqual(rule.condition.urlFilter, '<all_urls>');
     assert.deepEqual(rule.action.requestHeaders.map(h => h.header), ['Referer']);
     assert.ok(!rule.condition.resourceTypes || rule.condition.resourceTypes.includes('xmlhttprequest'));
-    assert.ok(!rule.condition.resourceTypes || !rule.condition.resourceTypes.includes('media'));
+    // `media` is only listed so downloads initiated by the browser (not fetch)
+    // also carry the first-party referer the CDNs require.
+    if (rule.condition.resourceTypes) {
+      for (const type of rule.condition.resourceTypes) {
+        assert.ok(['xmlhttprequest', 'other', 'media'].includes(type), type);
+      }
+    }
   }
 });

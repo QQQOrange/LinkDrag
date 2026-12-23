@@ -1,5 +1,17 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><title>LPS Audio</title></head>
-<body><script src="offscreen.js"></script></body>
+<head>
+  <meta charset="utf-8">
+  <title>LinkDrag · background media</title>
+</head>
+<body>
+<!-- Pure-function engines first, then the downloader, then the message handler. -->
+<script src="engines/hlsplan.js"></script>
+<script src="engines/dash.js"></script>
+<script src="engines/mp4.js"></script>
+<script src="engines/mp2t.js"></script>
+<script src="engines/lame.min.js"></script>
+  <script src="engines/downloader.js"></script>
+<script src="offscreen.js"></script>
+</body>
 </html>

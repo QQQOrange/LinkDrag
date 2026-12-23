@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check generated content scripts are up to date
+        run: python tools/build_content.py --check
+
+      - name: Syntax check scripts
+        run: |
+          for file in extension/*.js extension/engines/*.js src/extension.content.js tools/*.js; do
+            [ -f "$file" ] || continue
+            node --check "$file"
+          done
+          python -m py_compile tools/build_content.py
+
+      - name: Run unit tests
+        run: node tools/run_tests.js

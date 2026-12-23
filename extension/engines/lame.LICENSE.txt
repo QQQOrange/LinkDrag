@@ -1,0 +1,3 @@
+lamejs (https://github.com/zhuker/lamejs) is distributed under the GNU Lesser General Public License v3.0 (LGPL-3.0).
+Source: https://github.com/zhuker/lamejs
+Bundled encoder: lame.min.js 1.2.1

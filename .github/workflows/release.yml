@@ -15,20 +15,55 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check generated content scripts are up to date
+        run: python tools/build_content.py --check
+
+      - name: Run unit tests
+        run: node tools/run_tests.js
+
+      - name: Verify tag matches manifest version
+        id: version
+        run: |
+          VERSION=$(python -c "import json; print(json.load(open('extension/manifest.json', encoding='utf-8'))['version'])")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [ "v$VERSION" != "${GITHUB_REF_NAME}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match extension/manifest.json version v$VERSION" >&2
+            exit 1
+          fi
+
       - name: Build extension ZIP
         run: |
           cd extension
+          rm -rf _metadata
           zip -r "../LinkDrag-${GITHUB_REF_NAME}.zip" .
+
+      - name: Extract release notes from CHANGELOG
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python - <<'PY'
+          import io, os, re
+          version = os.environ['VERSION']
+          text = io.open('CHANGELOG.md', encoding='utf-8').read()
+          pattern = re.compile(r'^## v' + re.escape(version) + r'\b.*?(?=^## v|\Z)', re.M | re.S)
+          match = pattern.search(text)
+          notes = match.group(0).strip() if match else 'See CHANGELOG.md for details.'
+          io.open('release-notes.md', 'w', encoding='utf-8').write(notes + '\n')
+          PY
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
           files: LinkDrag-*.zip
+          body_path: release-notes.md
           generate_release_notes: true
-          body: |
-            LinkDrag first public release.
-
-            - Link preview windows, image preview, reader mode and snapshots
-            - AI page and media summaries with SRT subtitle export
-            - Simplified Chinese and English UI
-            - Douyin/YouTube/Bilibili media discovery improvements

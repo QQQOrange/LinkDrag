@@ -1,5 +1,1102 @@
 # 变更记录
 
+## v5.3.58 — 12 分钟视频时间戳只到 4 分多钟、总结先给 200 字总体概括、直接提取音轨优先（2026-12-23）
+
+### 问题与根因（时间戳只覆盖到约 04:5x）
+1. **单 part ASR 把整段转写压进前 300 秒（核心根因）**：视频直链走 URL 后备时，后台 `mediaSummary` 把整段音频作为一个 data URL 上传 ASR（`chunks = [dataUrl]`），返回 1 个 part，却仍按固定分块回传 `chunkSeconds: 300`。`summaryCuesFromChunks` 于是把这 12 分钟的全部句子按字数比例塞进 `[0, 300]`。用 Node 复现：`summaryCuesFromChunks([text], 300, 720)` 得到 `lastStart = 295、lastEnd = 300`，`timestampedTranscript` 末尾只到 `[04:50]`，与「最多显示到 4 分多钟」完全吻合（正常 3 个 part 时 `lastStart = 715.2、lastEnd = 720`）。
+2. **非流式回退被 22000 字符截断（次要根因）**：`fallbackVideoSummary` 使用 `action:'summary'`，`aiPrompt` 原来只在 `action === 'video'` 时给 40000 字符预算，回退路径只拿到 22000，带时间戳转写的后半段直接被丢弃，模型看不到后段自然写不出后段的时间戳。
+3. **时长缺失时后段章节拿不到派生时间戳**：`state.transcriptDuration` 只取 `result.duration / candidate.duration`，两者都为 0 时，`decorateSummaryTimestamps` 无法为未显式标注的章节插值定位。
+
+### 修复前后行为
+- **修复前**：12 分钟视频的时间轴被压缩在 0–300 秒内，分段细则的 `[mm:ss]` 最远只到 4 分多钟，点击后段内容也会跳到视频前半段；非流式回退时转写尾巴被截断，后段直接缺失；没有时长时后段章节没有时间戳。
+- **修复后**：`summaryCuesFromChunks` 在 part 数少于 `ceil(total / span)` 时，由最后一个有内容的 part 吸收剩余时长，时间轴按真实总时长铺开；后台单 part 时 `chunkSeconds` 回传真实 `duration`；`state.transcriptDuration` 用 cue 最大 `end` 兜底，`decorateSummaryTimestamps` 在 `duration` 缺失时同样用 cues 末尾兜底；`action:'summary' && request.timestamps` 与 `action:'video'` 同享 40000 字符预算。修复后同一复现用例最后 cue 覆盖到 720 秒、末尾时间戳 ≥ `[11:00]`，仍保持单调且不超过总时长。
+- **不回归**：正常固定分块（如 3 part/300s/720s）分窗不变；短单 part 仍落在 60 秒内；总时长缺失且仅一个 part 仍返回 `[]`；`timestampedTranscript` 仍限制 26000 字符并整行截断；时间戳仍只出现在标题/段落/列表项开头，不进入句中。
+
+### 输出顺序调整（先总体概括，再分段细则）
+- 新增 `SUMMARY_OVERVIEW_PROMPT` 并统一接入 `MEDIA_VIDEO_PROMPT`、`MEDIA_AUDIO_PROMPT` 与 content 端 4 处 `summaryPrompt`（`fallbackVideoSummary`、`streamVideoSummary`、`streamMediaTextSummary` 的流式请求与回退）；后台 `aiPrompt` 的默认 `videoPrompt` 与 `timeRule` 同步改写；`options.html` 两个提示词输入框的占位符同步为「约 200 字总体概括 + 带时间戳的分段细则」。
+- 新结构：先输出一段约 200 字（180–220 字）的完整段落，概括整个视频的核心主题、主要观点和结论（不加标题、不用列表、不写时间戳）；随后用 Markdown `##` 二级标题按时间顺序给出带时间戳的分段细则，完整保留每个时间段的细则、论据、案例和数据，不省略或合并后段；标题/段落/列表项开头标 `[mm:ss]`，必须照抄转写行首出现过的时间，不得自行换算或编造；时间戳需覆盖视频从开头到结尾的完整时长。
+- 现有 TOC 与时间戳装饰逻辑无需改动即可继续工作（`##` 小节标题仍被 `collectSummaryHeadings` 收集，时间戳仍位于标题/段落开头）。
+
+### 音轨提取：直接提取优先，不再长期卡在后台倍速捕获
+- **直接离线提取前置**：非抖音页面、候选为 `video` 且带 `http(s)` 直链（非 `dash`/`stream`）时，在本地捕获与后台捕获之前先走 `requestRemoteTranscript({ url, referer, maxBytes: 110MB, duration }, onSlow, 270000)`：离屏文档下载媒体 → 16 kHz 解码音轨 → 300 秒固定分块并发 ASR，进度显示「正在直接提取视频音轨…已等待 N 秒」，成功后直接进入总结并跳过捕获。抖音原本就有 `requestDescriptorTranscript` 直链优先路径，不受影响。
+- **超时放宽**：`transcribeRemoteAudio` 210 秒 → 300 秒，避免长视频下载 + 解码 + 三分块 ASR 被提前判超时；内容脚本仍按调用点各自限制。
+- **后台捕获停滞看门狗**：`captureMediaElementAudio`（Web Audio）与 `captureStreamAudio`（MediaRecorder）在等待捕获完成时每 1 秒检查 `video.currentTime`，若连续 6 秒没有推进（自动播放被拦截、隐藏克隆停滞等），立即结束本次捕获，不再空转数分钟；捕获仅作为直接提取失败后的最后兜底。
+
+### 主要改动
+- `extension/ai-summary-format.js`：`summaryCuesFromChunks` 记录 `lastFilled`，最后一个有内容的 part 在名义结束早于总时长时吸收剩余时长；`decorateSummaryTimestamps` 的 `duration` 缺失时用 cues 最大 `end` 兜底。
+- `extension/background.js`：`mediaSummary` 的 `returnTranscript` 在单 part 且 `request.duration > 0` 时回传 `chunkSeconds = Number(request.duration)`；`aiPrompt` 的 `videoTranscriptTask` 包含 `action === 'summary' && request.timestamps`（`textLimit` 40000）；默认 `videoPrompt`/`timeRule` 改为「约 200 字总体概括 → `##` 带时间戳分段细则」；`transcribeRemoteAudio` 超时 300 秒。
+- `src/extension.content.js`：新增 `SUMMARY_OVERVIEW_PROMPT`；重写 `MEDIA_VIDEO_PROMPT`/`MEDIA_AUDIO_PROMPT`；4 处 `summaryPrompt` 追加总体概括要求；`startMediaSummary` 回填 `state.transcriptDuration` 时用 `Math.round(cueEnd)` 兜底；新增非抖音直链视频直接提取音轨分支（270 秒超时、110 MB 上限、`remoteTranscriptCues`）；两个捕获函数增加 6 秒无进度看门狗。
+- `extension/options.html`：媒体提示词输入框占位符更新为新输出结构说明。
+- 测试：`test/timestamps.test.js` 更新 `videoTranscriptTask`/`textLimit` 断言；`test/summary_timestamp_position.test.js` 新增 1 项（duration 缺失时用最后 cue 兜底）；新增 `test/summary_full_timeline_order.test.js` 6 项（12 分钟单 part 铺满时间轴、固定分块回归、后台单 part `chunkSeconds` 与 content 兜底、总体概括先于分段细则、直接音频提取先于捕获、捕获 6 秒停滞退出）。
+
+验证：`python tools/build_content.py`（`--check` 通过）、`node --check`（ai-summary-format/background/content/测试文件）、`node tools/run_tests.js` 全量 **570/570** 通过（原 563 + 新增 7）。版本号升至 `5.3.58`（`README.md`、`package.json`、`extension/manifest.json`、`test/i18n_static.test.js`）。
+
+## v5.3.57 — 抖音精选推荐页 AI 总结卡在「正在提取音轨」修复（2026-12-23）
+
+### 问题与共同根因
+抖音精选推荐页（`https://www.douyin.com/jingxuan`）无论直接对首个视频点「AI 总结」，还是先点开进入详情/播放页再点「AI 总结」，都会停在「正在（抖音）提取音轨」：
+
+1. **绑定 ID 丢失（音轨地址解析）**：`/jingxuan` 地址栏没有 `/video/<id>`；旧代码在锚点 DOM 属性/React 取不到 id 时 `canonicalVideoPage` 为 false，`requestDouyinDetail` 被跳过；而 `douyinDetailBoundId` 在 `currentId` 为空时只接受 `/video/<id>` 路径，SPA 弹层（路径仍是 `/jingxuan`、仅带 `?modal_id=`/`?aweme_id=`）返回的详情也被判为不可信丢弃，播放器只能停在 blob 上。
+2. **错误音轨候选污染（`douyinAudioTracksForVideo`）**：blob/MediaSource 播放器没有 `l` 请求日志参数，旧逻辑仍把最近 4 条 audio 请求当作绑定音轨塞入候选；`boundAudioCandidates` 在 `boundAwemeId` 为空时全部放行，于是一个个远程转写 180 秒，界面长期停在读取音轨。
+3. **MSE 音轨被视频分片挤出（`extension/douyin_hook.js`）**：72MB 总量上限按时间淘汰最旧分片，连续的视频 SourceBuffer 追加很快把体积很小的音频分片挤掉；且快照为空时不会用当前播放器的 blob 再取一次，导致 MSE 重构拿不到音轨。
+4. **描述符无 ID + 嗅探源长超时（`site_hook.js` / `requestDescriptorTranscript`）**：描述符请求未带 `videoId`（`/jingxuan` 下 `currentDouyinAwemeId()` 为空），`site_hook.readDouyin` 只能靠 SSR 首条或猜测；取不到可信描述符时 `buildFallbackDescriptor` 以 `site:'sniffed'` 把邻近/广告/过期 URL 全塞进 options，旧逻辑最多尝试 3 个源、每个最长 180 秒且无进度反馈，直到 5 分钟总 watchdog 才结束。
+
+### 修复前后行为
+- **修复前**：直接点首个视频 → 详情请求被跳过/拒绝，MSE 音频分片常缺失，随后被未归属的 audio 候选和 3×180 秒嗅探源拖住；点开详情后 → `?modal_id=` 详情响应被 `douyinDetailBoundId` 拒绝，仍落入同一慢路径，表现为长时间停在「正在提取音轨」。
+- **修复后**：两条路径都会先带绑定 id（或由 MAIN world 钩子根据被标记的点击播放器/最近 API 请求解析）请求抖音详情，拿到 `bit_rate_audio` 后直接走独立音轨转写；详情不可用时才依次走 MSE（保留音频分片 + 实时重试）→ 严格归属的独立音频候选（最长 90 秒）→ 带 `videoId` 的站点描述符（`sniffed` 仅 1 个源/60 秒，每 15 秒更新「已等待 N 秒」并可随取消/重试立即停止），不会再无限停留。
+- **不回归**：非抖音页面保持原有 `requestDescriptorTranscript(item, expectedDuration, 1)` 本地/描述符逻辑；抖音直接 URL 播放器仍按 `l` 参数配对音轨；MSE 请求仍按 `owner` 归属并只取当前播放器的 audio SourceBuffer；抖音合集/博主批量下载与单视频下载的候选与绑定逻辑未改。
+
+### 主要改动
+- `src/extension.content.js`：新增 `douyinModalClipId()` 并在 `targetAwemeId`、详情分支、`requestDescriptorTranscript` 中使用；详情块对抖音/iesdouyin 始终尝试 `requestDouyinDetail(currentId, anchorVideo)`；`douyinDetailBoundId` 接受 `?modal_id=`/`?aweme_id=`，无 URL id 的推荐流详情经时长校验后接受；`douyinAudioTracksForVideo` 对 blob 源返回 `[]`；`boundAudioCandidates` 与 MSE 后的音频兜底对抖音严格按同一 aweme id / `entry.paired` / 锚点元素过滤（最多 2 条，远程转写 90 秒上限）；MSE 分支快照为空时用当前播放器 blob 重试一次，并对取消/`runToken` 变化即时返回；`requestRemoteTranscript` 支持自定义 `timeoutMs`；`requestDescriptorTranscript` 支持 `options`（`timeoutMs`、`cancelled`、`onSlow`），传递 `videoId`，`sniffed` 仅 1 源/60 秒；抖音直链分支传 2 次/90 秒并每 15 秒刷新状态与进度。
+- `extension/douyin_hook.js`：MSE 分片改为音/视频独立预算（音频 24MB、视频 48MB），音频分片不会被视频追加挤出；将最近解析到的 aweme id 写入 `window.__LPS_DOUYIN_LAST_AWEME_ID__`。
+- `extension/site_hook.js`：`readDouyin` 在 URL/请求都无 id 时回退读取 `window.__LPS_DOUYIN_LAST_AWEME_ID__`，避免 `/jingxuan` 错用 SSR 首条或直接失败。
+- 测试：更新 `test/douyin_mse.test.js`、`test/douyin_urls.test.js`、`test/media_audio_fastpath.test.js` 的旧断言；新增 `test/douyin_jingxuan_summary.test.js` 13 项，覆盖绑定 id 传递、anchor/modal id 回退、`sniffed` 限流、自定义超时文案、模态/规范页/推荐流详情绑定、`modal_id` 解析、blob 不借用音轨、严格音频候选、MSE 实时重试与分片预算、hook 共享 aweme id、真实 `runToken` 取消判断。
+
+验证：`python tools/build_content.py`（`--check` 通过）、`node --check`（content/douyin_hook/site_hook）、`node tools/run_tests.js` 全量 **563/563** 通过（原 550 + 新增 13）。版本号升至 `5.3.57`（`README.md`、`package.json`、`extension/manifest.json`、`test/i18n_static.test.js`）。
+
+## v5.3.56 — 时间戳归到所属句子的 10 秒文本前，不再集中到段首（2026-12-23）
+
+### 修正
+- **v5.3.55 的过度修正**：之前把段落里所有内联时间戳统一搬到整段最前面，多个时间戳全部堆在段首；正确行为是时间戳应跟在它所描述的「这 10 秒」文本前面，不能夹在该段文字中间。
+- **按句归属并分段（`extension/ai-summary-format.js` 的 `decorateSummaryTimestamps` + 新增 `summarySentenceSpans`）**：
+  - 以 `。！？!?；;…` 及换行切分句子；位于句中（如「作者认为[00:12]AI 会改变行业」）、句末引用（「作者介绍了三个趋势。[00:12]」）或句首的时间戳，都归到其所属句子的开头，并移出句子文字中间。
+  - 同一段落包含多个时间戳时，按各自所属句子拆成多个同标签块（`p` 拆成多个同级 `p`、`li` 拆成多个同级 `li`），每个块以对应时间戳开头；无时间戳的前导句保持在前，后续无时间戳句子跟随前一个时间戳块；不会再把多个时间戳并排堆在一个段落开头。
+  - 标题仍只处理为单块并将时间戳置于标题最前；嵌套 `li > p` 由内层 `p` 自行处理，不被拉到外层；`<strong>`、`<em>`、`<a>`、`<code>`、`<br>` 等内联结构在拆分时原样保留；不可信时间戳照旧丢弃并移除方括号；已装饰过的块重复调用不重复处理。
+- 提示词约束保持：`extension/background.js`「句首标注时间戳」「时间只能放在标题或段落的最前面，不要写在句子或段落中间」，`src/extension.content.js` 同步；版本号升至 `5.3.56`（`README.md`、`package.json`、`extension/manifest.json`、`test/i18n_static.test.js`）。
+
+验证：`test/summary_timestamp_position.test.js` 更新为 8 项（句中时间戳移到所属句首且保持单块、多时间戳段落按句拆分为各自以时间开头的块、句末引用时间前移、句中时间插入的句子在所属句边界拆分、标题时间置顶、内联 `<strong>` 结构保留与嵌套 `li > p` 归属、不可信时间戳丢弃、提示词与实现源码断言）；`python tools/build_content.py`（`--check` 通过）、`node --check`、`node tools/run_tests.js` 全量 **550/550** 通过。
+
+## v5.3.55 — 时间戳固定在段落/标题开头，不再出现在句子中间（2026-12-23）
+
+### 问题与根因
+- 模型偶发不遵守「段首标注时间」的提示，把 `[mm:ss]` 写进句子中间；`extension/ai-summary-format.js` 的 `decorateSummaryTimestamps` 原先按原始文本位置就地替换为可点击时间戳，导致一段话中间出现时间戳打断阅读。同时后台默认视频提示词仍写着「句末标注时间戳」，与段首要求相冲突。
+
+### 修正
+1. **块级归位**：`decorateSummaryTimestamps` 现在按块（`h1–h6 / p / li`）收集块内所有内联时间，校验/吸附后统一插入块的最前面（保持阅读顺序、同一块内重复时间去重）；正文只保留连续纯文本，时间戳不再出现在句子中间。仅处理直属该块的文本（通过 `closest(blockSelector)` 判定归属），嵌套在 `li > p` 或子列表中的时间戳留在自己的块开头，不会被拉进外层。
+2. **提示词统一**：`extension/background.js` 默认视频提示词由「句末标注时间戳」改为「句首标注时间戳」；`background.js` 的 `timeRule` 与 `src/extension.content.js` 的字幕总结提示词补上「时间只能放在标题或段落的最前面，不要写在句子或段落中间」。
+3. 版本号升至 `5.3.55`（`README.md`、`package.json`、`extension/manifest.json`、`test/i18n_static.test.js`）。
+
+验证：新增 `test/summary_timestamp_position.test.js` 6 项（段中时间戳归位到段首、同一段多个时间戳按顺序前移并去重、标题/列表项归位、嵌套 `li > p` 各自归属、幻觉时间戳丢弃不留正文、提示词与实现源码断言），在 Node 轻量 DOM 中实际执行 `decorateSummaryTimestamps`；`python tools/build_content.py`（`--check` 通过）、`node --check`、`node tools/run_tests.js` 全量 **548/548** 通过。
+
+## v5.3.54 — 抖音合集/博主全部视频下载、下载任务按合集折叠、设置面板与选项页重构（2026-12-23）
+
+### 抖音视频合集与博主全部视频下载
+1. **页面 URL 判定（`extension/site_hook.js` 的 `douyinScopeTarget`）**：`showSubTab=compilation` 视为合集入口，`showSubTab=video` 且带 `sec_user_id`（用户主页路径 `/user/<sec_uid>`）直接判定为博主全部视频；`/collection/<id>`、`/mix/<id>`、`mix_id` 参数、当前作品 `detail.mix_info.mix_id` 均可识别合集。普通 `/video/<id>` 页面不再被页面上无关的 `mix_info` 状态误判成合集（仅在合集表面且节点 `aweme_id` 等于 `modal_id` 时深扫 `_ROUTER_DATA`/`__INITIAL_SSR_STATE__`/`__INITIAL_STATE__`）。
+2. **合集/博主列表接口抓取**：新增 `DOUYIN_WEB_API`（合集 `/aweme/v1/web/mix/aweme/?mix_id&cursor&count=20`，最多 12 页；博主 `/aweme/v1/web/aweme/post/?sec_user_id&max_cursor&count=20&locate_query=false`，最多 25 页），`douyinApiGet` 优先带 `a_bogus`（`window.__LPS_GENERATE_A_BOGUS__`）请求、失败回退最小查询串、`credentials:'include'`、附加 `webid/uifid/msToken` cookie，跳过风控占位文本；作品项经 `douyinScopePart` → `douyinRememberAweme` 写入页面共享缓存 `window.__LPS_DOUYIN_AWEME_CACHE__`（跨页/弹层复用），`douyinScopeCached` 提供 120 秒、最多 8 条的缓存。
+3. **详情按需补齐**：`douyinScopeTarget` 在 `showSubTab=compilation` 且无 `mix_info` 时（SPA 点击进入）以 `modal_id` 查缓存并回退 `fetchDouyinDetail` 取 `mix_info.mix_id`（`douyinResolveScope`/`douyinModalAwemeId`）；合集标题 `douyinMixName` 按 `mix_info.mix_name` → 列表首项 `mix_info` → `/mix/detail/?mix_id=` 三级回退；博主标题取 `author.nickname`，无昵称时回退「博主全部视频」。
+4. **分 P 读取与描述符**：`readDouyin({ partIndex>0 })` → `douyinReadPart` 复用页面 `detail`、共享缓存与详情接口逐条解析并升级缺少 `bit_rate` 的作品；`douyinApplyScope` 把 `parts/partIndex/collectionTitle/collectionKind/collectionKey`（`douyin-mix:<id>` / `douyin-user:<id>`）写入描述符，当前视频未出现在列表中时自动 unshift 为首项；`douyinAttachScope` 仅在 `parts.length ≥ 2` 时附加，单视频/无列表场景保持原状；`fillDownloadDialog` 批量按钮文案按类型显示「下载全部 N 个作品」（合集）/「下载全部 N 个视频」（博主）。
+
+### 下载中心合集任务折叠（`src/extension.content.js` + `extension/download-center.js`）
+5. **合集元数据全链路**：新增 `collectionMetaFor(descriptor, partIndex)`（`parts.length > 1` 且有标题时生成 `{ key, title, index, total }`，标题裁剪 120 字符、key 裁剪 160 字符，无 key 时回退 `hostname:title`），`downloadMetaFor` 附加 `meta.collection`；`startDownloadJob` 记录 `collectionKey/collectionTitle/collectionIndex/collectionTotal` 并透传到队列任务；`launchDownloadTask` 兜底补齐，`retryDownloadRecord` 保留合集归属。
+6. **渲染与交互**：`renderDownloadCenter` 按 `collectionKey` 分桶（无 key 的任务保持原样平铺），`renderCollectionGroup` 输出 `.ldp-dl-task.ldp-dl-collection`（`aria-expanded`、`▸/▾` 箭头、`N 项`、聚合状态/进度条），默认折叠为一行`data-expanded="0"`，点击头部展开/收起（`expandedCollections` 跨重绘保持），子项复用 `renderTaskRow`；`summarizeCollection` 聚合已完成/下载中/排队/暂停/失败/取消数量，活跃进度上限 99%，全部完成显示 100%。单任务下载显示与操作完全不变。
+
+### 设置面板与选项页重构（不删除任何设置项与能力）
+7. **页面内设置面板（`src/extension.content.js` 的 `FIELDS`/`SETTINGS_ACTIONS`/`renderSettings`）**：106 个字段由零散分组重排为 14 组（常规、扩展集成、外观与主题、窗口与布局、画中画、阅读模式、触发方式、图片 OCR、快捷 AI、总结窗口、导出与同步、下载、高级、默认尺寸），「扩展集成」集中扩展开关/站点黑名单/右键菜单/角标/说明，「导出与同步」集中云同步与导出目标，「高级」集中快捷键/强制深色/嵌入回退；「自动主题」的诊断行并入「外观与主题」组内而非单独成组；操作项重组为 5 组（设置数据、云端与外观、窗口与会话、诊断与记录、帮助）。`extension/settings-schema.js` 重新生成保持一致。
+8. **选项页（`extension/options.html`/`options.js`/`options.css`）**：以共享 schema 的统一设置主卡 `#allSettingsCard`（带搜索过滤与计数）为核心；页头移除与主卡重复的启用/右键/角标/黑名单表单及「保存基本设置」，仅保留语言快选并写入共享设置；原独立区块收敛为 4 个默认折叠的维护卡（AI 接口 `#aiConfigCard`、扩展更新 `#updateCard`、诊断与工具 `#diagnosticsCard`、关于与常见问题 `#aboutCard`）。搜索支持命中分组标题，清空搜索后恢复 OCR 提供方字段可见性（修复非默认引擎字段泄露）。
+
+### 测试与版本
+9. 新增 `test/douyin_collection.test.js`（20 项）、`test/download_collection.test.js`（11 项）、`test/settings_layout.test.js`（7 项）；版本号升至 `5.3.54`（`README.md`、`package.json`、`extension/manifest.json`、`test/i18n_static.test.js`）。
+10. 验证：`python tools/build_content.py`（`--check` 通过）、`python tools/build_settings_schema.py`、`node --check` 关键文件、`node tools/run_tests.js` 全量 **542/542** 通过（含新增 `test/douyin_collection.test.js` 20 项、`test/download_collection.test.js` 11 项、`test/settings_layout.test.js` 7 项）；无头浏览器探测确认选项页 14 组/106 字段/4 折叠卡、页面内设置面板 16 个导航（14 组 + 动态 AI 接口/操作与维护）切换与主题诊断正常。
+
+## v5.3.53 — 下载通知对比度、批量合集文件夹、单视频命名、后缀校验与单层任务窗口（2026-12-23）
+
+### 下载功能修复（保持触发方式、下载内容与最终结果不变）
+1. **下载完成通知看不清（根因：`.toast` 覆盖只换了背景没换字色）**：`extension/content.css` 的 `.toast` 覆盖规则把背景改成 `--surface`（浅色 `#ffffff`、暗色 `#1b2030`），但 `color` 仍继承基础规则的 `--toast-text`（浅色 `#f0f2f5`、暗色 `#171717`），形成浅色白底白字、暗色深底黑字；页面级 `.ldp-page-toast` 复用同一 `.toast` 类同样受影响。现给 `.toast` 覆盖补 `color:var(--text)!important` 并加对比描边，`.ldp-page-toast` 显式使用 `background:var(--surface)` + `color:var(--text)`，两主题均为高对比；`.standalone-toast` 原有的 `--toast`/`--toast-text` 配色保持不动。
+2. **批量下载自动新建合集文件夹**：`fillDownloadDialog` 的「下载全部 N P」原先直接把用户所选文件夹句柄传给每个分 P，所有文件混在所选目录中。现读取合集标题（`descriptor.collectionTitle || descriptor.title || item.title`），在所选目录下通过 `createUniqueFolder(parentHandle, title)` 新建子文件夹：非法字符 `\/:*?"<>|` 与控制字符替换为 `_`、折叠空白、去掉结尾 `.`/空格、Windows 保留名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）前缀 `_`、超长截到 90 字符；重名（已有同名文件夹或同名文件）按 `名称 (1)`、`名称 (2)` 递增（最多 500 次）避免混入旧目录。随后每个分 P 的 `startDownloadJob` 都传入该合集文件夹句柄，历史/完成事件的 `folder.name` 即合集文件夹名；名称解析失败时回退原所选文件夹，选择框不可用时仍回退默认下载目录。
+3. **文件夹内文件只保留单个视频名称**：`downloadBaseName` 原先对分 P 使用合集标题 `descriptor.title` 作为基名并追加 ` P{n} {partTitle}`，导致每个文件都带超长合集名前缀（正是文件名被截断的诱因）。现分 P 时（`parts.length > 1`）基名只取 `parts[current-1].title`，统一生成 `P{n} {单视频标题}`（P1 同样加前缀，例：`P2 【AI智能体-前言】01-AI真的开始介入打工人的工作了`）；自定义 `downloadNameTemplate` 作用于单视频标题后再加 `P{n} ` 前缀并统一裁剪到 110 字符；`downloadMetaFor` 在分 P 时也用单视频名（即 `job.base`/分 P 标题）作为任务与历史标题，不再显示合集名。单视频/无分 P 路径逻辑保持原样。B 站 `biliDescriptorFromPlay` 增加 `collectionTitle: title`；YouTube 新增 `youtubePlaylistTitle()`（从 `ytInitialData` 的 `playlistHeaderRenderer.title`/`playlistSidebarPrimaryInfoRenderer.title`、播放列表头部 DOM 或清理后的 `document.title` 取播放列表名），`youtubeVisionosDescriptor`/`readYouTubeFromPage` 在识别为播放列表时写入 `descriptor.collectionTitle`，`readYouTube` 透传给 VISIONOS 路径。
+4. **已下载文件后缀错误（根因一：页面裁剪含扩展名的完整文件名；根因二：未按真实容器校验）**：
+   - 根因一：引擎输出 `base(≤110) + '.' + ext`（最长 114），`resolveAvailableFileName` 第一行又对含扩展名的 `wanted` 执行 `clampDownloadName(..., 110)` 直接 `slice(0,110)`，把长文件名的 `.mp4` 截成无扩展名、`.m` 或结尾 `.`；重名时 `splitNameExtension` 把 `.m`/尾点当成扩展名，得到 `…. (1)`/`….m (1)`（复现样本 `D:\Downloads\新建文件夹` 的 18 个文件均为 MP4 头 `ftypisom`，其中 8 个后缀异常正好对应这两条规则）。现新增 `sanitizeFileComponent`、`isReservedWindowsName`、`clampFileStem`、`clampFileNameKeepExtension`（识别 `^\.[a-z0-9]{1,8}$` 扩展名并只裁剪主文件名，保留扩展名、去尾点/空格、保留名加 `_`）；`resolveAvailableFileName` 使用它，并为 ` (n)` 后缀重算主文件名上限，保证总长 ≤110 且扩展名始终保留。
+   - 根因二：`extension/offscreen.js` 在 `runDownloadJob` 每个文件生成后（含 MP3 转码/回退之后、计算 SHA-256 之前）读取前 512 字节，经 `mediaExtensionFromBytes` 识别真实容器（ISO BMFF `ftyp` 品牌区分 mp4/m4a/mov/3gp、EBML 区分 webm/mkv、RIFF 区分 wav/avi/webp、OggS、fLaC、ID3/MPEG 帧、ADTS AAC、FLV、PNG/JPEG/GIF、MPEG-TS 188 字节同步），由 `correctDownloadFileName` 把与真实格式不符的扩展名改正（MP4 头但后缀 `.m`/无后缀/错误后缀 → `.mp4`，TS 内容误标 `.mp4` → `.ts` 等；无法识别时保持原名）。picker 保存与 `anchorDownload` 两条落地路径都使用修正后的文件名。
+5. **下载任务窗口空外壳套内层窗口（根因：`openWindow(..., { bare: true })` 仍创建完整 `.window` 外壳）**：`download-center.js` 的 `openDownloadCenter()` 创建了含 `.header`（标题「下载任务」）、`.content`、`.toolbar`、`.resize` 的窗口，随后 `renderDownloadCenter` 又在内部 `.panel` 里生成第二个「下载任务」标题，形成空外层窗口嵌套内层面板。现 `renderDownloadCenter` 给窗口加独立类 `download-standalone`（不复用 `summary-window`，避免触发总结窗口的自动关闭与 `hasSummary` 等判定），`extension/content.css` 新增 `.window.download-standalone` 规则隐藏 `.header/.toolbar/.content/.resize/.findbar/.hint/.loader`，让 `.panel` 绝对铺满窗口（`inset:0`、`width/height:100%`、`display:flex` 纵向布局）并由 `.panel-body` 滚动，只保留内层下载任务面板；重复调用 `openDownloadCenter()` 仍复用已有窗口。
+
+### 视频 AI 总结时间戳准确性
+6. **时间戳修正**：`extension/ai-summary-format.js` 引入按行保留的时间轴字幕（`timestampedTranscript` 不再从中间截断字幕行）、`summaryTimeText` 向下取整、标题到字幕的匹配（`summaryCueStartForHeading`，泛化词重复时拒绝误匹配）、`summarySnapInlineTime` 按真实字幕校验/吸附模型时间（幻觉时间丢弃）、`summaryCuesFromChunks` 把远端 ASR 分块结果按 `chunkSeconds` 放到时间轴并限制在视频时长内、所有标题时间戳按文档顺序统一解析且不再用 `+60s` 级联推后；B 站/YouTube/字幕/ASR 各来源均保留 `cues`；后台请求提示词带【时间标注】且视频字幕截断上限由 22,000 提升到 40,000 字符，避免结尾字幕被丢弃；点击时间戳按校正后的秒数跳转播放器。
+
+7. 版本号升至 `5.3.53`（`README.md`、`package.json`、`extension/manifest.json`、`test/i18n_static.test.js`）。
+
+验证：`python tools/build_content.py`（`--check` 通过，`extension/content.js` 1,065,572 字符、`frame_bridge.js` 116,039 字符）、`node --check`（content / frame_bridge / download-center / offscreen / site_hook）、`node tools/run_tests.js` 全量 **504/504** 通过（新增 `test/download_fixes.test.js` 6 项：长文件名保扩展名与重名递增、合集文件夹清洗/截超长/重名/保留名、批量创建合集文件夹与 YouTube/B 站 `collectionTitle` 接线、magic bytes 嗅探与后缀修正、浅/深主题 toast 对比度、单层 `download-standalone` 窗口；`test/download_name.test.js` 追加 2 项分 P 命名测试共 19 项；时间戳 16 项回归全部通过）。另用 `D:\Downloads\新建文件夹` 的 B 站样例合集标题（`BV1sAm2zCErz`）模拟全部文件名链路：合集文件夹 78 字符（`/` 已替换为 `_`），P1–P4 分别得到 `P1 劝退！！…mp4`、`P2 【AI智能体-前言】01-AI真的开始介入打工人的工作了.mp4` 等 34–38 字符、全部以 `.mp4` 结尾且不含合集名前缀。
+
+## v5.3.52 — 音频预设不再自动开下、下载中心重试重弹选择框、弹窗新增「下载任务」入口（2026-12-23）
+
+### 下载功能收尾
+1. **修复音频预设自动开始导致丢失用户手势**：`fillDownloadDialog` 之前在 `presetKind === 'audio'` 时自动调用 `runSelected()`；解析音频 URL 的异步流程已消耗点击的用户激活，`showDirectoryPicker()` 会被浏览器拒绝并静默回退到默认下载目录（不弹系统文件夹框）。现在只预选音频卡片并把主按钮标为「下载音频」，必须由用户点击主按钮（手势仍有效）才弹出系统文件夹选择框；`runSelected(false)` 的点击路径不变。
+2. **下载中心“重试”重新弹选择框并保留元数据**：新增 `retryDownloadRecord(record)`（`src/extension.content.js`），在重试按钮点击事件里先同步调用 `pickNativeSaveFolder()` 保住用户激活；用户取消时提示「已取消下载」且不发请求、保留原任务行；确认后移除旧行，用原 `record.job` 重建任务并带上 `title / qualityId / qualityLabel / qualities / pageUrl` 元数据，保存到新选文件夹，新历史条目保留原标题与原画质；选择框不可用时回退默认下载目录。`extension/download-center.js` 中失败/取消任务的「重试」按钮改为 `deps.retryRecord(record)`（依赖未注入时保留旧的原地重跑逻辑作为回退）。
+3. **任务行补齐元数据**：`startDownloadJob` 新建的队列记录写入 `title / qualityId / qualityLabel / qualities`，任务中心显示、失败后的「重试」与历史记录不再缺少标题或画质。
+4. **工具栏弹窗新增「下载任务」按钮**：`extension/popup.html` 快捷操作区新增 `#openDownloadCenter`（title「查看下载任务与下载历史」），`extension/popup.js` 绑定 `openInPage('ldp:open-download-center')`，内容脚本路由 `ldp:open-download-center` 调用 `openDownloadCenter()` 直达下载任务中心与下载历史；`extension/i18n.js` 补英文词条「查看下载任务与下载历史」。
+5. 版本号升至 `5.3.52`（`README.md`、`package.json`、`extension/manifest.json`、`test/i18n_static.test.js`）。
+
+验证：`python tools/build_content.py`（`--check` 通过，`extension/content.js` 1,056,484 字符、`frame_bridge.js` 116,039 字符）、`node --check`（content/download-center/popup/i18n 及生成物）、`node tools/run_tests.js` 全部通过（`test/save_dialog.test.js` 新增 3 项共 19 项：音频预设不自动启动且主按钮启动、`retryDownloadRecord` 点击内先弹选择框/取消不发请求并保留行/保留元数据与回退默认目录、下载中心 `deps.retryRecord` 与弹窗入口接线及任务行元数据；全量 **492/492**）。无头 Edge 端到端实测（`%TEMP%/ldp-e2e/e2e-native-save.js`，页面新增纯音频与 480P 选项，新增音频预设、失败重试两个场景）**38/38**：原 25 项全部回归通过；音频预设弹窗预选「仅音频 · 仅音频」卡片、主按钮「下载音频」、1.6 秒内 picker 调用 3→3、无 `/media/audio.m4a` 请求、弹窗仍在（1 个）；点击后 picker 调用 +1 且 `active:true`，写入 `E2E 多画质测试视频 - 本地测试 音频.m4a`（368 字节，与源一致，`closed:true`），历史 `qualityId:'q-audio'`、自定义文件夹；失败场景下 480P 任务（`/media/retry.mp4` 返回 500，期间所有媒体暂时失败以免自动线路回退掩盖）在任务中心以 `data-state:"failed"` 显示「重试」，失败任务不进入历史（仍 4 条）；关闭弹窗后真实点击「重试」，picker 调用 +1 且 `active:true`，写入 `… (2).mp4`（748 字节，与 480P 源一致），历史新增第 5 条 `qualityId:'q-retry'`、`qualityLabel:'480P · 流畅'`、自定义文件夹。
+
+备注：首选画质失败时 `autoFallback` 仍会自动切换同类型下一画质并复用同一文件夹句柄；若希望重新选择文件夹或重试原画质，等任务在下载中心显示失败后点「重试」。更新后请在 Edge 扩展管理页重新加载扩展并刷新已打开的页面。
+
+## v5.3.51 — 直接调用系统文件夹选择框 + 下载历史（2026-12-23）
+
+### 保存流程改为系统原生文件夹选择框
+1. **删除自制保存弹窗**：移除 `extension/save.html`、`save.js`、`save.css` 以及后台旧的保存会话（`ldp:save:<id>`、`ldp:saveSession*`、`saveWindowSessions`、`handleSaveDecision`、`switchSaveQuality`、`windows.onRemoved` 监听），不再先下载完再弹自己的窗口。点击下载时不再有“保存到下载文件夹”之类的二选一窗口。
+2. **点击下载即在用户手势内弹系统框**：内容脚本 `runSelected` 在任何 `await`/网络请求之前调用 `pickNativeSaveFolder()` → `window.showDirectoryPicker({ id: 'linkdrag-save-folder', mode: 'readwrite', startIn: 'downloads' })`（Windows 原生文件夹选择框），把 `FileSystemDirectoryHandle` 保留在 `selectedFolderHandle`/`pickerSaveHandles` 中；用户点“取消”（`AbortError`）就直接中止：不发任何视频请求、关闭下载对话框、toast「已取消下载」；浏览器不支持文件系统访问 API 时自动降级为原下载流程，不阻断下载。自动线路重试复用同一文件夹句柄，不再重复弹框；封面/字幕/多 P 同样写入所选文件夹。
+3. **任务带 `saveMode` 走完交接链路**：`startDownloadJob` 在 `meta.saveMode = 'picker'` 时由后台 `ldp:downloadJob` 记录 `saveMode` 到 `ldp:dljob:<jobId>`；`finalizeDownload` 入口同步快照 `tabId/meta/saveMode/job` 避免竞态，`saveMode === 'picker'` 时调用 `beginNativePickerSave`（写 `ldp:native:<jobId>` 并在 `downloadEvent('ready')` 里列出文件名/大小/类型/sha256）随后删除 `ldp:dljob:` 并返回；无手势或不支持时仍走原有 `anchorDownload`（offscreen `<a download>`，不触发下载管理器改名）写入浏览器下载文件夹。
+4. **分块把已下载内容写入所选文件夹**：内容脚本 `handleDownloadReadyEvent` 取回流程句柄后，`writeJobFilesToHandle` 逐个文件用 `resolveAvailableFileName` 探测重名（已存在则自动改为 `名称 (1).mp4`、`名称 (2).mp4`… 最多 500 次），`getFileHandle(name,{create:true})` → `createWritable()`，循环向后台发 `ldp:downloadChunk`（offscreen `readDownloadChunk` 按 4MB `blob.slice` 回传 base64）→ 写入 → `close()`；失败则 `abort()` 并 `removeEntry` 清理半成品。写入成功后回 `ldp:saveFinished`，后台合并最终文件名（含重名后缀）、追加下载历史、发 `done`（进度条显示文件名与“完成”），再 `releaseDownloadResult` 释放 offscreen 的 blob/objectURL；取消或失败回 `cancelled`/`error`，同样释放。“正在保存…”等进度文案由 `ensureDownloadEventListener` 维护。
+
+### 下载历史
+5. **持久化历史**：新增 `chrome.storage.local` 的 `ldp:downloadHistory`（上限 200 条），每条记录 `{ id, jobId, title, pageUrl, qualityId, qualityLabel, note, createdAt, finishedAt, files:[{name,size,kind,sha256}], folder:{kind:'custom'|'downloads',name}, job }`；`appendDownloadHistory` 按 `jobId` 去重；`sanitizeHistoryJob` 对 job 做 JSON 快照（超 60000 字符或畸形则不留 job，仅重开页面）。picker 保存写入选定文件夹名（不在下载目录时 `kind:'custom'`），回退下载记录 `{kind:'downloads',name:'下载文件夹'}`。
+6. **下载中心新增“下载历史”区**：`extension/download-center.js` 重写，进入时加载历史；每条显示标题、画质标签、文件名、大小、位置、时间，提供「重新下载」「打开所在文件夹」「删除」按钮，顶部提供「清空历史」，空态有说明文案；i18n 补英文词条；下载面板与历史区块共用 `localizeTree`。
+7. **历史中重新下载**：有 `job` 快照时在点击手势内再次弹系统文件夹选择框，然后原地重建任务重新下载（同名自动 `(1)`，并追加一条新历史）；取消选择框则中止不发请求；无 `job` 或任务失败时通过 `ldp:historyRedownload` 打开原视频页面，后台在 session 写 `ldp:redl:<tabId>` 票据（15 分钟 TTL），`tabs.onUpdated` 触发 `maybeDeliverPendingHistoryRedownload` 多次尝试向页面发 `ldp:historyAutoRedownload`，页面自动打开下载面板并按记录的 `qualityId`/`qualityLabel` 选中对应画质卡片（最多重试 10 次，直到重开页面后才需再点一次下载产生手势）。
+8. **打开所在文件夹**：`revealHistoryFolder` 对 `folder.kind === 'downloads'` 调用增强后的 `ldp:downloadReveal`（接收 `folderKind`/`folderName`，`folderKind === 'downloads'` 或文件夹名为下载/Downloads/下载文件夹时判定为默认下载目录）：先用 `chrome.downloads.search({ limit:100, orderBy:['-startTime'] })` 按文件名找到记录再 `chrome.downloads.show(id)` 定位文件，找不到则 `chrome.downloads.showDefaultFolder()`。自定义文件夹（FSA 不暴露绝对路径）无法用资源管理器精确定位，弹出说明 toast「文件保存在「<文件夹名>」文件夹。浏览器不提供自定义文件夹的完整路径，请在资源管理器中打开该文件夹查看。」。
+9. **后台接线与清理**：`ldp:historyList/Remove/Clear/Redownload`、`ldp:saveFinished`、`ldp:downloadChunk` 接入统一 `namespace === 'LPS_EXT'` 监听；`pruneDownloadMarkers` 同步清理 `ldp:native:`（过期释放 offscreen 结果）与 `ldp:redl:` 票据；`offscreen.js` 本轮无逻辑改动（`downloadChunk`/`releaseDownloadResult` 沿用）。
+
+验证：`python tools/build_content.py`（`--check` 通过，`extension/content.js` 1,054,300 字符、`frame_bridge.js` 116,039 字符）、`node --check`、`node tools/run_tests.js` 全部通过（重写 `test/save_dialog.test.js` 16 项：picker 握手、历史写入/去重/上限/畸形 job、取消与失败不入历史、worker 重启由 session 恢复、竞态快照、历史重下载票据、分块与释放、`pickNativeSaveFolder`、重下载三路径、`revealHistoryFolder`、下载中心历史 UI 锚点等；同步更新 `test/save_quality_flow.test.js`，全量 **489/489**）。无头 Edge 端到端实测（`%TEMP%/ldp-e2e/e2e-native-save.js`，本地多画质页 + 注入假 `showDirectoryPicker` 记录用户激活与写入字节）**25/25**：点击下载时 `showDirectoryPicker({id:'linkdrag-save-folder',mode:'readwrite',startIn:'downloads'})` 在用户激活内被调用、写入字节与源 1648 字节一致且 `closed:true`、历史字段（标题/1080P/自定义文件夹/文件名/sha256/大小）正确；下载中心显示历史行与三个按钮；自定义文件夹“打开所在文件夹”弹出说明 toast；历史“重新下载”再次弹选择框并写入 `… (1).mp4`、追加历史；取消选择框（`AbortError`）后 picker 调用次数 +1、无新视频请求、无新文件、弹窗关闭并提示「已取消下载」；将 `showDirectoryPicker` 置空后回退下载到下载文件夹得到 `E2E 多画质测试视频 - 本地测试.mp4` 且历史记为 `folder.kind:'downloads'`；清空历史返回 `{ok:true, history:[]}`。
+
+已知限制：自定义文件夹的绝对路径受浏览器安全模型限制无法获取，历史中的“打开所在文件夹”对其只能提示文件夹名；系统文件夹选择框必须在用户点击手势内弹出，若历史重下载需要重新打开原页面，用户需在新页面再点一次下载按钮；旧 `save.html/js/css` 已删除，更新后请在 Edge 扩展管理页重新加载扩展并刷新已打开的页面。
+
+## v5.3.50 — 抖音搜索页面的视频可选不同分辨率下载（2026-12-22）
+
+### 抖音搜索页多画质
+1. **根因一**：搜索页地址（`/root/search/…`）不含 aweme id，`site_hook.js` 的 `readDouyin` 只能读页面 `_ROUTER_DATA`/SSR，搜索页 SSR 为空或 `videoInfoRes.item_list[0]` 是列表第一条而非点中的卡片，拿不到该视频的 `video.bit_rate`；同时内容脚本悬浮按钮虽已算出 `videoId = currentDouyinAwemeId(activeVideo)` 并传给 `openDownloadDialog`，但 `requestSiteDescriptor` 的 `LPS_SITE_EXTRACT` 消息没有携带 `videoId`，解析端只能退回通用嗅探/单档卡片。
+2. **根因二**：`douyin_hook.js` 的 `a_bogus` 生成器在文件 `'use strict'` 下给未声明变量赋值（`SM3.write` 里的 `n`、`result_encrypt` 里的 `temp_int`），每次调用都抛 `ReferenceError`，`window.__LPS_GENERATE_A_BOGUS__` 形同虚设，详情请求始终无签名回退；且 `douyin_hook.js` 只记录 `lastApiAwemeId`，没有缓存搜索结果里的完整 `aweme_info`。
+3. **内容脚本传递点中卡片的 aweme id**：`src/extension.content.js` 的 `requestSiteDescriptor` 在 `videoId` 为空且页面为 `douyin.com`/`iesdouyin.com` 时用 `currentDouyinAwemeId()` 兜底，缓存键与 6s 重试超时改用 `targetVideoId`，`LPS_SITE_EXTRACT` 消息新增 `videoId`。`awemeIdFromVideo` 新增从搜索卡片内唯一的 `a[href="/video|note/<id>"]` 提取 id（容器同时含多个 `<video>` 或多个链接时立即放弃，绝不借到邻卡 id），React props 遍历深度 4→6。`currentDouyinAwemeId(anchorVideo)` 新增 `?modal_id=`/`aweme_id=` 仅当 anchor 位于弹窗/详情播放器（`.video-detail-container,[data-e2e="video-detail"],[role="dialog"]`）时才信任，避免列表页 URL 带 modal_id 时误判。
+4. **页面响应缓存 aweme_info**：`extension/douyin_hook.js` 新增 `window.__LPS_DOUYIN_AWEME_CACHE__`（FIFO 40 条，不含 `bit_rate` 的残缺记录不会覆盖已有完整记录）与 `storeAwemeDetail`/`captureAwemeData`/`captureAwemeJson`，在 fetch 与 XHR 的 JSON/文本响应（URL 限 aweme/search/feed/general/webcast/item，最大下钻 6 层/4000 节点）中按 `aweme_id` 缓存完整的 `aweme_info`；`LPS_DOUYIN_DETAIL` 成功返回的详情也会入缓存。同时修复上述严格模式未声明变量（`var n`、`let temp_int`），`a_bogus` 生成器恢复可用。
+5. **按点中 aweme id 解析**：`extension/site_hook.js` 的 `readDouyin` 优先用 `request.videoId || request.awemeId || douyinAwemeId(url)`；页面 SSR 数据 id 不匹配或缺少 `bit_rate` 时，先读共享缓存（必须是完整记录），否则用 `fetchDouyinDetail` 请求详情接口（带 `a_bogus` 签名及 `webid/uifid/msToken` cookie，被 `Blocked by`/失败时回退无签名最小参数，返回的 `aweme_id` 必须与请求一致）；都失败且页面数据属于别的 id 时返回无选项，不再展示错卡片的画质。`douyinDescriptor` 逻辑不变，按 `bit_rate[]` 生成 `douyin-<tier>[-横屏|竖屏]` 多档卡片。
+
+验证：`python tools/build_content.py --check`、`node --check`、`node tools/run_tests.js` 全部通过（新增 `test/douyin_search_quality.test.js` 10 项——含 `a_bogus` 严格模式生成回归——与 `test/douyin_urls.test.js` 3 项，共 492/492）。无头 Edge mock 抖音搜索页 E2E（`%TEMP%/ldp-e2e/e2e-douyin-search.js`，CDP Fetch 拦截 `https://www.douyin.com/*`）10/10：缓存路径点中卡片显示 3 档（1080P 高清 / 720P 准高清 / 540P 标清）、无通用嗅探卡片、标题为点中视频；无缓存路径实际请求 `/aweme/v1/web/aweme/detail/?…aweme_id=<点中id>&a_bogus=<签名>` 并显示 3 档。沙箱内真实抖音搜索页在无头/有头 Edge 均无视频结果，需用户在 Edge 重载扩展后实测。
+
+## v5.3.49 — 下载前提示文件名，保存弹窗可选其它画质重新下载（2026-12-22）
+
+### 下载提示与画质选择
+1. **下载面板提示文件名**：打开下载对话框时，卡片区下方新增 `.ldp-dl-savename` 行，实时显示「将保存为：<视频标题>.<扩展名>」，切换画质卡片时同步更新；对话框标题行同时显示「N 个画质」。点下载后，页面顶部进度条在下载阶段显示「正在下载：<文件名> · 状态」（`ensureDownloadTopBar` 新增 `setFileName`，`handoffDownloadToTopBar` 从任务表带入文件名）。
+2. **下载任务携带元数据**：内容脚本新增 `previewDownloadName` / `downloadMetaFor` / `rememberDownloadChoice`（最近 12 个任务）——`jobFromOption` 之外，把视频标题、当前画质 id/label、全部可选画质列表（id/label/kind/height/codec/ext）和页面地址通过 `ldp:downloadJob` 的 `meta` 传给后台；后台新增 `normalizeDownloadMeta` 统一裁剪并存入 `downloadJobs` 与 `ldp:dljob:<jobId>`，`finalizeDownload` 创建保存会话时写入 `title / qualityId / qualityLabel / qualities / pageUrl`，`ldp:saveSessionGet` 一并返回。
+3. **修复 finalizeDownload 竞态**：offscreen 的 `downloadFilesReady` 自主消息与 RPC 响应会同时触发 `finalizeDownload`；先到的一路把任务加入 `finalizingDownloads` 后，另一路立即返回，而 `startDownloadJob` 的 `finally` 随即删除内存任务与 `ldp:dljob:` 标记，导致获胜那一路在异步读取时拿不到 `tabId` 和 `meta`（保存弹窗标题与画质列表为空、tabId 为 -1）。现改为在函数入口、任何 `await` 之前同步快照 `downloadJobs` 中的 `tabId` 与 `meta`，竞态下元数据不再丢失。新增回归测试。
+4. **保存弹窗显示视频名与全部画质**：`save.html` 新增 `#videoTitle`（「视频：<标题>」）与 `#qualities` 区域；`save.js` 新增 `renderQualities`，渲染全部画质卡片（当前画质高亮 `.is-current`、`aria-pressed="true"`、标记「当前画质」且禁用，其它可点击），`summary` 带上当前画质名（如「视频已下载完成 · 1080P · 10368K（…）」），音轨项显示「仅音频 · …」。
+5. **弹窗内切换画质**：点击其它画质 → `ldp:saveQuality` → 后台 `switchSaveQuality` 校验会话与目标画质、结算旧会话、通过 `chrome.tabs.sendMessage` 向原页面发送 `ldp:saveQualityDownload`（带 `jobId/qualityId/qualityLabel/qualities`）；内容脚本 `startSavedQualityDownload` 用缓存的描述符/选项按目标画质重建任务并重新下载，新任务完成后弹出新的保存窗口（高亮所选画质），旧弹窗收到成功响应后自行关闭；原页面已关闭/刷新时后台恢复会话并返回 `page-unavailable`，弹窗提示重新点击下载。
+6. **HLS 主播放列表枚举画质**：`pickVariant` 新增 `variantUrl` 精确匹配（`downloader.downloadHls` 透传 `source.variantUrl`）；offscreen 新增 `probeHlsVariants` 与 `hlsVariants` 消息（带 Referer，`video.twimg.com` 默认 `https://x.com/`）；后台新增 `ldp:hlsVariants` 转发；内容脚本新增 `probeHlsVariantsForOptions`（5 分钟缓存）与 `expandHlsOptions`，把 m3u8 master 中的每个清晰度展开为独立画质卡片（高度/码率/编码标注，已由直接 MP4 覆盖的高度不重复列出，探测失败保留原选项）。X/Twitter 页面现在除直接 MP4 外，还会列出 HLS 流内未被直接 MP4 覆盖的中间清晰度，点击即可下载对应码率版本。
+
+验证：`python tools/build_content.py --check`、`node --check`（background/offscreen/content/save/engines）、`node tools/run_tests.js` 全部通过（新增 `test/hls_variants.test.js` 5 项、`test/save_quality_flow.test.js` 6 项以及 `test/save_dialog.test.js` 6 项，共 479/479）；无头 Edge 端到端实测（本地多画质页面 + HLS master）：下载面板显示「将保存为：…mp4」与 3 个画质（含 m3u8 展开的 480P），顶部进度条显示「正在下载：…mp4」，保存弹窗显示「视频：…」、当前 1080P 高亮禁用、其余两个可点；点击 720P 后旧弹窗关闭、页面重新请求 720P 文件、新弹窗高亮 720P，保存后下载目录得到对应 720P 文件（字节数与源一致），弹窗全部关闭（17/17 通过）。
+
+## v5.3.48 — 下载完成后弹窗选择保存位置、可改文件名（2026-12-22）
+
+### 下载保存
+1. **根因**：此前引擎生成文件 blob 后，`finalizeDownload` 立即通过 `<a download>`（或回退 `chrome.downloads.download`）直接写进浏览器默认下载目录，中间没有选择位置和确认文件名的步骤。这类保存仍要经过浏览器的下载流程，装有 IDM 等下载扩展时可能被其接管/改名（文件名变成随机串或乱码），而且下载完成后无法先确认再落盘。
+2. **新增保存弹窗**：`finalizeDownload` 在真正保存前创建保存会话（`ldp:save:<id>`，写入 `chrome.storage.session`），用 `chrome.windows.create({ type: 'popup' })` 打开 `save.html`（560×540）弹窗；列出每个待保存文件及其大小，文件名输入框预填引擎生成的标题并可直接修改（Windows 非法字符、保留设备名、首尾点与空格自动清理）。
+3. **主路径完全绕开下载管线**：点击“选择位置并保存”调用 `showSaveFilePicker({ suggestedName })` 打开系统另存窗口（还能再次改名并选择任意文件夹），再用 `FileSystemFileHandle.createWritable()` + `fetch(blobUrl).body.getReader()` 逐块 `write()` 再 `close()`（Chromium 的 `FileSystemWritableFileStream` 不是标准 WritableStream，`pipeTo` 会抛 “parameter 1 is not of type 'WritableStream'”，无头 Edge 实测发现后改为手动读取循环），把已下载的 blob 直接流式写入目标文件。全程不触发 `chrome.downloads`，IDM 等扩展无法拦截、改名或写坏文件名，最终文件名就是用户确认的名字（中文等 Unicode 原样写入）。多个文件（如视频+音轨）改用 `showDirectoryPicker` 选择文件夹，逐个写入并自动避让重名（`名称 (1).mp4`）。
+4. **保留“保存到下载文件夹”与回退**：次要按钮使用弹窗中改好的名字走原有 `saveDownloadUrl`（offscreen `<a download>` + `downloads.onDeterminingFilename` 兜底）；浏览器不支持弹窗/文件系统选择器或 `windows.create` 失败时，自动回退旧保存逻辑，下载不会失败。
+5. **MV3 生命周期**：保存结果由 `handleSaveDecision` 事件驱动处理（picker 写入成功→回收 blob URL 并发 `done`；downloads→用改名后的文件保存并发 `done`；取消或直接关闭弹窗→回收 blob URL 并发 `cancelled`，原因写 `cancelled` 以免触发下载对话框的自动线路重试）。保存会话在存储中，service worker 在弹窗停留期间重启也能由新 worker 接续完成；重复消息与重复 finalize 均被去重；`pruneDownloadMarkers` 额外清理超过 24 小时的遗留会话及其 blob URL。
+6. **页面进度提示**：等待用户确认保存位置时，页面顶部进度条显示“等待选择保存位置…”而不是停在“正在保存…”；保存完成后的 toast 与下载中心记录使用最终保存的文件名。
+
+验证：`node --check`、`python tools/build_content.py`、`node tools/run_tests.js` 全部通过（新增 `test/save_dialog.test.js` 13 项，共 462/462）。
+
+## v5.3.47 — 修复视频总结有时总结到其它视频（2026-12-21）
+
+### 视频总结归属（AI 总结）
+1. **通用页面不再忽略点击的播放器**：`selectMediaCandidate` 原来只对抖音绑定 `anchorVideo`，其它站点直接取整页候选里“第一个非 blob 音频 → 第一个非 blob 视频”，而 `scanMediaCandidates` 又把 webRequest/页面钩子/性能条目/JSON-LD/时间线 HTML 抓到的地址伪装成 `element: baseElement`（看起来已绑定），导致页面上有多个视频（信息流、推荐位、广告、预加载播放器）时选到别的视频。现在所有候选按归属排序：点击的 `<video>` 自身直链 → 站点钩子按当前视频 ID 校验的流（`siteVerified`，YouTube/B 站/快手）→ 与播放器同媒体 ID 的候选（X 海报缩略图 ID）→ 该播放器自身的 blob 流；只有整页仅一个播放器时才允许回退到页面级嗅探候选，否则宁可报错也不总结别的视频。
+2. **抓包候选明确标记为未绑定**：`twitterDirectMediaUrls`（整页 HTML/脚本正则）、`pageDeclaredMediaUrls`、webRequest 抓包、`genericCapturedUrls`、性能资源条目的候选统一 `unbound: true` + `element: null`，不再冒充绑定到 DOM；SPA 切换路径（`syncCapturedMediaPage`）时清空内容脚本侧累积的抓包列表并通知页面钩子重置，避免旧视频地址残留。
+3. **X/Twitter 媒体 ID 绑定**：从点击播放器的 `poster`/`src` 提取 `ext_tw_video_thumb/<id>` 等媒体 ID，只选用同一媒体 ID 的 `video.twimg.com` 候选，时间线其它推文/引用推文的地址不会再被选中。
+4. **YouTube SPA 过期响应校验**：`youtubePlayerResponse`（内容脚本与 `site_hook.js`）改为优先实时播放器 `#movie_player.getPlayerResponse()`，并用 URL 中的 `v`/shorts/live/embed 视频 ID 校验 `videoDetails.videoId`，拒绝 SPA 切换后仍指向旧视频的 `window.ytInitialPlayerResponse`；`media_hook.js` 的 `LPS_YT_AUDIO`/`LPS_YT_SUBTITLE`/`LPS_YT_TRANSCRIPT`/`forceYtTimedText` 同步校验，`ytInitialData` 的 `currentVideoEndpoint.videoId` 与当前页不符时直接放弃，不再用上一个视频的字幕/音轨/转写。
+5. **摘要缓存键与回显修正**：`videoIdentityFor` 增加 YouTube 视频 ID、X 媒体 ID 与 blob URL 身份，避免同页不同视频（尤其 `duration:0`）命中同一缓存；`applyCachedSummary` 对 `video` 类型改写 `videoOut/videoStatus/videoMeta/videoPercent`，不再把字幕流总结画到音视频面板元素上。
+
+验证：`python tools/build_content.py`、`node --check`、`node tools/run_tests.js` 全部通过（新增 `test/video_summary_binding.test.js` 10 项，共 449/449）。
+
+## v5.3.46 — 修复下载文件名被其它下载扩展清空（2026-12-21）
+
+### 下载命名
+1. **根因**：Chromium 规定，只要浏览器里任意扩展注册了 `downloads.onDeterminingFilename` 监听器，`chrome.downloads.download({ filename })` 传入的文件名就会被忽略；像 IDM Integration Module 这类扩展会调用空的 `suggest()`（`conflictAction` 为 `kNone`），若它的安装时间比 LinkDrag 更晚，就会把 LinkDrag 建议的文件名覆盖为空，浏览器随即退回由 blob URL 派生的 `<uuid>.mp4`。这与 LinkDrag 的标题清理逻辑和版本无关。
+2. **改为 `<a download>` 触发保存**：`background.js` 的 `saveDownloadUrl` 优先请 offscreen 文档用 `<a href="blob:…" download="视频标题.mp4">` 点击保存；offscreen 文档是 blob URL 的创建者，`download` 属性直接成为浏览器的建议文件名，不会被其它扩展的空 `suggest()` 清空。offscreen 不可用或失败时仍回退到 `chrome.downloads.download`。
+3. **兜底与生命周期**：保留 `onDeterminingFilename` 监听，对 LinkDrag 自己登记的 blob URL 再次给出 `{ filename, conflictAction: 'uniquify' }`；新增 `downloads.onCreated` 监听，把 download id 与 blob URL 绑定，确保 anchor 方式触发的下载在完成/中断后也能及时 `revokeObjectURL`，避免内存泄漏。
+
+验证：`node --check`、`node tools/run_tests.js` 全部通过（439/439）；无头 Edge 端到端实测：仅加载 LinkDrag 与同时加载 IDM Integration Module 两种情况下，保存的文件名均为 `IPZZ-006 测试标题.mp4`（修复前带 IDM 时为 `<uuid>.mp4`）。
+
+## v5.3.45 — 下载文件名清理补漏（2026-12-21）
+
+### 下载命名
+1. **视频总结面板的 HLS 遗留路径**：`downloadVideoFromSummary` 在站点 hook 没拿到选项、退回能力探测时，HLS 分支直接用原始页面标题当 `base`（`document.title`，未清理且不跳过裸站点名），导致从总结面板下载的文件名仍带 `… - Jable.TV`。现改为与对话框一致的 `cleanBaseDownloadName(item)`。
+2. **通用站点标题清理增强**：标题任意位置的站点域名都会被去掉（`… - Jable.TV 在线观看`、`… | 站点名`、`Jable TV` 等）；由纯站点短语拼成的尾段（`免费在线观看高清完整版`、`HD中字`、`在线观看` 等）整体识别为装饰；保留 `Movie - v2.0`、`Movie - 4K.HEVC` 这类真实标题片段；会先剥离首尾多余的分隔符。
+3. **截断标题升级**：`pickMediaTitle` 会扫描全部标题来源；当 `og:title`/站点描述符只给出截断的编号（如 `IPZZ-006`），而页面 `<title>` 是 `IPZZ-006 完整标题` 时，自动升级到更完整的标题；无关的描述符标题仍保持最高优先级。
+4. **B 站命名与引擎兜底**：`bilibiliDownloadName` 也走 `mediaTitleForName`；引擎 `sanitizeName` 额外拒绝 Windows 保留设备名（`CON`、`NUL`、`COM1` 等，前缀加 `_`）并清理控制字符与末尾点/空格。
+
+验证：`python tools/build_content.py --check`、`node --check`、`node tools/run_tests.js` 全部通过（436/436）。
+
+## v5.3.44 — 下载引擎统一、通用站点/推特下载修复与运行时优化（2026-12-21）
+
+### 下载
+1. **统一到 offscreen 下载引擎**：新增 `extension/engines/`（`hlsplan.js`、`dash.js`、`mp4.js`、`mp2t.js`、`lame.min.js`、`downloader.js`），下载任务在 offscreen 文档里以扩展源发起（携带 cookies 与页面 Referer），绕开页面 CORS；支持 HLS（主/媒体列表解析、AES-128 解密、TS→MP4 重封装）、DASH（音视频分别下载并合流，音频任务只取音频轨）以及无扩展名 CDN 地址的范围请求探测。
+2. **通用站点与 X/Twitter**：`jable.tv` 这类无扩展名直链/播放列表由嗅探与引擎探测识别，不再因为 URL 没有 `.mp4`/`.m3u8` 后缀而静默失败；X/Twitter 走 syndication 元数据回退并列出全部可用码率；站点描述符 → 画质选择 → 下载对话框 → 任务队列（进度、暂停/继续/取消、任务中心）形成统一链路。
+3. **旧下载路径全部改为委托新引擎**：`proxyDownload`、`downloadDashStream`、`downloadHlsStream`、`prepareAndSave`、`requestMediaDownload` 不再各自持有页面级 fetch、HLS 分片拼接或 DASH 清单 RPC，统一调用 `runEngineSourceJob`；删除后台 `ldp:proxyDownload`、`ldp:dashManifest`、`ldp:hlsPlaylist`、`ldp:hlsSegment` 处理器、`resolveDashManifest`/`resolveHlsSegments` 与 offscreen 旧代理，仅保留 `ldp:downloadMedia`（浏览器直接下载）作为最后兜底。
+
+### 运行时与工程化
+4. **内容脚本拆分**：`tools/build_content.py` 额外生成 `extension/frame_bridge.js`（子框架提前返回，仅保留共享前缀），`content.js` 只在顶层运行，子框架开销显著降低。
+5. **后台嗅探按需化**：`onHeadersReceived` 改为按标签页注册/注销（`enableHeaderSniffing`/`disableHeaderSniffing`），导航或关闭标签页即释放；抓包持久化只写发生变化的标签页。
+6. **常驻定时器按需运行**：会话持久化（20s）与总结背景同步（700ms）改为随窗口出现启动、最后一个窗口关闭后自停。
+7. **可靠性与安全加固**：offscreen 的 object URL 改为等 `chrome.downloads.onChanged` 报告完成/中断后再释放；MAIN world hook 消息增加每文档随机 token（`LPS_HOOK_HELLO` 握手 + 回复/推送回显）；`siteDomain` 支持 `com.cn`、`co.jp`、`com.au`、`com.br`、`co.uk` 等两段式公共后缀。
+8. **工程化**：新增 `package.json`（`build`/`check`/`test`/`verify`）、跨平台测试运行器 `tools/run_tests.js`、`.github/workflows/ci.yml`；`release.yml` 在发布前执行构建一致性检查与单元测试，并校验 tag 与 `manifest.json` 版本一致、从 `CHANGELOG.md` 提取发布说明。
+9. **下载自动按视频标题命名**：保存时自动以视频标题作为文件名；清除页面标题里的站点装饰（`… - Jable.TV`、`Jable.TV - …`、`… | 在线观看`、`… - YouTube` 等，保留 `- v2.0`、`4K.HEVC` 这类真实标题片段）；描述符或页面标题只给出站点／品牌名（如 `Jable.TV`）时逐级回退到视频信息标题、绑定标题、`og:title`、`document.title`、`h1`，全部不可用才退回 `video`；统一对话框命名与 `cleanBaseDownloadName` 旧兜底路径共用同一套清理逻辑。
+
+验证：`python tools/build_content.py --check`、`node --check`、`node tools/run_tests.js` 全部通过（434/434）。
+
+## v5.3.9 — 长视频总结不再写到一半就停（2026-11-14）
+
+1. **根因**：流式总结请求写死了 `max_tokens: 1400`（非流式对话、媒体总结分别是 1400 / 2200）。接近 30 分钟的视频，模型写到一半就撞上长度上限，返回 `finish_reason: "length"`，流自然结束 —— 面板上看起来就是「总结到一半停了」。
+2. **提高预算**：三条路径统一为 `maxTokens`（默认 **4096**，可在请求里通过 `maxTokens` 覆盖，夹在 512–8192）。
+3. **自动续写**：流里解析 `finish_reason`，若为 `length` 就带着已输出的尾部内容再发一轮「接着中断处继续写、不要重复」，最多续 2 轮；续写期间面板提示「输出达到长度上限，正在自动续写…」。
+4. **去重重启**：部分模型续写时会从头重述，收到的新片段若与已输出尾部有 ≥12 字重叠，只追加重叠之后的部分。
+
+验证：单元测试 **358/358**（51 个文件），新增 `test/stream_continuation.test.js`（4）。
+
+
+## v5.3.8 — 贴边按钮跟随方向 / 追问写进长图 / 悬停按钮即时收起（2026-11-14）
+
+1. **贴边按钮跟随窗口所在边**：窗口停靠右侧时贴边页签在右边缘、箭头朝右（`展开 ›`），停靠左侧时全部镜像（`‹ 展开`、圆角与投影方向、收起按钮的 `‹ / ›` 一起翻转）；停靠方式变化或自由拖动结束后会重新摆放，不再固定在右边。
+2. **追问写进导出的长图**：`summaryLongImagePayload` 会把 `followupHistory` 追加为「## 追问记录」章节，按 `**问：** / **答：**` 交替输出（最多 24 轮），网页/视频/音视频总结导出的长图都带上追问内容。
+3. **视频上的悬浮按钮即时收起**：指针离开右上角热区后的收起延时从 1000ms 降到 **120ms**（只吸收按钮与播放器之间 2px 空隙的那一帧），按钮自身的 mouseleave 从 800ms 降到 140ms。移开就消失，不再等一秒。
+
+验证：单元测试 **354/354**（50 个文件），新增 `test/summary_edge_followup.test.js`（3）。
+
+
+## v5.3.7 — 时间戳小点不再错位（2026-11-14）
+
+1. **根因**：章节没有自带时间戳时，会用「标题与字幕的二元组重合度」去字幕里找起点。一段话里常有和标题相同的泛用短语（比如开场就提到「核心观点」），于是**多个 cue 同分**，旧代码取「分数更高才替换」= 永远取**最先出现**的那个，章节就被拽回第 3 分钟，小点显示 `03:xx`。
+2. **匹配加严**：三元组权重 2、二元组权重 1，要求总分达到阈值（最多 6 分）；**出现并列最高分时判定为歧义，直接放弃匹配**，交给按章节位置估算。
+3. **顺序兜底**：估算/匹配得到的起点必须**单调递增**——若比上一节还早 20 秒以上，改成「位置估算」与「上一节 + 60 秒」的较大值，并标注为估算；同时把结果夹在视频时长内。于是 30 分钟的视频里小点稳定是 31、32…，不会突然跳回 03。
+4. 新增回归测试：并列短语返回 `null`（不跳回）、唯一匹配仍精确命中、短标题回落估算、两个渲染阶段都走 `deriveStart`。
+
+验证：单元测试 **351/351**（49 个文件）。
+
+
+## v5.3.6 — 追问按钮/回车终于能提交了（2026-11-14）
+
+1. **根因**：追问输入框外层为了隔离 IME / 语音输入 / 全局快捷键，对 `keydown`、`click`、`pointerdown` 等 22 种事件注册了**捕获阶段**的 `stopPropagation()`。捕获阶段在目标之前触发，于是事件根本到不了按钮自己身上 —— 「追问」按钮的点击和输入框的回车都成了空转，只有默认的文本编辑不受影响，看起来就是「能打字但点了没反应」。
+2. **修复**：捕获阶段改成「**来自本组件控件（输入框 / 追问按钮）的事件一律放行**」，其余事件继续拦截；再在外层用**冒泡阶段**补一次 `stopPropagation()`，既不影响按钮与回车，也不会把全局快捷键/手势处理器扯进来。
+3. 新增单元测试 `test/followup_click.test.js`（2）与真实扩展 e2e `tools/e2e_followup_click.js`（5）：打开带追问框的总结窗口 → 输入文字 → 真派发 click → 断言输入框被清空、列表里出现「提问 + 回答」两条。
+
+验证：单元测试 **349/349**（49 个测试文件）；追问点击 e2e 5/5。
+
+
+## v5.3.5 — 视频按钮回到「默认隐藏，鼠标移到右上角才出现」（2026-11-14）
+
+1. **改正上一版的方向**：v5.3.4 把按钮做成了常驻，这一版按原本的设计改回来——默认不显示 `下载视频` / `AI 总结`，只有指针进入画面右上角的热区才出现；指针离开热区后 1 秒收起，停在按钮上时会续命，不会闪。
+2. **热区跟着播放器走**：热区由 `videoAICornerRect` 按播放器壳（`videoShellRect`）的右上角计算，宽为播放器宽度的 40%（220–380px）、高为 22%（84–140px）；YouTube 暂停时 `<video>` 被挪到播放器上方，旧逻辑在那里永远碰不到按钮，现在按播放器盒照样能触发。
+3. **删掉常驻逻辑**：移除 `videoAIPin`、`primaryVideoForOverlay`、`scanVisibleVideo`、`videoAISummaryPanelOpen`、`videoAIInOwnUi` 与 `mouseover` / `mouseout` 监听，`mousemove` 是唯一触发源（120ms 节流）；点击按钮后按钮隐藏，指针再回到右上角会重新出现。
+4. 新增 `test/video_overlay_pin.test.js`（10）覆盖热区几何与源码契约；`probe/video_hover_e2e.js` 在本地页、YouTube、B站 各 5 项断言全部通过。
+
+实测（真实扩展，headless Edge 1400×1000）：本地 960×540 页面、YouTube `watch?v=aqz-KE-bpKQ`、B站 `video/BV1GJ411x7h7` 三处都验证了「默认隐藏 → 画面中央仍隐藏 → 右上角出现 → 停在按钮上保持 → 移开 1 秒后隐藏」。
+
+验证：单元测试 **347/347**（48 个测试文件）。
+
+## v5.3.4 — 视频上的「下载视频 / AI 总结」按钮默认常驻（2026-11-14，方向已被 v5.3.5 调整）
+
+1. **主播放器上的按钮默认可见**：旧版只有把鼠标移到视频右上角那一小块才会显示，移开约 1 秒又消失 —— 显示完全依赖 `mousemove` 的几何判定，而每一条隐藏路径又都是指针离开。现在页面加载、`loadedmetadata`、`play`、标签页重新可见时都会扫描页面，挑出**屏幕上面积最大、至少 320×180、且占视口 12% 以上**的那个 `<video>`（正在播放的权重 ×1.6，所以时间线上的一排缩略图不会中招），把按钮常驻在它的右上角；`videoAIPin` 记住这个播放器，鼠标进出都不再收起按钮。
+2. **给自家面板让位**：总结面板打开时按钮主动隐藏（不压在面板上），关掉面板后按钮立刻回来；点击按钮后按钮隐藏、pin 保留，看完总结回到视频还能继续点。
+3. 悬停逻辑保留作兼容（抖音等会替换播放器的站点），但有 pin 时全部让位；设置里两个功能都关掉时 pin 直接清空。
+4. **视频元素被挪出播放器盒的站点也能定位**：YouTube 暂停时 `<video>` 停在 `#movie_player` 上方整整一个播放器的高度（实测 `top: -458`，只有底部 68px 还在屏幕里），画面上看到的是封面而不是元素本身。旧逻辑按「是否与视口相交」判断可见，可见面积只有 68px 高，过不了 30% 阈值 → 按钮根本不出现。现在 `videoShellRect` 先算**可见比例**，不足 30% 就向上找 4 层内尺寸相近（0.8–1.6 倍）且真正在屏幕里的祖先盒，用它来判断资格、摆放按钮。
+5. 新增 `test/video_overlay_pin.test.js`（10）：主播放器选择（大屏/小窗的 12% 阈值、播放优先、自家 UI 与不合格视频排除）、「pin 绕过指针门控、5 处悬停收起全部让位」的源码契约，以及 `videoShellRect` 的三种盒子（停在上方的元素、完全可见的元素、没有合适祖先时退回原盒）。
+
+实测（真实扩展，headless Edge 1400×1000）：本地 960×540 播放页打开 2.6 秒内按钮即出现在视频右上角，指针移到页面底部 1.7 秒后按钮仍在；YouTube `watch?v=aqz-KE-bpKQ` 同样的三项检查全部通过（下载 left 865 / AI left 773，top 均为播放器 top+9）。
+
+验证：单元测试 **347/347**（48 个测试文件）。
+
+## v5.3.3 — 长图既保存也复制、长图里不再有可点击的时间戳、总结过程中就出目录（2026-11-14）
+
+1. **导出长图现在会真的存成文件**：旧逻辑在「写剪贴板成功」之后直接 `return`，所以只会弹一句「已复制到剪贴板」，下载目录里什么都没有。现在**保存与复制并行**（`Promise.all([copyTask, saveTask])`），提示按实际结果区分：长图已保存，并已复制到剪贴板 / 长图已保存（无法写入剪贴板）/ 已复制到剪贴板，但保存失败 / 长图导出失败。
+2. **长图里不再出现时间戳**：总结正文里的 `[00:12]` 是面板中的**跳转按钮**，画进 PNG 之后就只是一串无法点击的噪音。渲染长图前统一剥离 `[mm:ss]`、`【h:mm:ss】`、时间区间（`[00:10-00:50]`、`[00:10→00:50]`）、`（03:00）`、行首裸时间；顶部的导出时刻（旧版打印的是 UTC，比本地时间慢 8 小时）也一并去掉，只留「共 N 字」；剥离后紧跟中文标点的空格会收掉，不会留下「流程。 先交代背景」这种空档。正文里的普通数字（`1.5 倍速播放`、`共 12 条结论`）不受影响，代码块保持原样。
+3. **总结还在流式输出时就显示目录**：媒体/音频总结的流式渲染从来没调用过 `refreshStreamingSummaryToc`，而所有流式路径里的自动滚动（`scroller.scrollTop = …`）又被当成「用户正在滚动」，把目录刷新挡在 300 ms 退避里 —— 于是整场总结期间目录都不出现，直到结束后最后一次渲染才补上。现在程序滚动与用户滚动分开记账（`_tocAutoScrollAt`，150 ms 静默），视频 / 媒体两条流式路径每渲染一屏就同步目录与吸顶图标；目录条目改为按位置**实时解析**，流式重绘后标题节点被替换也不会让图标消失、点击也不会跳到已脱离文档的旧标题上。
+4. 新增 `test/summary_ui_533.test.js`（8）；`test/image_export.test.js`、`test/timestamps.test.js`、`test/summary_toc_download.test.js` 跟进新行为。
+
+验证：单元测试 **337/337**（47 个测试文件）。
+
+## v5.3.2 — 抖音音视频总结不再卡 3 分钟、也不再拿背景音乐当音轨（2026-11-13）
+
+1. **不再先整段下载高清视频**：音视频总结里的「本地解码/采集」对抖音永远不划算 —— 它会把当前画质（1440P、十几分钟的视频两三百 MB）整段下载再解码，旧逻辑在这里先耗掉 200 秒超时，才轮到 MSE 音轨和直链。现在抖音直接跳过这一步。
+2. **背景音乐不再冒充视频音轨**：抖音/TikTok 的描述符里都会带一条「背景音乐」，而转写源把音频项排在视频项前面，于是拿 BGM 去转写 —— 出来是歌词或空文本，这正是「正在从抖音直链提取音轨」之后一直失败的原因。现在音乐项标记 `role: 'music'` 并被转写源排除，改为按**高度从低到高**优先选最小的混流 MP4（540P）：下载小、解码快、人声完整。
+3. 抖音长视频（> 20 分钟）不再被「视频较长」提前拦下：先走 MSE/直链，失败才考虑录制。
+4. 新增 `test/douyin_summary_sources.test.js`（6）。
+
+实测（真实抖音页面 + 真实扩展 + 本地 mock AI 服务）：12 分 39 秒的视频，从点击到出总结 **约 13–18 秒**；其中「540P 直链下载 → 离线解码 → 3 段 ASR」全链路 6 秒。同一页面在旧逻辑下会先空等 200 秒，然后因为只拿到背景音乐而失败。
+
+验证：单元测试 **329/329**（46 个测试文件）。
+
+## v5.3.1 — 保留 CDN 原始 MP4，修复「下载下来别的播放器打不开」（2026-11-12）
+
+1. **不再重封装本来完整的 MP4**：X（以及 Instagram / TikTok / 抖音等）给的是 progressive MP4（`ftyp` + `moov` + `mdat`，音视频同文件）。旧逻辑只要看到「轨道数 > 1」就调用 `mp4.build()` 重建 `moov`，结果丢掉 `edts/elst` 编辑列表、`udta/meta` 元数据并重排 `stco` 分块表 —— Chrome 能容忍这种文件，但 Windows Media Player、照片、微信、剪辑软件会直接拒绝播放。现在只有**分片（fragmented / moof）**输入才重封装，CDN 直链文件逐字节原样保存。
+2. 实测同一条推文的 720P 文件：修改前 12,075,876 字节、`moov` 61,134 → 42,392；修改后与 CDN 文件**完全一致**（12,094,626 字节）。Edge 里真实解码 2.45 秒 / 58 帧、画面非黑；4K、HLS 选项同样可播。
+3. 新增 `test/remux_progressive.test.js`（4）：progressive 多轨 MP4 必须逐字节保留、分片输入仍要转成 progressive、两路合流仍正常。
+
+验证：单元测试 **323/323**（45 个测试文件）。
+
+## v5.3.0 — 推特 / 油管下载真正可用，保存文件名改用视频标题（2026-11-12）
+
+1. **YouTube 下载**：网页播放器已经全面改成 SABR 流 —— `ytInitialPlayerResponse.streamingData` 只剩 `serverAbrStreamingUrl`，`formats` / `adaptiveFormats` 里**一个 `url` 都没有**（旧代码读到的是空列表或签名加密项），所以点「下载视频」必然失败。现在改为在页面内直接请求 `youtubei/v1/player` 的 **VISIONOS 客户端**（`X-YouTube-Client-Name: 101`、客户端版本 `1.02`、`credentials: include`）：返回**无需解密、可直接下载**的直链，实测覆盖 144P–8K/60fps、AVC/AV1；音轨取最高码率 MP4（AAC）与视频轨在浏览器内合流。VISIONOS 不可用时自动退回页面响应 / HLS / 已捕获地址的旧路径，并保留 HLS 清单作为最后兜底。
+2. **X / Twitter 下载**：`cdn.syndication.twimg.com/tweet-result` 的 `token` 必须由推文 ID 推导（`((id / 1e15) * π).toString(36)` 去掉 `0` 与小数点），旧代码传的是 ID 后 6 位，接口直接 4xx；而且该域名只允许 `platform.twitter.com` 跨域，页面里即使修好 token 也读不到响应。现在由后台 Service Worker（带 host 权限、不受 CORS 限制）请求，取出**全部 MP4 清晰度**（含 4K）、HLS 清单、推文正文与封面；页面 hook 找到的地址只作为备用。
+3. **文件名为视频标题**：下载名一律优先用 `descriptor.title`，并清掉站点装饰（`- YouTube`、`NASA on X: "…"`、`…_哔哩哔哩_bilibili`、`… | Twitter`）和 `t.co` 短链；视频角标、总结窗口的快捷下载走同一套清理，不再出现整页标题当文件名的情况。
+4. **测试**：新增 `test/youtube_visionos.test.js`（10）、`test/twitter_syndication.test.js`（9）、`test/download_name.test.js`（7）；fixture 均取自真实响应（YouTube VISIONOS 播放器响应、X tweet-result），`test/source_slice.js` 提供从大脚本里切函数的公共工具。
+
+外网实测：VISIONOS 直链 `302 → 206` 取到 fMP4 字节；X MP4 变体 `206` 取到 `ftypisom`；tweet-result 用推导 token 返回 200 与 6 条 variants。
+
+验证：单元测试 **319/319**（44 个测试文件）。
+
+## v5.2.0 — 总结长图里的 Markdown 表格改成真正的表格（2026-11-11）
+
+1. **表格解析**：连续的 `|` 行合并成一个表格块，保留**表头 / 数据行 / 每列对齐方式**（`:---`、`:---:`、`---:`），表头分隔行不再当作数据；
+2. **表格渲染**：按内容计算列宽并自动适配 1080px 画布，绘制表头底色、行分隔线、列分隔线、外边框、单元格内边距，支持单元格内换行并按行高自适应，列对齐（左/中/右）生效；
+3. 表格宽度不再溢出画布，长文本单元格会换行而不是被裁掉。
+
+参考渲染效果见 `test/long-image.png`（`tools/e2e_long_image.js` 生成）。
+
+验证：单元测试 **293/293**；长图排版 e2e 8/8；整页截图 7/7；停止 7/7；视频 15/15；图片 7/7。
+
+
+## v5.1.0 — 总结长图的 Markdown 排版修复（2026-11-11）
+
+1. **列表缩进**：项目符号/序号放进独立的左侧栏位，换行后的文字与首行文字对齐，不再和圆点挤在同一列；支持 1/2 级嵌套缩进；
+2. **编号列表对齐**：`1.` 与 `10.` 右对齐在同一栏位，长短序号不再参差；
+3. **标题色条**：蓝色竖条高度按标题实际行数计算，多行标题不会只覆盖第一行；
+4. **引用块**：蓝色竖条同样按整段高度绘制；
+5. **表格**：表头分隔行（`| --- | --- |`）不再被当成数据行渲染；卡片高度随换行行数增长，文字不会顶到边框；
+6. **代码块**：原来每行都画在同一基线上导致文字重叠，现在逐行下移；
+7. **行内标记**：只剥离成对出现的 `**`/`__`/`~~`/`*斜体*`，`snake_case`、`2*3` 这类内容不再被吃掉；
+8. **顺带修一个真实缺陷**：从总结库导出长图时（没有总结窗口的纯数据记录）`toast` 会抛错，现在报告路径带回退。
+
+新增 `tools/e2e_long_image.js`：用固定 Markdown 渲染长图并从剪贴板取回校验（8 项检查）。
+
+验证：单元测试 **292/292**；长图排版 e2e 8/8；整页截图 7/7；停止 7/7；视频 15/15；图片 7/7。
+
+
+## v5.0.0 — 导出的图片默认进剪贴板（2026-11-11）
+
+1. **网页整页长截图 / AI 总结长图 / 总结库导出长图**，生成后**默认复制到系统剪贴板**，不再下载文件；
+2. 复制成功会提示「已复制到剪贴板」（长截图还会带上屏数与尺寸），可直接 `Ctrl+V` 粘到微信、Word、飞书等；
+3. 复制走三条路：页面 `navigator.clipboard.write` → 扩展 offscreen 文档写入 → 最后才退回下载文件，任何一条成功就提示成功；
+4. 只有在**完全无法写剪贴板**时才会退回下载，并明确提示「无法写入剪贴板，已改为下载」。
+
+验证：单元测试 **291/291**；整页截图 e2e 7/7（断言"不再下载"+"剪贴板里确有图片"+"尺寸正确"）；长截图停止 e2e 7/7（停止后剪贴板里是较短的长图）。
+
+
+## v4.9.0 — 进度条常驻 + 视频按钮悬停显隐（2026-11-11）
+
+1. **进度条不再每帧消失**：只在第一帧隐藏一次进度卡，之后的帧保持可见；拼接时跳过卡片所在的那条顶部区域（已由上一帧覆盖），所以卡片既**全程可见**又**不会出现在长图里**；
+2. **视频上的「AI 总结 / 下载视频」按钮改为纯悬停显隐**：很多播放器把控件画在 `<video>` 上层，`mouseover` 到不了视频元素，按钮因此不出现；现在按**几何位置**判断指针是否在视频区域内，进入即浮现，移开 0.5 秒内收起；
+3. 移除未采用的独立进度窗口方案，避免多开一个弹窗。
+
+验证：单元测试 **289/289**；整页截图 e2e 6/6；长截图停止 e2e 7/7；MSN 真实文章页 1280×3634、无进度条残影。
+
+
+## v4.8.0 — 长截图改为后台驱动（参考 long-screenshot 架构，2026-11-11）
+
+1. **一次消息完成整页截图**：内容脚本只发一个请求，后台自己用 `chrome.scripting` 滚动页面、用 `captureVisibleTab` 逐屏抓取；不再每帧来回发消息（这正是「整页截图消息没有返回」的根源）；
+2. **读回真实滚动位置**：每帧从页面取 `window.scrollY` 作为拼接坐标，被吸顶/自定义滚动条限制时也不会错位或重复；
+3. **80% 步长 + 20% 重叠**：和 long-screenshot 一样用重叠拼接，帧间轻微布局变化不会留下空白条；
+4. **进度由后台汇报**：每一帧通过 `ldp:captureProgress` 更新页面顶部进度条，「停止」通过 `ldp:captureStop` 立即中断；
+5. 保留内容脚本逐帧截图作为兜底路径（后台不可用时自动切换）；
+6. 固定/悬浮元素在开始前统一隐藏，扩展自身 UI 由后台在每次快门瞬间隐藏，避免被拍进长图。
+
+验证：单元测试 **288/288**；整页截图 e2e 6/6；长截图停止 e2e 7/7。
+
+
+## v4.7.0 — 长截图进度条 + 后台无响应定位（2026-11-11）
+
+1. **贴边进度条**：截图时页面中上方出现常驻卡片 —— 标题「正在截取第 N/M 屏…」、进度填充条、「停止」按钮；每帧之间主动停留约 0.4 秒（captureVisibleTab 本就限流 2 次/秒），进度条因此是稳定可见的，不再一闪而过；
+2. **区分「扩展已更新」**：内容脚本启动时检查 `chrome.runtime.id`，扩展重载后残留的旧脚本会直接提示「扩展刚刚更新过…请刷新本页后再截图」，不再报含糊的“消息没有返回”；
+3. **截图消息看门狗**：单次截图请求 6 秒无响应即判失败并带上原因（后台休眠/被限流/旧脚本）；
+4. **连续失败快速中止**：连续两帧失败就停止整轮截图，不再空转几十秒；
+5. 实测 MSN 真实文章页：进度条可见并递增，输出 1280×3634 的当前文章长图。
+
+验证：单元测试 **288/288**；整页截图 e2e 6/6；长截图停止 e2e 7/7。
+
+
+## v4.6.0 — 长截图只截当前文章（2026-11-11）
+
+1. **按文章边界截图**：优先使用页面上的 `<article>` / `articleBody` / `.article-body` 等容器，取**文档顺序第一个**合格的文章，截到它的末尾为止；MSN 这类「正文下面直接排下一篇」的页面不会再把你没看的文章拍进来；
+2. **标题快照**：文件名在点击瞬间取 `document.title`，不再因为页面后续改写标题而把图存成另一篇文章的名字；
+3. **保存改走 downloads API**：先让后台用 `chrome.downloads.download` 存 PNG，失败才退回页面内 `<a download>`；避免部分站点沙箱化下载导致"提示成功但没有文件"；
+4. 截图失败时响应里带具体原因，界面提示同时显示。
+
+实测（MSN 真实文章页）：1280×3634，只包含当前文章，文件名正确，下载状态 complete。
+
+验证：单元测试 **286/286**；整页截图 e2e 6/6；长截图停止 e2e 7/7。
+
+
+## v4.5.0 — 长截图可随时停止 + 冻结页面高度（2026-11-11）
+
+1. **停止按钮**：截图过程中进度卡右侧新增「停止」，点击后立即停止滚动并立刻导出已截到的部分；
+2. **Esc 也能停**：与按钮走同一套取消逻辑；
+3. **停止也一定有图**：如果第一帧都没截完就停止，会退回「截当前视口」再导出，不会白跑一趟；
+4. **冻结页面高度**：点击截图时记下页面高度，只截到这条线为止；连续阅读/自动拼接下一篇的页面，后续自动加载的文章不会进长图；
+5. 画布高度改为按**实际截到的帧**计算，提前停止不会留下大片空白；
+6. 停止后仍完整恢复滚动位置与被隐藏的固定元素。
+
+验证：单元测试 **286/286**；长截图停止 e2e **7/7**（停止导出、停止后更短、页面还原、自动拼接页只截原高度）；整页截图 e2e 6/6。
+
+
+## v4.4.1 — 整页截图权限失败修复（2026-11-11）
+
+1. **工具栏入口先关闭弹窗再截图**：`captureVisibleTab` 只在标签页所在窗口有焦点时可用，弹窗占着焦点会被浏览器拒绝；现在点击后立即关闭弹窗再开始截图；
+2. 后台截图增加重试（最多 3 次，指数退避），瞬时的「窗口未聚焦 / 合成器未就绪」不再让整次截图失败；
+3. 内容脚本再包一层重试（最多 4 次），并把**真实失败原因**带到界面提示里，不再统一显示“浏览器拒绝了网页截图权限”；
+4. 页面处于后台（`visibilityState === 'hidden'`）时直接给出可操作提示，不发起无效截图；
+5. 新增 `activeTab` 权限（与 `<all_urls>` 并存），兼容把 `captureVisibleTab` 绑定到该权限的浏览器版本；
+6. 截图流程在真实窗口（非 headless）下也通过端到端验证。
+
+验证：单元测试 **284/284**；整页截图 e2e **6/6**（headless + 真实窗口各跑一遍）。
+
+
+## v4.4.0 — 整页长截图 + 总结导出长图（2026-11-11）
+
+### 整页长截图（新）
+1. 一键从页面顶部滚动到底部，逐屏调用 `chrome.tabs.captureVisibleTab`，再在 Canvas 里按滚动偏移拼成一张完整长图；
+2. 第一次截图之后自动隐藏 `position:fixed` / `sticky` 节点，页头、悬浮按钮不会在长图里重复；
+3. 截图瞬间把扩展自己的影子根设为 `visibility:hidden!important` 并把进度卡从 DOM 摘除，胶囊/提示条不会被拍进去；
+4. 截图期间隐藏滚动条，长图里没有重复的滚动条轨道；
+5. 结束时恢复滚动位置与所有被隐藏的节点；
+6. 入口：工具栏「整页长截图」、命令面板「整页长截图」、快捷键 `Alt+Shift+T`、消息 `ldp:capture-fullpage`；
+7. 超大页面自动限制到 40 屏 / 16384px，按比例缩放，避免 Canvas 上限崩溃。
+
+### 总结导出长图
+8. 网页总结、视频总结、音视频总结的操作栏新增「导出长图」，Canvas 现场排版 1080 宽手机长图（2x 高清）；
+9. 支持标题、来源、日期、Markdown 标题、段落、列表、引用、代码块、表格、分隔线；
+10. 总结历史详情同样可以「导出长图」。
+
+验证：单元测试 **284/284**；整页截图 e2e **6/6**（900×2150 真实长图、页头只出现一次、滚动位置恢复）；网页总结 8/8；视频/下载 15/15；图片拖拽 7/7。
+
+
+## v4.3.0 — 总结导出手机长图（2026-11-11）
+
+1. 网页总结、视频总结、音视频总结的操作栏新增「导出长图」；
+2. 使用 Canvas 现场排版为 1080 宽的手机长图（2x 高清，超长自动降为 1x），不依赖截图或外部库；
+3. 支持标题、来源、日期、Markdown 标题、段落、列表、引用、代码块、表格和分隔线；
+4. 总结历史详情也新增「导出长图」；
+5. 长图直接走浏览器下载，文件名使用总结标题 + `-长图.png`。
+
+验证：单元测试 **278/278**；图片导出静态专项通过。
+
+
+## v4.2.2 — 清洗模型输出里的 Infinity None 时间戳（2026-11-11）
+
+1. 总结正文渲染前增加清洗：`Infinity None`、`Infinity:NaN`、`[Infinity]`、`NaN 秒` 等模型占位时间统一替换为 `00:00`；
+2. 流式生成、完成态、追问、历史详情、Markdown 导出共用同一套清洗；
+3. 不影响正常的 `Infinity` 数学概念句子，只有时间戳形态会被替换。
+
+验证：单元测试 **277/277**；时间戳与 Markdown 专项通过。
+
+
+## v4.2.1 — 修复时间戳显示 Infinity/NaN（2026-11-11）
+
+1. `summaryTimeText` 对 `Infinity` / `NaN` / 负数统一输出 `00:00`，不再出现 `Infinity`；
+2. 字幕 cue 的 `start` 必须是有限值，否则不参与章节时间匹配，避免生成 Infinity 时间戳；
+3. 总结时长计算只接受有限正数；`Infinity` 不再传给章节估算。
+
+验证：单元测试 **276/276**；时间戳专项测试通过。
+
+
+## v4.2.0 — 抖音短片的 Infinity 时长与音轨优先（2026-11-11）
+
+1. `Infinity`/`NaN` 媒体时长统一归一化为 0，不再把 2 分钟视频误判成“Infinity 分钟长视频”，也不会再抛“视频较长（Infinity 分钟）”；
+2. 视频总结统一先向站点 hook 要**独立音频流**（抖音/YouTube 等），音频流比整段视频小得多，避免 offscreen `decodeAudioData` 对含视频的 MP4 报 “Unable to decode audio data”；
+3. 只有在独立音轨不可用时才回到视频链路/本地采集；
+4. 远程失败原因会保留并展示，不再在真正调用 API 前误报未配置；
+5. 长视频仍保留 3 分钟本地采集上限与 5 分钟总结看门狗。
+
+验证：单元测试 **276/276**；网页总结 8/8；视频/下载 15/15；图片拖拽 7/7。
+
+
+## v4.1.0 — 长视频优先转写音轨，不再误报未配置 API（2026-11-10）
+
+1. `requestDescriptorTranscript` 现在会同时读取站点 hook 的 **独立音频流**，并优先于视频文件尝试；30 分钟视频不会再拿整段视频去撞 110MB 上限；
+2. 抖音等 blob/MSE 长视频先走站点直链音频转写，再决定是否失败，不会在真正调用远程 API 前就抛出“请配置 API”；
+3. 失败提示带上远程转写的真实原因（HTTP 状态、超时、文件过大等），方便判断是 Key/接口问题还是站点问题；
+4. 长视频的本地实时采集不会再启动，避免十几分钟无响应。
+
+验证：单元测试 **275/275**；网页总结 8/8；视频/下载 15/15；图片拖拽 7/7。
+
+
+## v4.0.0 — X/Twitter 与 YouTube 下载、流式目录（2026-11-10）
+
+参考 `cshuangyy/videdown` 的站点支持思路（公开 X syndication 元数据、YouTube Android player 响应），补齐浏览器内可行的实现：
+
+1. **X/Twitter**：页面没有 og:video/blob 播放器时，调用公开 `cdn.syndication.twimg.com/tweet-result` 读取原始视频 variants，并复用内容脚本嗅探到的资源 URL；
+2. **YouTube**：Web 播放器只给签名/加密地址时，回退到 Android InnerTube player，取得直链视频/音频，并补充 HLS/DASH 清单选项；
+3. 站点 hook 返回空 options 时，自动使用页面内嗅探到的媒体构建兜底下载项，不再直接显示“无法下载”；
+4. **流式总结目录**：总结生成过程中每出现新的标题就重建一次 TOC，并保持滚动位置；当前标题置顶在生成中也可用，不再等到 AI 完成；
+5. 滚动时跳过 TOC 重建，避免之前的闪烁问题。
+
+验证：单元测试 **274/274**；网页总结 8/8；视频/下载 15/15；图片拖拽 7/7；UX 12/12。
+
+
+## v3.9.0 — 抖音视频总结不再卡在本地音频（2026-11-10）
+
+1. 抖音 MSE/blob 候选不再先 `fetch(blob:)` 取整段视频，直接进入 MSE 音轨分片路径，避免 blob 没有文件时永久等待；
+2. 本地实时采集上限 3 分钟，超过 20 分钟的视频直接给出可操作提示；
+3. 视频分支状态立即推进为「正在准备视频音轨」，不再停在「已找到视频，正在准备本地音频」；
+4. 远程转写失败会显示原因再转本地；
+5. 整个音视频总结管线增加 5 分钟看门狗，任何一步卡住都会结束并给出超时提示。
+
+验证：单元测试 **269/269**；网页总结 8/8；视频/下载 15/15。
+
+
+## v3.8.0 — 视频本地音频准备不再卡住（2026-11-10）
+
+1. 视频总结在进入本地实时采集前，先尝试后台音轨解码 + ASR（适用于带音轨的 MP4）；
+2. 本地实时采集上限从最长 35 分钟降到 **3 分钟**，并每 15 秒显示「已等待 N 秒」；
+3. 超过 20 分钟的视频，如果远程转写不可用，会直接给出可操作提示，不再启动长达十几分钟的本地采集；
+4. 远程转写失败时明确显示原因，再转本地兜底；
+5. 视频分支一开始就把状态从“已找到视频，正在准备本地音频”推进到“正在准备视频音轨”。
+
+验证：单元测试 **268/268**；网页总结 8/8；视频/下载 15/15；图片拖拽 7/7。
+
+
+## v3.7.0 — 远程分段转写不再无限卡住（2026-11-10）
+
+1. 远程分段转写增加每 15 秒的状态刷新：「已等待 N 秒」，不再是一直不变的“正在远程分段转写”；
+2. 内容侧 180 秒、后台 210 秒硬超时，超时后立即返回失败并走本地音频/字幕兜底，不会等 15 分钟；
+3. 后台调用 offscreen 转写也加了独立超时，避免 offscreen 失联时消息永远不返回；
+4. 离线音频解码增加 90 秒超时，避免 `decodeAudioData` 在损坏/超大文件上挂死；
+5. 超时后保留原有重试和错误提示。
+
+验证：单元测试 **267/267**；网页总结 8/8；视频/下载 15/15；图片拖拽 7/7。
+
+
+## v3.6.0 — 修复音视频总结时间戳消失（2026-11-10）
+
+1. 根因：`__LPS_SF_DEPS__` 被写在内容脚本 IIFE 之外，创建时引用不到 `toast` / `findActiveVideoElement` 等变量，异常导致 `ai-summary-format.js` 拿不到依赖、时间戳模块没有初始化；
+2. 把依赖赋值移回 IIFE 内部，并恢复正确的两层闭合，`summaryTimeText` / `timestampedTranscript` / `decorateSummaryTimestamps` 全部重新加载；
+3. `ldp:ping` 增加 `summaryFormat` 状态，e2e 会直接检查格式化模块是否就绪；
+4. 网页总结、视频总结、音视频总结的时间戳/章节时间标签恢复。
+
+验证：单元测试 **267/267**；网页总结 e2e 8/8（含格式化模块就绪）；视频/下载 15/15；图片拖拽 7/7。
+
+
+## v3.5.0 — 总结窗口单例：新总结替换旧总结（2026-11-10）
+
+1. 文本总结、视频总结、音视频总结、抖音链接总结统一单例；
+2. 打开新的总结窗口时，旧的总结窗口会立即关闭，不再堆叠；
+3. 只替换总结窗口，下载任务中心、总结历史、设置、阅读模式等窗口不受影响；
+4. 旧总结仍已写入「总结历史」，需要时可以重新打开。
+
+验证：单元测试 **267/267**；网页总结 e2e 7/7（含第二次总结替换）；视频/下载 15/15；图片拖拽 7/7；UX 12/12。
+
+
+## v3.4.0 — 拖拽窗口点击页面自动关闭（2026-11-10）
+
+1. 只有**拖拽打开的预览窗口**会注册「点击页面其他位置关闭」逻辑；
+2. 工具栏预览、总结、阅读模式、下载/设置等窗口不受影响；
+3. 点击窗口内部（含面板/iframe）不会误关；点击页面空白处关闭；
+4. 拖拽窗口被固定（图钉）或进入画中画后不自动关闭；
+5. 打开后的 350ms 内忽略尾随点击，避免拖拽手势自身把新窗口关掉。
+
+验证：单元测试 **266/266**；图片拖拽 e2e 7/7（含点击页面关闭）；网页总结 5/5；视频/下载 15/15。
+
+
+## v3.3.0 — 修复拖拽/总结消失，恢复自动注入（2026-11-10）
+
+1. **修复**：`content.js` 不再依赖 `bootstrap.js` 的懒注入，恢复在 `document_start` 自动加载；
+2. `markdown.js`、`ai-prompts.js`、`content.js`、`ai-summary-format.js` 按固定顺序随页面加载，拖拽预览、网页总结、视频总结、划词总结恢复可用；
+3. 恢复 `all_frames: true`、`match_about_blank`、`match_origin_as_fallback`，预览 iframe 内的拖拽/总结也恢复；
+4. 其他业务 bundle（下载任务中心、总结历史、命令面板/诊断）仍保持按需注入；
+5. 增加自动注入顺序的回归测试。
+
+验证：单元测试 **265/265**；图片拖拽 6/6；网页总结 5/5；视频/下载 15/15；UX 12/12；总结目录 12/12。
+
+
+## v3.2.0 — 命令面板 / 诊断拆成按需 bundle（2026-11-10）
+
+1. 命令面板与站点解析诊断移到独立 `tools-panel.js`；
+2. 首次按 `Alt+Shift+K` 或打开诊断时才注入，主脚本保留同名懒加载 stub；
+3. 通过 `window.__LPS_TP_DEPS__` 传入窗口、设置、诊断状态和全部命令动作；
+4. 面板的键盘导航、搜索、运行命令行为保持不变。
+
+验证：单元测试 **265/265**；UX e2e 12/12；视频/下载 15/15；网页总结 5/5。
+
+
+## v3.1.0 — 总结历史拆成按需业务 bundle（2026-11-10）
+
+1. 总结历史/详情/导出/Webhook/Notion/Readwise/Obsidian 从主脚本移到独立 `summary-library.js`；
+2. 首次打开「总结历史」时才注入，主脚本只保留 `openSummaryLibrary` / `exportSummaryRecord` 懒加载 stub；
+3. 通过 `window.__LPS_SL_DEPS__` 复用窗口、存储、Markdown 和导出能力；
+4. 历史记录仍由主脚本在总结完成时写入，打开历史只加载展示层。
+
+验证：单元测试 **264/264**；UX e2e 12/12；视频/下载 15/15；网页总结 5/5。
+
+
+## v3.0.0 — 下载任务中心拆成按需业务 bundle（2026-11-10）
+
+1. `renderDownloadCenter` / `openDownloadCenter` 从主 content 脚本移到独立的 `download-center.js`；
+2. 首次打开任务中心时才由后台 `chrome.scripting` 注入，主脚本只保留懒加载 stub；
+3. 任务中心通过 `window.__LPS_DC_DEPS__` 拿到元素、窗口、任务队列和下载动作，避免复制状态；
+4. 任务中心仍与暂停/继续、排队、重试、打开文件/文件夹、SHA-256 共用同一份数据；
+5. 主 content 脚本进一步缩小，下载相关 UI 不再首屏加载。
+
+验证：单元测试 **263/263**；UX e2e 12/12；视频/下载 15/15；网页总结 5/5。
+
+
+## v2.9.0 — 可访问性收尾（2026-11-10）
+
+1. 所有页面内窗口补充 `role="dialog"`、`aria-modal`、`aria-label`；
+2. 顶部下载胶囊使用 `role="status"` + `aria-live="polite"`，进度变化可被读屏播报；
+3. 下载任务列表使用 `role="list"` / `listitem`，取消按钮补充 `aria-label`；
+4. 新增键盘焦点样式 `:focus-visible` 和 `prefers-reduced-motion` 降级；
+5. 视频/下载 e2e 增加严格 CSP 响应头，验证拆分后的外部 CSS 在受限页面仍生效。
+
+验证：单元测试 **262/262**；视频/下载 15/15（含 CSP）；网页总结 5/5；UX 12/12。
+
+
+## v2.8.0 — 内容层模块拆分：CSS / Markdown / 懒加载（2026-11-10）
+
+1. 主样式表从 `content.js` 抽出为 `content.css`（约 101 KB），通过 shadow root 的 `<link>` 加载；`content.js` 从约 977 KB 降到约 857 KB；
+2. Markdown 渲染器抽出为独立 `markdown.js`，注入 `content.js` 前先加载；`content.js` 只保留一个转发包装；
+3. 后台所有注入点统一按 `markdown.js → content.js` 顺序执行；
+4. 配合 `bootstrap.js` 按需注入：首屏只有几 KB，真正使用页面时才加载 UI/渲染模块；
+5. 更新相关测试，让样式/渲染测试读取拆分后的文件。
+
+验证：单元测试 **261/261**；网页总结 5/5；视频/下载 15/15；UX 12/12；图片拖拽 6/6；总结目录 12/12。
+
+
+## v2.7.0 — 队列可见与排队取消（2026-11-10）
+
+1. 超出并发限制的任务在任务中心显示为「排队中」，带位置与进度 0%；
+2. 排队任务可单独取消，不会占用并发槽位；
+3. 任务启动后原排队记录自动转为「下载中」，不会出现两条重复记录；
+4. 与暂停/继续、批量下载、任务中心共用同一份队列状态。
+
+验证：单元测试 **260/260**；UX e2e 12/12；视频/下载 15/15。
+
+
+## v2.6.0 — 下载并发队列（2026-11-10）
+
+1. 下载任务改为内容侧队列，默认最多同时 2 个，可在设置 → 下载 →「同时下载任务数」调整（1–4）；
+2. 超出并发的任务显示「排队中…」，空出槽位后自动开始；
+3. 队列与任务中心、暂停/继续、批量下载共用同一套计数，任务完成/取消/失败都会释放槽位；
+4. 批量下载仍然逐条执行，不会一次占满并发。
+
+验证：单元测试 **259/259**；UX e2e 12/12；视频/下载 15/15；图片拖拽 6/6；网页总结 5/5；总结目录 12/12。
+
+
+## v2.5.0 — 按需加载：bootstrap + 懒注入 content.js（2026-11-10）
+
+1. 新增约 2 KB 的 `bootstrap.js`，所有页面先只加载它；
+2. 首次悬停链接/图片/视频、按下鼠标、拖拽、按键，或收到工具栏/右键菜单命令时才由后台 `chrome.scripting.executeScript` 注入完整 `content.js`；
+3. 注入完成后回放刚才的悬停事件，视频旁 AI/下载按钮不会因为“注入晚了一步”而不出现；
+4. 页面命令先由 bootstrap 应答「已排队」，注入完成后通过 `ldp:replay-message` 重放，网页总结/下载/设置等入口照常工作；
+5. `ldp:ping` / `ldp:get-status` 由 bootstrap 直接应答，工具栏弹窗不会误报“页面脚本未连接”；
+6. 配合 v2.4 的“只注入顶层页面”，普通页面首屏不再解析约 1MB 的 content 脚本。
+
+验证：单元测试 **258/258**；UX e2e 12/12；视频/下载 15/15；网页总结 5/5；图片拖拽 6/6；总结目录 12/12。
+
+
+## v2.4.0 — 暂停/恢复、MP3 转码、SHA-256、顶层脚本瘦身（2026-11-10）
+
+1. **下载暂停/恢复**
+   - 引擎每个请求前增加暂停闸门；任务中心新增「暂停」「继续」；
+   - 暂停只停止后续分片请求，已下载分片保留；继续从断点接着下，不重新开始。
+2. **MP3 转码**
+   - 设置 → 下载 → 音轨格式可选「转换 MP3」；
+   - 内置 lamejs 编码器在 offscreen 解码音轨并编码 192kbps MP3；
+   - 浏览器无法解码/编码时自动保留原始音轨，不会把 m4a 误标成 mp3。
+3. **SHA-256 校验**
+   - 文件写出前在 offscreen 计算 SHA-256；
+   - 任务中心完成后显示校验值前缀，便于核对文件。
+4. **内容脚本瘦身**
+   - `content.js` 从「所有 iframe」改为只在顶层页面注入，避免每个广告/嵌入框架都加载约 1MB 脚本；
+   - 站点 hook（B 站/YouTube 等）仍按原样在所需 frame 中运行。
+
+验证：单元测试 **257/257**；UX e2e 12/12；视频/下载 15/15；网页总结 5/5；总结目录 12/12。
+
+
+## v2.2.0 — 多 P 批量、随视频封面/字幕、Notion/Readwise/Obsidian、英文 UI（2026-11-10）
+
+1. **多 P / 合集**
+   - 下载弹窗新增分 P 选择器，切换即解析对应分 P；
+   - 「下载全部 N P」逐 P 解析并顺序下载，任务中心逐条显示进度；
+   - Bilibili 多 P、番剧剧集等带 `parts` 的站点直接受益；
+   - YouTube 播放列表/带 `list=` 的页面会解析出全部视频，按需拉取每个视频的播放器数据后批量下载。
+2. **随视频保存附加内容**
+   - 新增「下载视频时同时保存封面和首条字幕」；
+   - 字幕自动使用与视频相同的文件名，封面另存为「标题 封面」。
+3. **导出集成**
+   - 总结详情新增「在 Obsidian 打开」（`obsidian://new`）、「发送到 Webhook」；
+   - 新增 Notion 集成（Token + 数据库 ID，自动查标题属性并建页面）、Readwise Reader 保存；
+   - Webhook 可接飞书/Slack/自建自动化。
+4. **英文界面**
+   - 新增功能的按钮、设置项、面板文案补齐英文翻译；已有中英切换继续生效。
+5. **安全**
+   - 云端同步会剔除 Notion/Readwise Token 与 Webhook 地址，不随设置上传。
+
+验证：单元测试 **252/252**；新工作流 e2e 12/12；视频/下载 15/15。
+
+
+## v2.1.0 — 总结模板、长文分节、引用、历史与顺滑下载（2026-11-10）
+
+1. **总结模板与语言**
+   - 通用 / 会议纪要 / 学习笔记 / 时间线 / 问答卡片五种模板；
+   - 输出语言：跟随原文 / 简体中文 / English / 日本語；
+   - 文本、音视频总结共用同一套输出要求。
+2. **长文分节总结（map-reduce）**
+   - 超过 1.6 万字的正文先按段落切块逐节提炼，再合并成最终总结；
+   - 显示“长文分节总结 N/M”进度；失败自动回退普通总结。
+3. **文章引用**
+   - 网页总结的每个章节/段落自动匹配原文块，追加「原文」胶囊；
+   - 点击平滑滚到原文段落并高亮。
+4. **追问带当前章节**
+   - 追问时自动附上当前目录章节的正文，回答更聚焦，不再只靠全文摘要。
+5. **总结历史库**
+   - 网页/视频/音视频总结完成后自动入库（最多 40 条）；
+   - 设置、命令面板可打开历史，支持搜索、查看、删除、导出单条 Markdown、导出全部 JSON；
+   - 导出 Markdown 带 title/source/date front-matter。
+6. **本地模型**
+   - 新增 LM Studio 预设（`http://127.0.0.1:1234/v1/chat/completions`），配合已有 Ollama 预设可完全本地总结。
+7. **下载质量记忆与自动降级**
+   - 按站点记住上次选择的画质/音轨；
+   - 首选线路失败时自动尝试同类型下一条线路（可在设置关闭 `autoFallback`）。
+8. **设置云同步**
+   - 设置 → 设置数据：上传到云端 / 从云端恢复；不包含 AI 密钥；
+   - 可开启 `cloudSync` 自动上传。
+
+验证：单元测试 **245/245**；新工作流 e2e 12/12；视频/下载 15/15；网页总结 5/5；总结目录 12/12。
+
+
+## v2.0.0 — 正文抽取、双向定位、任务中心、诊断与命令面板（2026-11-10）
+
+一次性落地五项工作流改进：
+
+1. **通用正文抽取**
+   - 网页总结不再直接读 `body.innerText`，改为复用阅读模式的密度抽取（段落/标点/链接密度/语义容器），在克隆 DOM 上净化后只把正文发给模型；
+   - 抓取型链接预览同样走这套抽取；
+   - 新增「总结选中内容」：选一段文字后走快捷键、命令面板或总结面板按钮，只总结选中部分。
+2. **总结 ↔ 原文双向定位**
+   - 总结目录点击 → 总结滚动 + 原文章平滑滚到对应标题（已有）；
+   - 点击原文标题 → 总结自动滚到匹配章节并高亮；
+   - 只在总结来源就是当前页时联动。
+3. **下载任务中心**
+   - 顶部下载胶囊（点文字/百分比）打开任务中心；
+   - 展示状态、进度、文件名，支持取消、失败重试、打开文件、所在文件夹、打开下载文件夹、清除已结束；
+   - 新增文件名模板 `{title} {quality} {site} {date} {kind} {ext}`（设置 → 下载）。
+4. **站点解析诊断**
+   - 设置或命令面板打开「站点解析诊断」：Hook 状态、解析耗时、媒体候选数、轨道列表、错误、原始 JSON；
+   - 支持重新检测与复制诊断信息，站点改版后可直接定位问题。
+5. **快捷键 + 命令面板**
+   - `Alt+Shift+K` 命令面板（总结、选中总结、音视频总结、下载、任务中心、诊断、设置、帮助）；
+   - 新快捷键：`Alt+Shift+A` 总结当前页、`Alt+Shift+X` 总结选中、`Alt+Shift+D` 下载、`Alt+Shift+G` 诊断、`Alt+Shift+J` 任务中心；
+   - 命令面板支持搜索、方向键和回车。
+
+新增 `test/ux_features.test.js` 6 项静态断言、`tools/e2e_ux_features.js` 10 项端到端检查；下载胶囊打开任务中心也纳入视频 e2e。
+
+验证：单元测试 **241/241**；UX e2e 10/10；视频/下载 e2e 15/15；网页总结 5/5；总结目录 12/12。
+
+
+## v1.5.0 — 网页总结的 Markdown 全面适配（2026-11-10）
+
+把总结用的 Markdown 渲染器按 CommonMark/GFM 的主要规则补齐，网页总结、音视频总结共用同一套：
+
+1. **实体**：`&amp;`、`&copy;`、`&#169;`、`&#x1F600;` 只解码一次，不再出现 `&amp;amp;` 双重转义。
+2. **自动链接**：`<https://…>`、`<foo@example.com>`、裸邮箱、`www.example.com`、裸 URL；URL 支持括号（如 `Foo_(bar)`），并会正确停在中文标点（`，。；：`）前。
+3. **链接/图片**：引用式图片 `![alt][id]` 修复（以前会留下 `!` 变成文字链接）；引用式链接标签保留加粗/斜体；内联链接目标支持一层平衡括号和 `(title)` 标题。
+4. **强调**：支持 `***粗斜***`、`**粗 *斜***`、`*斜 **粗***`、`*a **b** c*` 等嵌套组合，不再出现交叉标签。
+5. **表格**：单元格里的行内代码可包含 `|`（如 `` `x|y` ``），不会再被拆列。
+6. **引用块**：支持 CommonMark 的惰性续行（`> 第一行` 后直接跟普通行仍属于引用）。
+7. **脚注**：引用变成可点击的上标链接，脚注末尾有 ↩ 返回链接；脚注区有独立样式。
+8. **安全内联 HTML**：放行无属性的 `br/kbd/mark/sub/sup/b/i/em/u/s/del/code` 等标签；`<script>` 等仍转义，属性一律丢弃。
+9. **任务列表**：复选框与文字保持同一行，不再嵌套多余 `<p>`。
+10. **样式**：补齐脚注、`kbd`、`mark`、`sub/sup`、图片在网页总结里的显示。
+
+新增/扩展 21 项 Markdown 单元测试（实体、自动链接、引用图片、嵌套强调、括号链接、表格竖线、惰性引用、安全 HTML、脚注、任务列表等）。
+
+验证：单元测试 **235/235**；网页总结 e2e 5/5；总结目录 12/12；视频按钮 14/14。
+
+
+## v1.4.3 — “网页总结”不再误走音视频流程（2026-11-09）
+
+1. **问题**：知乎等页面正文里嵌了视频卡片/播放器，点“总结当前网页”会被当成音视频总结，弹窗标题显示“音视频内容总结”，文本页面自然总结失败。
+2. **修复**：把两个入口彻底分开：
+   - “网页总结”永远打开**网页 AI 总结**（读取页面正文）；
+   - “音视频总结”才探测页面里的 video/音频并走字幕或 ASR 流程。
+3. 网页总结窗口继续使用同一套目录/章节、文章联动和流式渲染。
+4. 新增 `tools/e2e_page_summary.js`：构造“正文 + 视频卡片”的页面，验证网页总结打开的是文本面板而不是音视频面板（5/5）。
+
+验证：单元测试 **225/225**；网页总结 e2e 5/5；总结目录 12/12；视频按钮 14/14。
+
+
+## v1.4.2 — 网页总结补齐目录（2026-11-09）
+
+1. 网页/文章总结现在和音视频总结一样，有**内联目录图标、章节列表、吸顶当前章节、目录联动**。
+2. 目录缺失的根因：网页总结默认提示词只要求“要点”，模型返回的是加粗短标签而不是 Markdown 标题，目录收集不到章节。修复：
+   - 默认提示词改为要求用 `##` 二级标题分成 3–6 个部分；
+   - 即使用户自定义了提示词，也会追加同样的结构要求；
+   - 如果模型仍用 `**核心观点**：…` 这种加粗标签，渲染后自动转成真正的 `h2` 章节。
+3. 文章总结的目录点击时，总结面板和原始文章会同时滚到对应位置（仅当前页总结）。
+4. 同时修掉网页总结流式加载时的抖动：滚动时不再每帧重建答案/目录，滚动位置保持不变。
+
+验证：单元测试 **223/223**；视频/文章共用同一套目录与滚动逻辑。
+
+
+## v1.4.1 — 加载中不闪烁、每节必有时间戳、文章目录联动（2026-11-09）
+
+1. **加载中闪烁**：流式生成时不再每 60–120ms 重建整段 HTML/TOC；滚动期间暂停局部重绘，停止滚动后再补上，滚动位置保持不变（贴底时自动跟随）。
+2. **每个总结部分都有时间戳**：标题优先用字幕匹配；匹配不到时按章节顺序和视频时长估算（tooltip 标注“按章节位置估算”），保证每节都有可点击胶囊；正文中的 `[mm:ss]` 仍是就地胶囊。
+3. **文章总结目录联动**：对当前页面的文章总结，点击目录项时总结滚动到对应章节，原始文章也会平滑滚动到匹配的标题；只有总结来源就是当前页时才联动，避免影响链接预览。
+4. **图标/文字对齐**：视频旁 AI/下载按钮、下载胶囊、总结标题栏的图标与文字统一到同一条中心线，水平垂直都居中；视频按钮悬停消失延迟增加到 1.2 秒，便于移到按钮上。
+5. 新增单元断言：滚动保持、文章联动、估算时间、对齐 CSS。
+
+验证：单元测试 **222/222**；总结目录 e2e 12/12；视频按钮 14/14。
+
+
+## v1.4.0 — 总结分段带时间戳，点击跳转视频（2026-11-09）
+
+1. 视频总结的每个章节标题旁、以及总结中引用的 `[mm:ss]` 位置，都会显示一个**时间胶囊**（如 `▶ 03:24`）。
+2. 点击时间胶囊会直接让页面里的视频跳转到对应位置并继续播放，同时提示「已跳转到 03:24」。
+3. 时间来源：
+   - 字幕/转写本身带时间轴时，发给文本模型的内容改为逐行 `[mm:ss] 字幕`，并要求模型在二级标题和段落开头标注时间；
+   - 模型没有标注时，用标题与字幕片段做关键词匹配自动补全，保证每个章节都有时间；
+   - 正文中原本出现的 `[03:12]` 也会就地变成可点击胶囊。
+4. TOC 目录标签会剔除时间胶囊，避免“03:24 标题”混进目录。
+5. 纯前端完成，不额外请求接口；无字幕时间轴时不会伪造时间。
+
+验证：单元测试 **218/218**（新增时间格式化、标题匹配、请求/渲染/跳转接线 5 项）。
+
+
+## v1.3.3 — 下载进度改为顶部胶囊（2026-11-09）
+
+1. 不再使用“贴着页面最上沿、贯穿整宽”的进度条，改为**顶部居中的胶囊**：
+   - 圆角 999px、高度 34px、悬浮在距页面顶边 10px 处；
+   - 左侧旋转指示器 + 文案「正在下载…」/「正在保存…」，右侧百分比；
+   - 胶囊内部有一条按百分比填充的浅色进度底；
+   - 下载期间右侧可点「×」取消；完成后变成「✓ 已保存」，约 2.6 秒后淡出。
+2. 弹窗仍然在下载开始时立即关闭；页面不加深色遮罩、不加磨砂，视频观看不受影响。
+3. 失败/取消时胶囊变红并显示原因。
+4. e2e 断言：弹窗关闭、胶囊出现且为固定定位（top≈10、圆角胶囊、非全宽）、文案含“正在”、填充推进、无 backdrop-filter、文件真实落盘（14/14）。
+
+验证：单元测试 **213/213**；视频按钮 14/14；下载弹层 8/8；下载冒烟 5/5。
+
+
+## v1.3.2 — 下载改为页面顶部进度条，弹窗自动关闭、无磨砂（2026-11-09）
+
+1. 点击下载后，「下载媒体」弹窗会**立即关闭**，换成贴在页面最上沿的细进度条（5px），不再有全屏遮罩、变暗或磨砂，看视频不受影响。
+2. 进度条：
+   - 固定在视口顶部，页面滚动也不移动；
+   - 实时显示百分比与当前阶段，右上角小胶囊可**取消下载**；
+   - 完成后显示「已保存」并自动隐藏；失败/取消显示红色并给出原因；
+   - 进度条只占 5px，胶囊仅在下载期间出现，不挡视频。
+3. 从 AI 总结面板、视频旁按钮、工具栏等入口下载，全部走同一进度条。
+4. e2e 校验：点击下载后弹窗消失、顶部进度条出现且实际推进、无 backdrop-filter、文件仍真实落盘（12/12）。
+
+验证：单元测试 **213/213**；视频按钮 12/12；下载弹层 8/8；下载冒烟 5/5。
+
+
+## v1.3.1 — 页面视频下载按钮定位到当前视频（2026-11-09）
+
+1. **问题**：同一个视频，在 AI 总结面板里点「下载视频」能下载；直接点网页视频旁的「下载视频」却下不了。
+2. **原因**：抖音等信息流页面地址栏常常仍是**上一条**视频的 URL，页面按钮只把 `location.href` 交给站点解析；总结面板则持有具体的 `<video>` 元素并先解析了它的 aweme id。两者解析到的不是同一条视频，页面按钮拿到的是错误/空的直链。
+3. **修复**：
+   - 站点解析请求新增 `videoId` 参数（缓存键也带上它，避免串片）；
+   - 视频旁按钮点击时取**当前 `<video>` 元素**的 aweme id 一并传入；总结面板的下载入口也做同样处理；
+   - 抖音 hook 优先使用请求里的 id，并校验页面数据是否属于该 id，属于其它视频时重新请求详情接口。
+4. 新增 e2e：页面按钮 → 弹层 → 点击下载 → 用 `chrome.downloads` 确认文件真的落盘（7/7）。
+
+验证：单元测试 **211/211**；视频按钮 7/7。
+
+
+## v1.3.0 — 视频旁新增「下载视频」按钮（2026-11-09）
+
+1. 视频附近的浮出条现在有两个按钮：**AI 总结** 与 **下载视频**，并排显示在同一位置。
+2. 「下载视频」直接打开页面内下载弹层（与工具栏“下载页面视频”同一套链路），不需要先打开 AI 总结。
+3. 位置按实际按钮宽度测量后紧贴排列，不会重叠或留大缝；随视频移动、随 AI 按钮一起显示/隐藏。
+4. 新增独立设置项 **视频旁下载按钮**（默认开启）；关闭后只保留 AI 按钮。
+5. 主题：两个按钮共用同一套日间/夜间描边与配色。
+6. 新增 `tools/e2e_video_buttons.js`（7 项）与 `test/video_button.test.js`（5 项）。
+
+验证：单元测试 **210/210**；视频按钮 7/7（两按钮相邻、点击打开弹层并列出选项、可关闭）。
+
+
+## v1.2.9 — 设置跟随白夜主题、章节条贴合文本框（2026-11-09）
+
+1. **页面内完整设置不跟随白/夜**：`.window.settings-standalone` 把 `--bg/--surface/--text/...` 硬编码成了浅色值，等于在设置子树里覆盖了宿主题。现在删掉整套硬编码色板，改用宿主令牌（`var(--bg)`、`var(--surface)`、`var(--text)`、`var(--border)`、`var(--accent)`），设置面板、导航、卡片、底栏、关闭按钮都随日间/夜间切换；新增 e2e 断言（切到 dark 后背景变暗、文字变亮）。
+2. **总结章节标题条不贴文本框、还溢出**：
+   - 横向：负外边距原来写死 `-18px`，而文字卡片的内边距有 14px（文字总结）和 18px（音视频总结）两种，导致 14px 的卡片被撑出 4px。现在每个答案卡通过 `--md-card-px` 提供自己的内边距，章节条只在**直接子元素**上按该值做负边距，严格贴合文本框内边缘、不再超出；
+   - 纵向：答案卡的 `padding-top` 归零，由首个内容块提供原来的顶部留白；当章节条就是第一个元素时 `margin-top:0`，与文本框顶边齐平（滚动吸顶时也仍与滚动口严丝合缝）。
+3. e2e：目录 12/12（新增“章节条在文本框内”断言；折叠成侧边小条时因整体缩放到 0.22 会跳过像素级贴顶断言）、设置 6/6（新增暗色主题断言）。
+
+
+## v1.2.8 — 统一 UI 风格、置顶标题贴边、Markdown 全量适配（2026-11-09）
+
+1. **UI 风格统一（以工具栏弹窗为基准）**：
+   - 页面内 UI、设置面板、选项页、侧边栏的色板/圆角/字体/阴影全部对齐弹窗（浅色 `#f4f6fb/#172033/#4c6fe8`，深色 `#10131b/#edf1fa/#8ea7ff`）；
+   - **禁用按钮不再灰底灰字**：过去用 `opacity:.48` 把背景和文字一起淡掉；现在禁用态保留真实文字颜色（62% 文字色）和浅一档底色，下载弹层、总结操作栏、追问按钮都看得清；
+   - 设置面板重做：品牌图标 + 标题、分组卡片、导航胶囊、固定底部「关闭设置」栏；主按钮统一渐变强调色；
+   - 选项页、侧边栏同步色板与禁用态。
+2. **总结置顶标题没有贴到顶、空隙透字**：滚动容器顶部的 17px 内边距会留在 sticky 元素上方。改为顶部不留 padding、由首个内容块提供外边距；置顶标题与滚动口严格齐平（e2e 断言 gap=0）。
+3. **追问输入框的示例句删除**：`例如：第二部分说的“容错系统”具体怎么做？` 换成中性的「输入你的追问…」。
+4. **Markdown 全量适配**：
+   - 标题（ATX / setext）、分割线、段落与硬换行；
+   - 列表：无序/有序/起始序号、嵌套、任务列表（复选框）；
+   - 表格：对齐、转义竖线、横向滚动；
+   - 代码：围栏（含语言标记、反引号/波浪线）、缩进代码块；
+   - 引用（多行、嵌套）、链接（内联/引用/自动链接/裸 URL）、图片、粗体/斜体/删除线/行内代码/反斜杠转义；
+   - 脚注；原生 HTML 一律转义，`javascript:` 链接与图片地址拒绝；
+   - 配套排版 CSS：标题层级、嵌套缩进、代码块滚动、引用底色、表格斑马纹、脚注样式。
+5. 新增 `test/markdown.test.js`（11 项）与 `test/ui_theme.test.js`（5 项）。
+
+验证：单元测试 **205/205**；下载弹层 8/8（含禁用按钮对比度）；目录 11/11（含贴顶断言）；设置 5/5；图片预览 6/6；下载落盘冒烟 5/5。
+
+
+## v1.2.7 — 横屏/竖屏分别保留并标注（2026-11-09）
+
+1. **同一分辨率横屏、竖屏同时存在时不再二选一**：它们本来就是两条不同的画面裁切，应当都保留。
+2. **抖音**：合并键从“短边档位”改为“短边档位 + 方向”，同方向同档仍只留码率最高的一条；标签写成「1080P 高清 · 横屏」「1080P 高清 · 竖屏」。
+3. **所有平台统一**：下载弹层根据每个选项的宽高自动判断方向，追加「· 横屏 / · 竖屏」；合并键包含方向，所以：
+   - 同平台同画质同方向 → 合并成一张；
+   - 同画质但一横一竖 → 两张，各自标清楚。
+   已知宽高的站点（B 站、YouTube、抖音等）自动生效；没有宽高数据的选项不标注、也不误合并。
+4. 回归用例：1080×1920（竖屏）与 1920×1080 / 1920×1088（横屏）混排时，得到「1080P 横屏 + 1080P 竖屏」两张，1920×1088 仍并入横屏；720P/540P 各一张。
+
+验证：单元测试 **189/189**；`e2e_dialog_ui.js` 7/7。
+
+
+## v1.2.6 — 抖音 1080P 重复卡修复（2026-11-09）
+
+1. **同一个 1080P 出现两张卡**：抖音对竖屏视频上报的是**长边**（1080×1920），同一档又可能以 1920×1080、1920×1088 的形式重复出现；v1.2.5 按“高度”合并时把它们当成了不同画质，而标签都叫「1080P 高清」，于是两张卡并列。
+2. **修复**：
+   - 站点侧改为按**短边**分档：1920×1080、1080×1920、1920×1088 都归入 1080 档，只保留码率最高的一条；
+   - 标签按档生成（1080P 高清 / 720P 准高清 / 540P 标清…），同一档只可能有一个名字；
+   - 下载弹层的合并键改为「类型 + 展示标签」，**不再把高度算进键**，即使别的站点上报了不一致的高度，只要显示名称相同也只留一张卡（保留分辨率/码率更高的一份）。
+3. 新增回归：竖屏 1080×1920、横屏 1920×1080、1920×1088 三种上报混在一起时，1080P 只出现 1 张。
+
+验证：单元测试 **189/189**；`e2e_dialog_ui.js` 7/7。
+
+
+## v1.2.5 — 抖音选项按分辨率合并、直链音轨转写、目录图标居中（2026-11-09）
+
+1. **抖音下载弹层 21 个画质卡**：抖音接口把同一分辨率拆成很多内部档位（`normal_1080_0`、`adapt_low_540_0`…），又把同一分辨率重复放在 `play_addr` / `download_addr` 里。现在：
+   - 按**分辨率**合并，每个高度只留**码率最高**的一条；
+   - 标签统一为「1080P 高清 / 720P 准高清 / 540P 标清 / 360P 流畅」，不再显示内部档位名；
+   - 带水印的 `download_addr` 仅在没有干净来源时兜底；
+   - 一般视频从 ~21 项降到 3–4 项 + 1 条音频。
+2. **抖音视频总结“找不到音轨”，最后靠后台 4× 录制还卡住**：新增直链音轨链路，不再依赖实时录制：
+   - 总结时先向站点 hook 要**直接 MP4 地址**，优先挑**最低分辨率**（音轨相同、文件小很多）；
+   - 交给 offscreen 带 `Referer/Origin` 下载并用 WebAudio 解码、分段送 ASR；
+   - 下载前先用 `Range: bytes=0-0` 探测文件大小，超过 110MB 自动换更低清晰度，避免把几百 MB 的 1080P 全下下来；
+   - 只有直链、页面数据、独立音轨全部失败时，才回退到原来的 4× / 播放器捕获。
+3. **提速**：下载分片并发默认 4 → **6**；ASR 分段并发 2 → **3**；总结音轨固定优先最小分辨率。
+4. **目录图标位置偏下**：改为在吸顶条内绝对定位 `top:50% + translateY(-50%)`，上下边距严格一致；左侧仍贴边（8px），标题从 33px 开始。
+
+验证：单元测试 **188/188**（含新增抖音选项 4 项、直链音轨链路 4 项）；`e2e_summary_toc.js` 10/10（含垂直居中/贴边断言）；`e2e_dialog_ui.js` 7/7；`e2e_settings_close.js` 5/5；`e2e_image_preview.js` 6/6；`e2e_download.js --skip-engine` 5/5。
+
+
+## v1.2.4 — 同画质只留一张卡、目录图标贴边（2026-11-09）
+
+1. **下载弹层里同一个画质出现好几张卡**：站点会把同一档画质拆成多个条目——B 站每个编码（AVC/HEVC/AV1）各一条，YouTube 的 adaptive 与 captured 各一条，抖音同档位不同码率各一条。上一版只按“媒体地址”去重，地址不同就仍然各占一张卡。现在**按可见画质合并**：
+   - 合并键 = `类型 + 画质标签 + 高度`（标签已含清晰度与帧率）；
+   - 同一键只保留**最优的一份**（高度 → 宽度 → 带宽排序），其余丢弃；
+   - 同时继续按媒体地址去重、并保证 `id` 唯一，避免一张卡共享 id 时“一次亮两张”；
+   - 排序位置沿用第一次出现的位置，画质顺序不变。
+2. **目录图标离左边太远**：吸顶标题的左侧 `padding` 还是旧“绝对定位图标”预留的 38px，图标被推到了正文缩进处。现在：
+   - `padding-left` 改为 8px；
+   - 吸顶条左边距改为 -21px（拉齐到面板边缘），图标紧挨左侧强调竖条，后面才是章节标题。
+
+验证：单元测试 180/180；`e2e_dialog_ui.js` 7/7；`e2e_summary_toc.js` 8/8。
+
+
+## v1.2.3 — 目录图标去重、设置贴边、下载选项去重、图片拖拽高清预览（2026-11-09）
+
+1. **同一位置出现两个目录按钮**：目录图标是吸顶标题的第一个子元素，重绘时却只在目录容器里查找旧图标，找不到就再建一个——旧图标留在被替换的标题里继续占位（看不见、点不到）。现在：
+   - 每次重绑都在整个面板里找已存在的图标复用，多余的全部删除；
+   - 目录跳转后立即（及随后两帧）重新同步，图标始终只属于“当前”章节；
+   - 没有标题或章节不足时把图标从 DOM 移除，不再留下占位空白。
+2. **页面内完整设置占满整个页面**：改为**右侧贴边停靠**的面板（最大 720px、上下留 3vh、左侧圆角+投影），页面其余区域仍可正常查看；X、底部「关闭设置」、`Esc` 三种方式都能关闭。
+3. **下载弹层“一次选中两个”**：除了上版把画质/音轨合并成单列表，这次还修了根因——某些站点会给出**重复条目或重复 id**（同画质同标签不同码率），两张卡片共享一个 id，点一下两张都亮。现在按媒体地址去重，重复 id 自动加后缀，永远只有一个选中项。
+4. **图片拖拽高清预览不可用**：找到两个真实原因并修复：
+   - 拖拽打开窗口后，**松开鼠标产生的那次 click 落在模态遮罩上，把刚开的窗口立刻关掉**（所以表现为“拖了没反应”）。现在窗口打开后 450ms 内忽略遮罩点击；
+   - 很多站点 `draggable="false"`、图片被 `<a>` 包裹或拖拽时先选中文字，原生 `dragstart` 根本不触发/被跳过。新增**鼠标手势回退**（主框架与 iframe 都有）：在图片上按下并移动 6px 即打开，同时抑制原生拖拽与选区。
+   - 高清来源仍按 `data-full` / `data-original` / `<a href>` / 最大 `srcset` / 原图变体 / 当前 `src` 的顺序取第一个。
+5. 新增 `tools/e2e_image_preview.js`（真实鼠标拖拽 1100×1500 视口，6 项检查）与 `test/image_preview.test.js`（5 项静态断言）。
+
+验证：单元测试 180/180；`e2e_image_preview.js` 6/6；`e2e_summary_toc.js` 8/8；`e2e_settings_close.js` 5/5；`e2e_dialog_ui.js` 7/7；`e2e_download.js --skip-engine` 5/5。
+
+
+## v1.2.2 — 设置窗口可关闭、下载列表合并单选、目录图标回到标题前（2026-11-09）
+
+1. **页面内完整设置关不掉**：设置窗口的 X 依赖窗口级 `data-action` 委托，且打开时靠 `requestAnimationFrame` 恢复可见性；在部分标签页里这条路径失效——X 点了没反应，窗口一直挡在页面上，只能刷新。现在：
+   - 打开时同步设置 `visibility:visible` / `pointer-events:auto`，不再等 rAF；
+   - X 改为独立捕获监听，直接执行“保存数字 → 关闭窗口 → 同步移除 DOM”；
+   - 面板底部新增常驻「关闭设置」按钮，并支持 `Esc` 关闭；
+   - 设置页布局改为「标题 + 可滚动正文 + 固定底部栏」，关闭按钮始终可见。
+2. **下载弹层“一次选中两个”/同类项重复**：之前“画质”和“音轨”是两个独立网格、两套选中状态，点音轨后画质仍保持选中，看起来就是两项同时选中；音频列表又和已合流的视频选项重复。现在合并为**一个列表、一个选中状态**：
+   - 视频卡直接标注「含音轨」，音频项标注「仅音频 · 204K」，同在一张网格里；
+   - 任意一项被点选时，其他所有项统一取消选中；选中项有 ✓ 角标 + 强调色；
+   - 悬停只改边框、不再填充底色，不会和选中混淆；页脚只保留「下载视频/音频」和「取消下载」。
+3. **AI 总结目录**：按你的要求回退为**当前章节标题前的小目录图标**（图标作为吸顶标题的第一个子元素，天然位于标题文字之前），点开章节目录、点击跳转、当前章节吸顶高亮都保留；标题栏那个「目录」按钮已删除，左上角浮层目录也仍然没有。
+4. 顺带清理：B 站画质的副标题不再重复显示两遍「480P」；`仅音频` 项不再显示成「仅音频 · 音频 204K」。
+
+验证（真实无头 Edge，全部通过）：
+- `tools/e2e_settings_close.js` 4/4：设置窗口打开、X 可点击、点击后窗口从 DOM 移除；
+- `tools/e2e_dialog_ui.js` 7/7：只有一项选中、真实鼠标点击可切换、滚轮不外泄、X 可关闭；
+- `tools/e2e_summary_toc.js` 7/7：目录图标是吸顶标题的第一个子元素、可展开、可跳转；
+- `tools/e2e_download.js --skip-engine` 5/5：下载弹层落盘 25.7MB MP4；
+- 单元测试 174/174 通过。
+
+
+## v1.2.1 — 下载面板交互修复、目录入口回归与原始图标（2026-11-09）
+
+用户实测反馈的四个问题，全部修复并有浏览器端到端验收：
+
+1. **下载框鼠标/滚轮穿透**：页面外壳是 `pointer-events:none`（预览窗不挡页面），下载弹层没有重新开启指针事件，导致点击、关闭按钮、滚轮全部落到下面的页面（抖音里滚轮会切下一个视频）。现在：
+   - `.ldp-dl-backdrop/.ldp-dl-card` 显式 `pointer-events:auto`，并加 `overscroll-behavior:contain`；
+   - 弹层内拦截 `pointerdown/pointerup/mousedown/mouseup/click/dblclick/contextmenu` 的冒泡；
+   - `wheel/touchmove` 在弹层内被消费：正文区域可正常滚动，到达上下边界时阻止页面继续滚动，弹层外直接 `preventDefault`。
+2. **画质选不中 / 叉不掉**：同一个根因；修复后实机验证：真实鼠标点击第二档画质能切换选中，关闭按钮能关掉弹层。
+3. **"默认选中了两个"**：悬停样式和选中样式太像。现在选中项加 ✓ 角标 + 强调色标题 + 内描边，悬停只改边框颜色、不再填充背景，任何时刻只有一项看起来是选中的。
+4. **AI 总结的目录没了**：上一轮按要求删掉了左上角浮层目录按钮，但把整个目录入口一起删了。现在目录功能恢复，入口改成**标题栏里的「目录」按钮**（不再覆盖正文）：点开是章节列表，点条目跳转并吸顶高亮「当前」章节；窗口停靠/缩放/换肤重新应用时也会重建目录。
+5. **图标改用插件原始图**：之前页面内用了一个"重绘"的 SVG 品牌标。现在下载面板、总结标题栏、贴边收起标签都直接使用 `icons/128.png` 的 PNG（内联 data URI，与仓库文件字节一致），并加了断言防止再被换成手绘图。
+
+新增端到端回归：
+- `tools/e2e_dialog_ui.js`：真实鼠标事件命中弹层、单选、滚轮不外泄、关闭按钮、面板无浮层目录控件（7 项）；
+- `tools/e2e_summary_toc.js`：注入章节后验证标题栏「目录」按钮、列表展开、点击章节吸顶、插件 PNG 图标（6 项）。
+
+
+## v1.2.0 — 视频下载完整实现 + 下载面板 + 品牌图标统一（2026-11-09）
+
+### 下载（新增引擎层）
+
+- 新增 `extension/engines/`：`dash.js`（MPD 计划）、`hlsplan.js`（m3u8 计划：主列表变体、`EXT-X-MAP`、`EXT-X-BYTERANGE`、AES-128 密钥/IV）、`mp4.js`（ISO-BMFF 解析/重封装：fMP4 与渐进式、音视频合流）、`mp2t.js`（MPEG-TS 解复用为 AVC/AAC 轨道）、`downloader.js`（任务编排、分片并行、进度、取消、合流、命名）。
+- 下载在 offscreen 文档里运行（有 Blob/WebCrypto），通过 `chrome.downloads` 保存；service worker 负责任务登记、进度转发与长任务保活（心跳）。
+- **保存路径抗 worker 重启**：任务完成时 offscreen 除了返回 RPC 结果，还会主动发一条 `downloadFilesReady` 消息；即使 MV3 worker 在长下载期间被回收，新 worker 仍能保存文件。任务 id 在 `chrome.storage.session` 里登记 done 标记，两条路径不会重复保存同一个文件（已实测只落盘一份）。
+- **音视频分离的站点合流成一个 MP4**：B 站/YouTube 的 DASH 视频轨 + 音频轨在浏览器内重封装为普通渐进式 MP4，无需 ffmpeg。
+- **HLS**：主播放列表最高码率（可按画质上限选）、fMP4 初始化段、字节范围、AES-128（WebCrypto 解密）、MPEG-TS → MP4 转封装；直播流明确拒绝而不是生成半截文件。
+- **DASH**：`SegmentTemplate`（`$Number$`/`$Time$`/`$RepresentationID$`）、`SegmentTimeline`（含 `r` 重复）、`SegmentList`、`SegmentBase` 单文件、多 Period。
+- **并行分片下载**：用于 YouTube `n` 参数限速场景（多连接绕过单连接限速），带 Range 探测与不支持时的自动回退。
+
+### 站点解析（新增 `site_hook.js`，MAIN world）
+
+- **哔哩哔哩**：投稿（多 P）、番剧（ep/ss）、课程（cheese）、音乐（au/am）；`fnval=4048` 拿全量画质（8K/4K/HDR/杜比视界/1080P60）与全部编码（AVC/HEVC/AV1），音轨含杜比全景声、Hi-Res FLAC、192K；字幕（转 SRT）、弹幕 XML、封面、逐 P 下载。
+- **YouTube**：`ytInitialPlayerResponse` 的 progressive + adaptive 格式，画质从 144P 到 4K/8K，AAC/Opus 音轨，VTT 字幕；签名加密（`signatureCipher` 带 `s`）的格式会跳过并说明。另外会读取**播放器自己已经解析好的 `videoplayback` 请求地址**（带已签名的 `sig`/`n` 参数，去掉分段 range 后可直接整段下载），因此只要视频播放过，就有机会拿到高于 progressive 360P 的画质，并且不受 `n` 限速影响。
+- **抖音**：页面数据 + 详情接口（带页面 Cookie），无水印 MP4、`bit_rate` 多档、独立 M4A、背景音乐、封面、图文笔记图片。
+- **快手**：`visionVideoDetail` GraphQL 与页面 manifest 双通道。
+- **小红书**：`__INITIAL_STATE__` 的 H.264/H.265/AV1/HLS 与图片笔记。
+- **西瓜视频**：`_SSR_HYDRATED_DATA` 的 `video_list`。
+- **TikTok**：`__UNIVERSAL_DATA_FOR_REHYDRATION__` 的 `bitrateInfo`。
+- **Instagram / X / Facebook**：页面 JSON、`og:video`、播放器网络地址。
+- **通用兜底**：页面元数据 + `<video>` 地址 + `performance` 资源 + 后台网络嗅探，统一给出直接文件 / HLS / DASH 选项。
+
+### 界面
+
+- 新增下载面板（在页面 shadow root 内）：画质/音轨列表、附加内容（字幕 SRT、弹幕 XML、封面、全部 P）、真实进度条与取消按钮、解析失败时给出原因与「重新解析」。
+- 工具栏弹窗新增「下载页面视频」入口（`ldp:download-dialog`）。
+- 音视频总结窗口的「下载视频 / 下载音频」改为打开下载面板并默认预选对应类型；旧的后备下载链保留，只在站点解析失败时生效。
+
+### 修复
+
+- **移除 AI 总结面板左上角的目录按钮**：按用户要求删掉目录按钮、下拉列表与章节横条里的内嵌目录图标（以及相关监听与 CSS）；保留「当前章节」吸顶与高亮。
+- **下载期刊**：`fetchParallel` 与 `probe` 的 Range 头被重复加了 `bytes=` 前缀，导致 Range 探测失效、并行下载退化为单流；已修复。
+- **进度事件**：offscreen 发出的 `downloadProgress` 消息没有 `namespace`，原先被带命名空间校验的监听器丢弃；改为独立监听器处理，并顺带修好旧代理下载的进度转发。
+- **下载面板建壳**：未打开过预览窗口时 `shell` 为空，下载面板静默打不开；现在按需 `ensureShell()`。
+
+### 品牌图标
+
+- popup / options / sidepanel 页面补 `<link rel="icon">`（此前这些扩展页面标签页显示的是默认地球图标）。
+- 侧边栏标题栏与空状态改用插件图标（原先是一个圆点 / ✦ 符号）。
+- **AI 总结面板标题栏**：把 `h3::before` 的字符 `✦` 换成插件品牌图标（内联 SVG + 品牌渐变底）；"继续追问"标题前的 `✦` 一并去掉。
+- **总结贴边收起标签**：`✦ AI 展开` 里的字符星号换成插件品牌图标。
+- 右键菜单与工具栏 action 统一使用 `icons/*`（新增菜单 `icons` 与 `chrome.action.setIcon`），安装/启动/worker 唤醒都会重新应用。
+- 下载面板标题栏内联插件品牌图标（shadow root 内不能直接引用 `chrome-extension://` 资源）。
+
+### 测试
+
+- 新增 `test/dash_engine.test.js`（8）、`test/hls_plan.test.js`（6）、`test/mp4_engine.test.js`（10）、`test/mp2t_engine.test.js`（6）、`test/downloader_engine.test.js`（10）、`test/branding.test.js`（6），并更新 `summary_toc_download.test.js` 以断言目录按钮已被移除。
+- 新增 `tools/e2e_download.js`：真实无头浏览器端到端验收——加载扩展、校验引擎、真实 B 站视频 DASH→合流 MP4→`<video>` 播放、HLS(TS)→MP4、HLS(fMP4)→MP4、站点解析、下载面板渲染、点击下载并通过 `chrome.downloads` 落盘。
+- `tools/make_download_fixtures.py` 生成测试用媒体样本（B 站 DASH fMP4、真实 MPEG-TS），避免测试依赖大文件和实时网络。
+
 ## v1.1.23 — 目录图标与章节横条的配色统一（2026-11-09）
 
 - 目录图标不再是「横条里的一个灰色小方块」：

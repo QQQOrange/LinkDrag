@@ -96,14 +96,25 @@ test('resolves relative and absolute segment URIs against the playlist', () => {
   ]);
 });
 
-test('the service worker loads the same parser via importScripts', () => {
-  const source = require('node:fs').readFileSync(path.join(__dirname, '..', 'extension', 'background.js'), 'utf8');
-  assert.match(source, /importScripts\('hls\.js'\)/);
-  assert.match(source, /self\.LinkDragHls/);
-  assert.match(source, /parser\.parse\(playlist, target\)/);
-  // The sniffer must classify HLS so the panel can offer the right download.
-  assert.match(source, /function classifyCapturedMedia/);
-  assert.match(source, /onHeadersReceived/);
+test('the offscreen engine loads the shared playlist parsers', () => {
+  const fs = require('node:fs');
+  const root = path.join(__dirname, '..', 'extension');
+  const html = fs.readFileSync(path.join(root, 'offscreen.html'), 'utf8');
+  assert.match(html, /engines\/hlsplan\.js/);
+  assert.match(html, /engines\/dash\.js/);
+  assert.match(html, /engines\/mp2t\.js/);
+  assert.match(html, /engines\/downloader\.js/);
+  const engine = fs.readFileSync(path.join(root, 'engines', 'downloader.js'), 'utf8');
+  assert.match(engine, /async function downloadHls\(env, playlistUrl, source, options\)/);
+  assert.match(engine, /HlsPlan\(\)/);
+  // The service worker no longer parses playlists itself; it only classifies
+  // sniffed requests so the panel can offer the right download.
+  const background = fs.readFileSync(path.join(root, 'background.js'), 'utf8');
+  assert.match(background, /function classifyCapturedMedia/);
+  assert.match(background, /onHeadersReceived/);
+  assert.doesNotMatch(background, /importScripts\('hls\.js'\)/);
+  assert.doesNotMatch(background, /ldp:hlsPlaylist/);
+  assert.doesNotMatch(background, /ldp:hlsSegment/);
 });
 
 test('the manifest ships the parser with the extension', () => {
@@ -113,14 +124,17 @@ test('the manifest ships the parser with the extension', () => {
   assert.ok(manifest.background && manifest.background.service_worker === 'background.js');
 });
 
-test('the content script downloads HLS by concatenating segments', () => {
+test('the content script downloads HLS through the offscreen engine', () => {
   const source = require('node:fs').readFileSync(path.join(__dirname, '..', 'src', 'extension.content.js'), 'utf8');
   assert.match(source, /async function downloadHlsStream\(item, playlistUrl, options\)/);
-  assert.match(source, /ldp:hlsPlaylist/);
-  assert.match(source, /ldp:hlsSegment/);
-  assert.match(source, /new Blob\(parts, \{ type: 'video\/mp2t' \}\)/);
-  // Progress must be per segment so the user sees movement.
-  assert.match(source, /正在下载' \+ label \+ '分片/);
+  assert.match(source, /async function runEngineSourceJob\(item, source, options\)/);
+  // HLS is handed to the engine as a typed source; the engine resolves the
+  // playlist, decrypts AES-128, fetches segments and remuxes TS to MP4.
+  assert.match(source, /runEngineSourceJob\(item, \{ url: playlistUrl, srcKind: opts\.srcKind \|\| 'hls' \}/);
+  assert.match(source, /type: 'ldp:downloadJob'/);
+  // The old per-segment bridge helpers are gone.
+  assert.doesNotMatch(source, /ldp:hlsPlaylist/);
+  assert.doesNotMatch(source, /ldp:hlsSegment/);
   // A blob: player with no direct URL falls back to the network sniffer.
   assert.match(source, /ldp:getCapturedMedia/);
   assert.match(source, /srcKind === 'hls'/);

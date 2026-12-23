@@ -1,11 +1,11 @@
-/* LinkDrag — Chromium extension v1.1.23
+/* LinkDrag — Chromium extension v5.3.58
  * ---------------------------------------------------------------------------
  * Ported from the v20.3.0 userscript.  The core engine is kept intact; this
  * wrapper provides the browser-extension runtime: MV3 messaging, privileged
  * fetch, storage, context menus, toolbar popup and site-level pause controls.
  *
  * This file is the maintained source.  tools/build_content.py stamps the
- * manifest version into 1.1.23 and writes extension/content.js.
+ * manifest version into 5.3.58 and writes extension/content.js.
  * ------------------------------------------------------------------------- */
 (function () {
   'use strict';
@@ -16,8 +16,8 @@
   const LPS_MANIFEST = (() => {
     try {
       const m = chrome.runtime.getManifest();
-      return { version: String(m.version || '1.1.23'), name: String(m.name || '') };
-    } catch (e) { return { version: '1.1.23', name: '' }; }
+      return { version: String(m.version || '5.3.58'), name: String(m.name || '') };
+    } catch (e) { return { version: '5.3.58', name: '' }; }
   })();
   // Registered before the core's drag handlers so the drop handler can tell
   // an in-page link/image drag from an external tab/OS drop.  A page-internal
@@ -46,7 +46,8 @@
       // else (including a selection inside a paragraph) is native text drag.
       let target = event.target;
       if (target && target.nodeType === 3) target = target.parentElement;
-      const previewSource = target && target.closest && target.closest('a[href],img');
+      // 图片拖拽已下线：只有链接能开始一次预览手势。
+      const previewSource = target && target.closest && target.closest('a[href]');
       if (!previewSource || selectionTouchesEvent(event)) {
         window.__LPS_TEXT_DRAG__ = true;
         window.__LPS_DRAG_GUARD__ = null;
@@ -327,9 +328,10 @@
     { id: 'kimi', label: 'Kimi', endpoint: 'https://api.moonshot.cn/v1/chat/completions', model: 'moonshot-v1-8k' },
     { id: 'openai', label: 'OpenAI', endpoint: 'https://api.openai.com/v1/chat/completions', model: 'gpt-4o-mini' },
     { id: 'ollama', label: 'Ollama', endpoint: 'http://127.0.0.1:11434/v1/chat/completions', model: 'llama3.2' },
+  { id: 'lmstudio', label: 'LM Studio', endpoint: 'http://127.0.0.1:1234/v1/chat/completions', model: 'local-model' },
     { id: 'custom', label: '自定义接口', endpoint: '', model: '' }
   ];
-  const DEFAULT_SUMMARY_PROMPT = '请总结下面网页正文的核心观点、关键事实和结论，控制在简洁的要点中。';
+  const DEFAULT_SUMMARY_PROMPT = '请用 Markdown 的 ## 二级标题把下面网页正文总结成 3–6 个部分（例如「核心观点」「关键事实」「结论」「行动建议」），每个部分用简洁要点展开；再给出一句话总览。';
 const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endpoint, model: AI_PROVIDERS[0].model, apiKey: '', apiKeys: {}, models: {}, providerConfigs: {}, selectedModels: {}, mediaApiKey: '', mediaModel: 'FunAudioLLM/SenseVoiceSmall', mediaEndpoint: 'https://api.siliconflow.cn/v1/audio/transcriptions', summaryPrompt: DEFAULT_SUMMARY_PROMPT };
   const TAB_MARK_KEY = STORE + '_TAB_MARK';
   const SCHEMA_KEY = STORE + '_SCHEMA';
@@ -345,10 +347,26 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
         return String(GM_info.script.version);
       }
     } catch (e) { /* 忽略 */ }
-    return '1.1.23';
+    return '5.3.58';
   })();
 
   const TOP = window.self === window.top;
+  // Per-document nonce shared with the MAIN-world hook scripts.  Requests carry
+  // it and every hook reply / captured-media push must echo it, so stray or
+  // replayed window messages posted by the page are ignored.
+  const HOOK_TOKEN = (() => {
+    try {
+      const bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+    } catch (e) {
+      return 'ldp-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
+    }
+  })();
+  function announceHookToken() {
+    if (!TOP) return;
+    try { window.postMessage({ source: 'LPS_HOOK_HELLO', token: HOOK_TOKEN }, '*'); } catch (e) { /* 忽略 */ }
+  }
   const LONG_PRESS_MOVE = 4;      // 长按期间允许的手指抖动
   const PIP_SCALE = 0.3;          // 非紧凑画中画的缩放
   const PIP_BAR_H = 36;           // 紧凑画中画小条高度
@@ -501,6 +519,16 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
 
   const DEFAULTS = {
     language: 'zh-CN',
+    // 网页图片 OCR（默认硅基流动视觉模型）
+    imageOcr: true,
+    ocrProvider: 'siliconflow',
+    ocrSiliconflowKey: '', ocrSiliconflowModel: 'Qwen/Qwen2.5-VL-32B-Instruct',
+    ocrBaiduKey: '', ocrBaiduSecret: '', ocrBaiduEndpoint: 'https://aip.baidubce.com',
+    ocrCustomEndpoint: '', ocrCustomKey: '', ocrCustomModel: '',
+    ocrBaiduVersion: 'general',
+    ocrCompressLevel: 'small',
+    ocrButtonScale: 100,
+    videoButtonScale: 100,
     remember: true, grouping: 'site', theme: 'auto',
     blur: true, blurAmount: 8, glassBlur: 22, windowOpacity: 100, radius: 26,
     themeSource: 'smart', themeFollow: true, pageTint: false,
@@ -521,7 +549,7 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     unifyAnim: false, unifiedAnim: 'apple',
     longPressOpen: true, longPressDelay: 500, altClickOpen: true, linkButton: true,
     aiQuick: true, aiQuickWhitelist: '', aiQuickBlacklist: '',
-    videoAI: true, summaryDock: 'right', summaryOpacity: 100, summaryFontSize: 14, captureRate: 4,
+    videoAI: true, videoDownload: true, downloadNameTemplate: '{title}', downloadQualityMemory: {}, saveExtrasWithVideo: false, audioFormat: 'original', downloadConcurrency: 2, exportWebhook: '', summaryDock: 'right', summaryOpacity: 100, summaryFontSize: 14, summaryTemplate: 'general', summaryLanguage: 'auto', autoFallback: true, cloudSync: false, captureRate: 4,
     // v20.2：peekVideo 三档 —— block（拒绝自动播放）/ snapshot（静音快照，绝对无声）/ allow（不干预）
     hoverPeek: true, hoverDelay: 600, peekVideo: 'block',
     dragHold: 150, warmup: true, embedFallback: true,
@@ -536,13 +564,13 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     syncScroll: false, gridMenu: true, findBar: true,
     spawnMode: 'default', toolbarSide: 'auto', dblClick: 'center',
     shortcuts: true,
-    shortcutsMap: 'alt+shift+f=find,alt+shift+s=sync,alt+shift+r=restore,alt+shift+h=help,alt+shift+w=close,alt+shift+q=closeall,alt+shift+e=reader,alt+shift+p=pipall',
+    shortcutsMap: 'alt+shift+f=find,alt+shift+s=sync,alt+shift+r=restore,alt+shift+h=help,alt+shift+w=close,alt+shift+q=closeall,alt+shift+e=reader,alt+shift+p=pipall,alt+shift+k=palette,alt+shift+a=summary,alt+shift+x=selection,alt+shift+d=download,alt+shift+g=diagnostics,alt+shift+j=downloads,alt+shift+t=fullshot',
     showHelpOnce: false,
     // v21 extension integration
     enabled: true, disabledSites: '', contextMenu: true, badgeCount: true,
-    imageDragPreview: true
   };
   const RANGES = {
+    ocrButtonScale: [50, 200, 5], videoButtonScale: [50, 200, 5],
     blurAmount: [0, 24, 1], glassBlur: [0, 40, 1], radius: [0, 40, 1],
     duration: [0, 10000, 50], closeDuration: [0, 10000, 50],
     windowOpacity: [60, 100, 5], pipDuration: [0, 2000, 50],
@@ -555,6 +583,7 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     readerFontSize: [12, 28, 1], readerLineHeight: [120, 260, 10],
     summaryOpacity: [40, 100, 2],
     summaryFontSize: [12, 22, 1],
+    downloadConcurrency: [1, 4, 1],
     captureRate: [2, 8, 1]
   };
   const ANIM_CHOICES = [['none', '关闭'], ['apple', '苹果线性'], ['spring', '物理回弹']];
@@ -916,6 +945,20 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
    * 现在改成「一个根一张 key→样式 的映射表，只替换自己那个 key 的旧条目」，
    * 并在赋值后**校验是否真的落地**（某些环境里赋值会被静默忽略），没落地就走 <style>。
    */
+  function adoptContentStylesheet(root) {
+    if (!root) return;
+    try {
+      if (root.querySelector('link[data-ldp-shell-css]')) return;
+      const link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = EXT.runtime.getURL('content.css');
+      link.dataset.ldpShellCss = '1';
+      root.appendChild(link);
+    } catch (e) {
+      try { adoptStyles(root, CSS, 'shell'); } catch (e2) { /* ignore */ }
+    }
+  }
+
   function adoptStyles(root, cssText, key) {
     let map = styleCache.get(root);
     if (!map) { map = Object.create(null); styleCache.set(root, map); }
@@ -1411,6 +1454,17 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
   function icon(name) {
     return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || ''}</svg>`;
   }
+  /**
+   * The extension's own artwork, embedded as the exact PNG the toolbar uses.
+   *
+   * In-page UI lives in the host document, so `chrome-extension://…/icons/128.png`
+   * cannot be referenced without making the artwork web-accessible (and the
+   * page's img-src CSP may block it).  A data URI is the same product icon with
+   * no extra permission and no CSP dependency.
+   */
+  const BRAND_IMAGE = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAAhsElEQVR42u2deZRcR33vP1V17+1lumfVWJJlSbYRshZvIINtESwbMIsBsxg5iUkgISE+OSfLyXkJ7wUSlhBO8oCXnACBhwkQFodgAcEE/MxmW4EQwFYs25JtedNqLSPN0tPr3er3/rjds2kb9bRGM1LXnDrSTC/TU99f/dZv/UqJyEpmMHxQpSKmL08IlABb9On93k+ilbufV1cWq1wWRlxsrSwE6dZaZUVoj2MMpcBaqYAa0Vodch2ey2d4bPkS2fr6lztP5VMMARrIDRZxc3niFMxoNVWzAuD7qFLgm758qgaUge7P3c3Vew/ZV/uBvVZrlnVkHSftgWtAa1BYFBZQzPBzn43wA4KgETTWQhhDLYByJYqsZU/K0/+1dKH+wbvfxC+AEaBjsOinc14qTqWaW9CmBKDoY/IpQqD48A6W3ftz+9aRUfu2dNpZ0ZmDtAuamNhaG4ZCGCn8UFRslYrjNtQnGsaA0SIpV4nrCK6rMFpri6EWwmgJarXome5O/Y3XXqO/9aJL2APkiz5uPkV8WgXA91FBgM7nGSkW6fnEN+y7CkX5ra4u09eZAUeHNgiQcg1VrqKDEGI7vtdVG99pjYnrZTR4LnRksB1pxPNQkXX1aBUKhXiwK6/++Y/epr+QzzNcLNLtedhT0QbTFoBiEZOv2/nPfDO8eed+9ef5vHNhd1YwOoxLZdRICV0LQCSxZ0rVQVdT/rL2OLk1qK+XkKxnY03THnTnsLkOJLauGakoisVo10Xny9/8/i3ud4BcsYibz09PG0xLAAaLOH15isWin/voneYDMc6v9ndByvXjQgk9PKpUECYfUOs2fqdzWJsIg+dCT6dIVw7rhylzuACG6OvveXv8oXw+VRosku/LE81YAOrgD9+zuXbpA4+4n+jMm1W9ucD6ARwaQtf8BHSt2ht8NhWElUQY0ilY2ItNeTBU8vRoMX7y+ivCP7ppQ3rbYJGekwnBCQVgaChwe3u9I1/4TvCKx3fqz57X6+S7MkE0MIIzVBBQCfDtcQY1giSmordLcV43UaHqOQNDUXHNRfb2d93s3Tc0FCzo7fXCUxaA+s4f/KdvV1/5xG7384sXmHTWC+N9hzHlqmDaqn5OjdhCR0ZxQT9xJXDNgSNxbfXy8Hd+982ZHw8W6TueJjimADTU/he+E1y//Tn9hcULVDrtRnbPIXQQJKFKO5kz95JIcQyeB8sWYmuhow8ckdrai+273nWz98DxzMFRAlAs+iafT5Xu/Wl0yQ8flH9b3G9yKTewu/ejI9tW+fPBJDgalp+P9UNPHzgcl258iXrLa3/F2VEs+rl8PjUpOtBT4/x8PhX6Ph0/fCj+TP8CN5dJhfGeg0qHdtzRa8+5O7WC0MKeg0pnUmHcv8DN/fCh+DO+T0cdW3VcAQiS74sfvKP6111dqRXdGT/aNyAmCAXT9vLnTRLJKAhCYd+AmO6MH3V1pVZ88I7qXwPFYArmekp6d+STX6+9WXTmlr6sHw8Mi1OuCEYJ0shGtOecnyIJZuWKMDAsTl/Wj0Vnbvnk12tvzqcYKfqYBu7OmOpPERaLfs8ze+Uvly6OpRaKOjIiaA22vbHmpSbQGo6MCB0Z1ILuWJ7ZK39ZLPo/yedTge9jUilEA5QC3wCjH7/TvrunJ7Mk7YX20CBatR2+syI6ODSITnuh7enJLPn4nfbdwGgdc7Tvo/ryqdrDO8LlhbL67e5sKIVR0VVf2h7/WTC0gqovFEZFd2dDKZTVbz+8I1zel0/VfB+lSwEGKN+9OdzY3Z3u0iq2gwWUUklI0Tap83vaehFpsIDSKrbd3emuuzeHG4FyKcDoenKga7ggt3ZmYylWRAWRoFU7qDpbplZCEAnFiqjObCzDBbkV6OrLE2mg+I+bauuzuexyVwcyUhSt2iHfWecQKgUjRdGuDiSbyy7/x0219UDRAezuA7ymp0dJEGKrPlqrdqr3bKwgVn0IQmxnTqndB3gNcI9TLNIbhtH6tGPVyKhoEaGtAc5SxqHAaAXdnRcVhtH6YpEFzp9+qtKZcvQSV4dUaqJPB11TqzYfrBm9LdI6LKQOQaUqur8rQDBL3vfp0W5nz/5w3bILukyhVIlrPsYx9RpzK4DXSYWqGshY3bo9pr92rqtwTEL8oEWEUz+AYjmOa1HW7Hw+uMLxXF6aTcFwMebAEaEnr8imFY0wsNnkgwiUq0Iuq7j4AsPCPk06pdq+xTTWLgiFgSHL3gOWkZIlnVLMxC9rJPSqPgyPWjxXkUlBysg1joJVnhNTraGiCIZGhVJV6OxQpFPJK0/lFzfq0iKwYZ3HtVe69PfohEDSNgPT1texhZGi8OC2kM0PBYQRuM6pY6FIzhaMlgU/ECILQYTKpGO0Upc42nC+1jG1QBQKlAY/hMMjQtoTch2KtKfGeGgn+4VRLLiO4tdel+aKlQ61IFE7kz/48YjiJyKQn2PkcgW5rOKml3usvNDhq9+tMlq2uM7JtWgDeD8UihWhWhs3K8pCLRDVkY3RhvMdpelVKiaKGPP9x1RGALVASHvJh0l7E0yDHI1FI/vUAH+0lBSTGhRxqNNata7znKcCLEmBUuJEEsceGQdfsOhzRAjiODkIcvEFmnfcnOaOTRViKxyvRtPga/ihUConKWCRo5naUaSUUjFK06sdpTqUWOKojocdx0JPiB+PDAuHh4RyNXFNk6NeE56roFoTrr3CHQPfGI76sJJJfihpPflBpRFdf8yYSWLhKY2nNK5SpJU+Z3xJpRLHrVgWLl5ieNU1KWqNGk193VV97RGo1uDIkHB4UKjUBAWTnotNMIsjUGJxlOpwrFgEc1QC8ViSVQuFagFcR8imFdkUuE4CYhQnpMT1V7rUAjn6fIAI4mo6fvAfpB7aQrB6FeWbXl0XMYWKK+T3fA5T3kFt0Vuo9t8IcYynDfuCQb48cB81G3Jb/wZWZ5bgi0WdI5rAGKjUhKvWuvxsa8BI0eK6CShRLFSryeNBOC44+jhB10SMrdgGIeTEuWSp/6tUkleOIqFQtAwMWY4ULLXAEoSW5edrFvQYomjKzrcWSWtSTzxD9jvfwwyPkPnBj0k/tBVJa0QrMge/TWrgbhz/ALldn8Ip7040gQhfGriPreXneLr2PJ8/9ANqEp0zZqDh9cQxdHYoViwzBJEQhMLQqOXQkGW4aAnCBB+lJmN24gnOcX5+wk/TsOkiUKkKvg9+IFxzucY14MvRqh8FKgyTFzlO8qMgGPMDVFxL7L9ywZZREo7Zf9+GGKVxlSGQiFgER9crXedYiNjbpRkYTEK5uM7TnFS2Pxl+U7DWMmGXT+tLJsx6pUkrwQ/HnZNGGXliVkPVLP7aldSuvw6rFMHVL6H20hejaoISobr4LYQ967HapbLkNwlzK1BxjFaat/dvYKm3gB4nz2/030BOu0Qi5wz4MiErqHXi5FFf92NhMp2vBuZOK1KMDTaqH8hRH3xcASQxZvGWN6Bf/UpsLoOyQJxs49jtobDyr1BRBetmUVZAaXwRVmWW8OFl7yBGyBmHmpWz3gQcL9Tzg/GN1gpn2GllyTHlqRMfebYCvmCzGVRYbxTRMAGSfC9OFhWPh4EKqInFKIMBqvbsDQOnk+Q50Ro3JQCT1IdIUwWIREXVmcPTMWSRRaaIsRr73k7KASTUZTWmuM4W8JtOiY+tdXPvMc4WSvByOFPezHEXRB33aepcBPw0D2e+LZqay5LQwvLtrAnAZJ9QaKZqK5PStbPQPkVOWcGcFbtYzRAnjpHhcSa9y0zf9QyV/OUUgFKn+F7T6eQy68POEKsJ/3dauTu0Ak8np1Pb/QNaj7mjafkZTefYKYLmTIBCcHRyLs2cpWF6kniZrAZmIzJRKgF/LPkzYxPQokTQTFTo/Nl9Ceiu0qS0xkxIhccCvhVCsSg47efppOVRwKnWAk7iA5xtIxYhYwwpDUfCkO3FYQ75Zao2xFWGxakcF2d7OM/zCCxU4hhzOoWgVVjVp3N0LaB5EyBnkRQ0+C5druGpcoG7DjzOT4d2c7BWxI/j+t+q8LRhcSbPNT0X8LZFq7ki30cxsi1fCZlqhma8V49hAtp8zQkOF+Bozad3P8wX92xlNKyS1g6eNqQdZ5KGOFQp8rXSo3z34A5+bcll/P6yq+Z8F9IJJmDqicJmxUrOCglKdoVClPCnT/yIew7uoMtN0eNm6oBbqnGErVPTPG1IG4cOx2PAL7GvVsTTCt+eLsLKBJxmZAKS93GOTxU4/S6AZY7RxOv0Kddo3rfjfr53cAf9XhaLEImlFAVkHJdFmTx5J0UlDjhQK1GOfESEK3uW8OGV1xNasKKn1RM9IXCeWmm7hS7AmUkFWxSxqDnYa0/odjVffP5x7t7/OP1elhghtjExcMuSS3nL4jUsSXWSNi6hjdlTG+FbBx7n5yN7+cDKV+IqQzmW6TuCkkieoXEim9muBUiLvICJVGGZd+ALkNKK3bUqX9rzEJ1OCosQW4sxDh9Z9Spes2AptZj6DgdPGS7t6GPtC1/O4SCgx/GoWJqKAuI6KXt6QiAt60btHLOxQLPl4Gn1sZubGSIrlqyj+eH+Zxioleh1M8QiBBLzkZU38roFSzkcJHZfKTUm5uU4+au7HY9QZkZUiVGcjPMsTMaq+XJwnZ0327tM5mwrFUXFCj8d2oVX5yOUY5/r+l/A6/qXcySwOEof83UAkdASp89OQwhOgwmQFsAjMy6fyBmKRQVwlWLAr7G7MoKnnXqUrHhd/yV18oSaFt+ySTrELOcDx/F25lLt3zHgmdkvswmCqxS1qEo5CjBKEYuQd1Os7e7FOIqcaQ0JNYySu4DmSge2FvoAzQumSHITRi51ZrN+aVcm+ARCSmu60gbPBa9Vv8yDSgAVv0khmLDWrfABdOubEp364jvmzIE/kT+Q0i6u1liSMK4UhRzxq/VTNK37fVkPPKcZANX4Ga9WNZCaC/GX55zpAxfJVuz3MvR6GSJrcbSmGgY8PHJwjInTyuHNEeOrRY4OLWYyW6wgZvEKFiFjHC7rPo+ajREgbRz+Zc92fBtj6odSpf7cmQqEmm6q7hizJVhxWkwA8/6qtjctWYlWCqkLxDOjg/ztU/9FzUbEdrzmr1B1QThTn3aOmQCZxxcsJHS2BNCX9S7h6gUXMBr6gKLbTfNPz27lp4PP42jNcOjzRHGQQ36lLgjzezjSAp7BxBqzmmdXsE08xt44ePLeVev59ZF/w4plNAr41WVreEX/Mu7YtZWv7NpGOQrwtOG1i1/A/7zkGtLamRWSqKK13J3k722lEzDPDmloDc88C/tHfUJiVD3+X5Xr5SOX3cBgWGNlZx9/c+n1fHbnVv5q208Y8auUQp9KGPD5Zx/mw0/8Z70Hn5yB06IzdwIcOPcuXtR1z+er3wy5c+suhn7l57zlohfw5yvXA0IscNPCi/nki1/Dio4eKnHIF3Zupc9L0+mlue685Tw0uB9TVXx73w7evmwta/MLsCLzrse+Flr5NTfdxIbQx3XwjwzBX/x9mU88+RADGx4gMFW++Oyj3DuwE1PP94sIb1y0gtX5Pp4qDRPEMZU44o1LVvKRNddx+4oXU45DRIQdxaGW+UEyrXYdrfvS58LZ+kZDC6PhoW0Rf/h3h7in4wHsdY+AaBxxyRjD+7dtZndlFKOSvH8kFkE4L5XFKE1aG35+5Hm+e/BZ/t/+Z8kYF4vQl8rM2/XRZzgROCvg7zoQc+CI5evfr/Le/zvAjivvR6/eg1S8egXO4mnDqF/jPY/dR2CTm9WMSlyk5ZlOblh4IcUoYGdpiD975Ef8cnAf5ShgTVc/V/csrjfLUPMtCmztwZC5xApuXJQwNCq871PDhKFQrMRk8eg+fD5DfSOTWqvEInS6KR4a3M/Hnv4F77tkPbHYJCcA/OWqlzEYVPnZ4b0ogQoRl/cs4uNXvIK0drCzqE5lBqs91Yw4Z+vliaoeNn3sSwUGBiOyaUXKVSAxXdsupdZZoLLkeXTgJb3W6iq/10vzz889wou6F3HTwouJJTnl1O2m+Od1r2fz4F52lka4INvJdQuW4tUzhPO1b4Fztnr5AP/49RK/fKxGV15h6+1rUQJOzIKHX8zB7gJRpgqRGRMCK9BhXD6wbTOr831clO3CIqg63WND31I29C2dtBvnczpIH90hpPk5V8AfGhXe/+kC/3Zfic6cSnoXjyGmwMSYWprsf65LeuspmcwN0JpS6POex+7Dt/EkmxiLEIsllsbREDXLfo20dM77KKAR3jVCvK07Qv74o4P87JEKnR3qqFbrSkEUQjEO+MOXvZD3rFpPIfLHwr8GyHknxX8PHuB/P/XzeprY1h1DhVEao86ONpUOun5/qJb6bCqWSF47y05gw8tvnET+7k9qfPJrBRwtdOY0cXzsTua5rOEvfqOLay5zgLVsLRzkO/ueotdLE9WBbvgDX975KC/qXsgbF62o+wPqzJcuG1jNIPvTwN0RZZMW0koQJUgT589FUX/thKa0x90fqqXg1wLhWz+u8uSukCd3BbhGcF11FPiN3xxEwgvPc7jmMm+s8fIH17ycJ0aPsKdUIOM4WJExVlDOuHxo209Yk1/ACzq6ZyHbd6KNlDxmJ2BFE1ihBJRFlEXTAG1MEJqZMuFfTjxbmMsfHhX+9O+GueObBX62tUK1FuM4k9X+xFBPSJJBhZLFDwSjkxCv0/H46OWvwGiNndCAUgBXa8pR4g8EE8LC07rDTzhnilV91jtN63F1IKDtBFPQxFSzq/q/8r0yjz3t053X9HU7GD2u9huZv0q9ZXpj0yqYIiBJAeiyzn7+15r1FEIffQx/4LHhQ7x/+38Qij2zDu9EE9DUtEzEXMuYOpn5nOhNn+5LkYMQtu7wSacUfd0On35vH3/+ru6x/rlxLBwZsbzsygw3vTxHpZbs+NhCZ4cea7io6o5dLJbbLljDW5etZjio4tTje1XvURiL8FRpiFIUoE63FjgJ46KVmCUaoAHeTCVLzW7rpKRLRwJsR0aTzejkoioLPV0Ov3VzJ+//vS527Q/r3c6TtvbLFjtjYeNETWBFeP+ql3FJ1wJK9Zp/LJbh0Oe2Cy/lzpfeTI+bPrMNopQwWWs3o6nH8XaOtg+qOSS0nZVGeQ0V7rmw+iKPZ/YEDAyF/N6Hj1DzBcfAcFH4k9/Mc8NVKe570OfB7TU6OzS2niK89vLUMd432en5uj/wG7+4m0JQI+el+Nu1L+dtSy6ZRCHnTArA2LRNvl6N4e2Mef5jnvxMo4DZG7+/Mcdz+0KeeM6nWLZjBy/edEOOG65K8fCOkE9+bZRsWo01Wl62yOVFq90xUzL1mFcswtr8Av7HJdfw1T3b+IcrbuSSXC9x3ftXZzgGFEB00mq3mfWeirczphJakQdQs5fte2JnxNfuLfPrr8ux7dkUu/eHZNOal17qce3lKf71+xX+9d4SUWRxnOSuo4oPt70uR8ZLIoVjHPWrl4KFty9dy69esBpX6bkR/09yAhv57ibLQXqSCZApaqXZ0OX0J4IaFyCVa8L/+UqBp3YFPLKjxtoVKRb2OeQyikefDvjq90ocOBzRkVG4jkJrGCxYXn9dB6+6OnUUF/BY5gCSrmB2LoHfODw5Ea8ZmRDBES1Mnk2YAA1ymjVAQ7xqvvA3ny+w90DIwj5DEAoPbathRZJdrSCdUnTlxu88HCxYrluX5Y9v65wUEk4r4phrFC/FOFZNncSajLcz5kjM1AmclBSSE1/916QEaAWjJWHfoZgwFipVi+cp8rnJxVgRIYqhUrNorfm11+b53bfkcAynJABn1NM/7s5l8lo3pQHGMXcmZ/FmaALUaQ75gIV9mk+/t5dv/KjK/Q9W2X84Iozi8QhUkifnMpprr8hyyyuzXLHSnZRAmtdjElYzMQF23ATQIhPQbBQgp8iLz6YV73hDlltfnWX7syFP7Q45PBTXH9MsXWRY+wKXpQvNJMdxLoE/I2XYAhPAuAmQo1VM005gc68NQsi60wNI1XeyrR8pX7faZd1q97jMIOTEDt+ZGn44A9FphQao/985OlM0kzBQmrsTz0KxBrn0lCvQTtI4eSLle+INNKqRm1Jz73IJESj7M2gSMakcPIMwsD4dqZcFx+ep57nHkhJNagGlIIhgpAKuab5xwpy/V0YS4GPbvDkSZAJWzSaCxvF2JsXvMzEBpl4LaLILWKP7dvOqcf5c/jgjX0QxcxMwwZS0zgQ0aszT8eLOwHUv8+eaWJltEzC1RDiTWsDJ/zhV59G2x/E2gJzcCGhpuvYyFe+W1gKUlpOyf7S2xNa0kT7GMDo+MZNO1esXrdAAk8vBrckEBrGdloQbHWOtbmuCSeDbk+9+UQRx3JpMYB1zZ9wrnJkJUAYOjNaSmvtJUh1KCcbYevPFc1sI1JjaP7nqV0rYX6hhlU3MgMzEBNjWmQCrBNeBXUMVykE07RvDlBJU+5qKaXcyC2PLc0fKGFPvWqZnbgL0eIFBmp6CkPIUe4bL7B6qknJ0S/vqnetDANcoDo0G7DhcIu0pZGpN4JRngrmWujSImloWPrWpDJTCiO8/cQjP0WPc+vagJfcYZD3D/U8f5lCphuOq5GxAs3g1Nm6iAaZy+5ubsVhyac09Txxk55EyGde0haBFZwE9oxgqB3zz0ecTNhMzxWv8tUkmUDOZL95kktsxikIt4JM/fZaP3Xw5oZWxvHx7NDciC/m0yyd++CR7hst0ZVxia5vHicbZAOqZQMOME0ENdzZCyHU43Pf0QT7zHyl+79qLGaoEY80V2/rg1MresRX6Ojy+9uBONm3dTb4jRTQj8CdjjQEnsnFZFB2uQ902zKz3aVAukQ4D7njgMQrDI2y8YilBbPEjm5yobWuDk1YLrQiu0WRcwzd/eZAv/HInrtGEEmKy2Wml1E8kAAnWENm47FjskNWqwzFK0KKali6liMoVrO+DVmTTDv/66B72jlZ557oLWZhPU4ssYWznRC+BubnzExJrxjGM1EK+8stnuXfHQTKuQSHEgZ9U8Do6ZlD1FByjxGqlLHbIiYj3h7A05WkRJUpUEzwTpZA4Jg798UI9Qkfa4T/3HOaJIwVuXLGIX7mwn4W5NG4jUSBzvHw7m5cVAJG1HCkH3Lv3AN9/6iD7R6vkUsnVjjbhrBOHIdqGKKepfvOIgpSnJQQVEe93YiVP1kSuznhalLaIVs0xVaMoORZe1/GN3FZHylAKQr726C7ueWo/F/V0sKy7g0W5NCkniRTOVbOQEFkUUWwZKNfYM1Jh53CJwYpPyjHk0iZpTKGmFINsjNLmlAVA6gW5jKelJkKs5EnHin2wEgXv7EopHEc1p56VoIyqOydy1M3bjoFOxyG0MY8NDLP14FC79HuM4+5GKzyjyaeTO4uOBr++vk7z5zAcJ2mWNeQHWLEPOmLUz0bLxWhJtttJu0pKYaxMMwlaV6NTBuuHR/G6BIgRtIGsY2biw5z1nr+IJHH+sdhNVlCeg/IMgj116h1CznVEG21GyyORGPUzxzXnbauEB3dFRq/ozLgyGgbKNMWiFEwunYQYQXjCO+/ao0kh8RycXGYCqZNTPFZn6cy4EhmtKmGwyzWLtjlbbr8qfPEd//7jIrygJ+Pa/aWkZ0BTe1QpnM4MErqItW3EWgm+1onjpwCxnGosKCRH5Hoyri2CipAf//ftV4UOQCjxNw6XS7evzLq6I2UohRFGNXsFFOAZtGqTPlrvK0w0DXJq6l+EnOeQdpXeUy6pUOJvNK6PV94dWzaPFPY+XcstXrGgw7OjI742Ss+wmWl7nBZHgeavxl3QkbU1bdRIYeBpj6WbEVF6wwMPmC23XxVGWj43EEdqQTZlM57BzqjU2J5zaVolZDzDgmzKDsSRirR8bsvtV4UbHnjAKEQUCl7yrR/1Sqn09OWL+rtGq1WeGylqV+v2Tj4LlEZoLRd3521nJsOjBw8XVC73wgff+qohBDRKyca70A++9cbByEYf3x/Huj+TsrmUQ4xtXVuy9jwDU4ix5FIO/ZmU3R/HOrLRxx98642DG+9KsG8cold8ELVu3b+nZdTfvmbhwuU6CmX74LB2dLuKN593f2SFtX091jquevzQod2qM7V2y5Y31vhgQjLUDXLexrWb1Jabb67EWv5gV7Wssp5rz89nCSSe0EW0PefLRAmBxJyfz5L1XLurWlaxlj/YcvPNlY1rN6kGBXmSX7nxrrvMpltvja+481/+6fyFi37nIq2jx0dGnILv42rdTuLMo+NnobV0pVKs6e6Odlrr7D908POPvP22321gfOzAQkRt3LRJc8EF3jN79z54cX//2n6IHxseMrUoHrtLpz3mttqPRUg7hst6euPDYJ47fHj7iqVLX8K+fcGmjRsnHUDQU3nam7Zvl03r11eNUrfsKgwVRrBmVXeXdRxFRJw0FjjqRHF7zoWJFiKSfsmrurvsCNbsKgwVjFK3bFq/vrpp+3aZevrkmKmFhpq48q47NxjPu+eFXV3ZLNgnCyO6EkaJOWjrgjlHJgmtJes6rOrqthXQTxcKlTgIbtp669s3T1X9J80tbbj/fmfzDTdE6zZ95XrS3vde2NmT7ULHO0ZHzIhfw60XjNpiMDeSg6G1dKfSXNLZHRew5unR4Qq14PVbNv7mAw0sTzm5OC4EX7xeMtlvLe/q7lmMjnZXys7z5VK9U4eaVNNuj9lz9KjbexFY0pFjebYjOoB1dhdGhlW18tYtG3/7hOBPK7u84f4POJtv+FB05V2fXyPZzL8s6u654kJMXI5CtbM0qkthiFGqzfqd5V1vJelgnnNdLsp12g7HlV3E5uDI8COqUr1t662/83gDuxmXFxr248Yvf6zjUO+iv89lsu++MNNBJyoaqFbN/mpZVeMQrRQaPd6vR+b75fJzQ8FPXE+LxYqQMS7nZzrkvEwmHkWcXdUypWrlcwuHDv7JD9/xZ+Xj2fzm60vyAY36kAW48rtfehPGfLS/q3vl+cohJURH/JoeqFV0KQrGrlVJmiu3eV/MsK5qRcbWNOd4nJfO2gWptPUVzn6JOFwYeYo4fs/WN7zz7qlYtbbAWM8TbLr11njDXZ/KDeXyf+xo/Uf93d3nLdQu6VhszUZ2yPd1IazpahwRWTtp/7cFYvqFdAU4WpMxDl1u2vamUjatHV0zSh+yIYdHRgYiaz/RWyr+w+Zb/6C08a67zNQ4/7RUmCeql6vv/tzCiue8U2v9zq5sds2CjjxdonAiS2Rj61sr1ShUtThSoVgVtZlCJxyO1rhKS9o4knFcSWmtHG105GgKSjhSLlKoVB631n4pG0Rf+sWb3n1oKiazQzGYoA0A1n32s27twtQNCvtmR+sb0ugVXfmc0+F4pNC4Alok6SXVVgLHJVSJBqsUoQIfSzkKKBRLUQ37TGTt/YL+dnqXf/+W228Px4A/xV3f2n7IImrDAw+YiaHGmm13efZg6VLEXqNF1hlhtVbqAoPqMVrnpN084Di8P0VsbSlGhq3IvljxhFVqC0r/XC/KbXv80luDSSH69dfHzQLfGP8fBu1oVRhjmjcAAAAASUVORK5CYII=';
+  const BRAND_ICON = '<img class="ldp-brand-img" src="' + BRAND_IMAGE + '" alt="" width="26" height="26" draggable="false">';
+
   const button = (action, name, title) =>
     `<button type="button" class="btn" data-action="${action}" title="${title}" aria-label="${title}">${icon(name)}</button>`;
 
@@ -1440,644 +1494,9 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
      「界面玻璃磨砂」一动，窗口外框与所有内部层一起变（填充不透明度 + 磨砂强度）。
      实体形状：窗口外壳保持透明（否则子元素的 backdrop-filter 采样不到身后的网页）；
      正文由 iframe 自己铺满；窗口不透明度走 iframe 遮罩（见 iframe 规则）。            */
-  const CSS = `:host{
---bg:#f4f7fb;--surface:#ffffff;--head:#ffffff;--text:#1b2636;--muted:#697589;--border:#d9e2ee;--hover:#eef4fc;--accent:#2f6fed;--selected:#e7efff;
---overlay:rgba(15,23,42,.18);--scrim:rgba(15,23,42,.16);
---shadow:0 18px 50px -20px rgba(31,56,98,.24),0 42px 90px -38px rgba(31,56,98,.22),0 2px 8px -3px rgba(31,56,98,.10);
---toast:#2e2e34;--toast-text:#f0f2f5;
---glass-base:var(--head);--glass-a:100%;--glass-fill:color-mix(in srgb,var(--glass-base) var(--glass-a),transparent);
---glass-filter:none;
---blur:8px;--win-opacity:1;--win-mask:none;
---r-win:26px;--r-in:25px;--r-pop:16px;--r-ctl:11px;--r-chip:8px;
---dur:140ms;--dur2:240ms;--ease:cubic-bezier(.42,0,.58,1);
-color-scheme:light}
-:host([data-theme="dark"]){--bg:#171717;--surface:#222222;--head:#1d1d1d;--text:#e6e6e6;--muted:#9b9b9b;--border:#373737;--hover:#2e2e2e;--accent:#c9c9c9;--selected:#353535;
---overlay:rgba(2,2,4,.58);--scrim:rgba(2,2,4,.44);
---shadow:0 12px 34px -12px rgba(0,0,0,.52),0 36px 84px -32px rgba(0,0,0,.64),0 2px 10px -4px rgba(0,0,0,.46);
---toast:#e3e4eb;--toast-text:#171717;
-color-scheme:dark}
-*,*::before,*::after{box-sizing:border-box}[hidden]{display:none!important}button,input,select{font:inherit}button{cursor:pointer}
-/* 遮罩：只做「压暗 + 柔化被预览页面的背景」。v17 去掉了这里的 saturate(120%) ——
-   它会和被它覆盖的玻璃层提纯叠乘，把页面底色里看不见的蓝放大成看得见的蓝。 */
-.backdrop{position:absolute;inset:0;pointer-events:auto;background:var(--overlay);backdrop-filter:blur(var(--blur,8px));-webkit-backdrop-filter:blur(var(--blur,8px))}
-/* 窗口外壳：透明（给子元素的 backdrop-filter 让路）+ 与内部共用同一套材质令牌。
-   v19 极简风：1px --border 描边 + 一档 --shadow 投影，无棱线无环形描边。 */
-.window{position:absolute;display:flex;flex-direction:column;pointer-events:auto;color:var(--text);background:transparent;border:1px solid var(--border);border-radius:var(--r-win);box-shadow:var(--shadow);font:13px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;min-width:0;isolation:isolate;transform-origin:top left;transition:border-color var(--dur2) var(--ease),box-shadow var(--dur2) var(--ease)}
-.window.active{border-color:color-mix(in srgb,var(--accent) 42%,var(--border));box-shadow:var(--shadow),0 0 32px -6px color-mix(in srgb,var(--accent) 26%,transparent)}
-.window.pinned .header{box-shadow:inset 0 2px var(--accent)}
-.window.pip{z-index:2147483646!important}
-.window.pip .content{pointer-events:none!important}
-.window.pip .header .btn{display:none!important}
-.window.pip-bar .header .btn{display:none!important}
-.window.pip .grip,.window.pip .toolbar,.window.pip .panel,.window.pip .resize{display:none!important}
-.window.bare .content{background:var(--bg)}
-.window.pip-bar{border-radius:var(--r-ctl)}
-.window.pip-bar .header{height:${PIP_BAR_H}px;flex:0 0 ${PIP_BAR_H}px;border-bottom:none;border-radius:var(--r-ctl);padding:0 10px;cursor:pointer}
-.window.pip-bar .content,.window.pip-bar .toast{display:none!important}
-.window.pip-bar .btn,.window.pip-bar .grip{display:none}
-.window.pip-bar .title{font-size:12px}
-.header{height:44px;flex:0 0 44px;display:flex;align-items:center;gap:3px;padding:0 7px;border-radius:var(--r-in) var(--r-in) 0 0;border-bottom:1px solid color-mix(in srgb,var(--border) 34%,transparent);cursor:grab;user-select:none;touch-action:none}
-.grip{width:19px;height:22px;color:var(--muted);flex-shrink:0}
-.grip svg{width:100%;height:100%;stroke-width:3}
-.title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;padding:0 5px;display:flex;align-items:center;gap:6px}
-.title img{width:16px;height:16px;border-radius:3px;flex-shrink:0}
-.title span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.btn{border:0;background:transparent;color:var(--muted);width:31px;height:31px;flex-shrink:0;padding:6px;border-radius:var(--r-ctl);display:inline-flex;align-items:center;justify-content:center;transition:background var(--dur) var(--ease),color var(--dur) var(--ease),transform var(--dur) var(--ease),box-shadow var(--dur) var(--ease)}
-.btn svg{width:19px;height:19px;pointer-events:none}
-.btn:hover{background:color-mix(in srgb,var(--hover) 82%,transparent);color:var(--accent)}
-.btn:active{transform:scale(.93)}
-.btn:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
-.btn.selected{background:var(--selected);color:var(--accent)}
-.btn[data-action="pin"] svg{transform:rotate(40deg);transition:transform .23s var(--ease)}
-.btn[data-action="pin"].selected svg{transform:rotate(0deg)}
-.btn[data-action="close"]:hover{background:#e44b6424;color:#e76479}
-.content{position:relative;flex:1;min-height:0;overflow:hidden;border-radius:0 0 var(--r-in) var(--r-in);background:transparent;z-index:1}
-.progress-bar{position:absolute;top:0;left:0;height:2px;background:var(--accent);opacity:.85;width:0;transition:width .3s;z-index:10}
-/* 「窗口不透明度」用 iframe 遮罩实现：opacity 会影响不了硬件视频叠加平面，遮罩可以。
-   100% 时 JS 会把 --win-mask 设成 none，此时不产生任何遮罩合成开销。 */
-iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-scheme:normal;width:100%;height:100%;-webkit-mask-image:var(--win-mask,none);mask-image:var(--win-mask,none);-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat;-webkit-mask-size:100% 100%;mask-size:100% 100%}
-@supports not ((-webkit-mask-image:linear-gradient(#000,#000)) or (mask-image:linear-gradient(#000,#000))){iframe{opacity:var(--win-opacity,1);transition:opacity var(--dur2) var(--ease)}}
-.shield{position:absolute;inset:0;z-index:4}
-.toolbar{position:absolute;top:53px;left:-47px;width:39px;padding:3px;display:flex;flex-direction:column;gap:3px;max-height:calc(100% - 60px);overflow:auto;scrollbar-width:none;border:1px solid var(--border);border-radius:var(--r-pop);box-shadow:var(--shadow);z-index:25}
-.toolbar::-webkit-scrollbar{width:0;height:0}
-.window.tb-right .toolbar{left:auto;right:-47px}
-.window.tb-inside .toolbar{left:7px;opacity:.5;transition:opacity var(--dur2) var(--ease)}
-.window.tb-inside .toolbar:hover{opacity:1}
-.window.tb-inside .content{padding-left:46px}
-.divider{flex-shrink:0;height:1px;margin:2px 3px;background:color-mix(in srgb,var(--border) 60%,transparent)}
-.zoom-label{text-align:center;color:var(--muted);font-size:10px}
-.loader{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:15px;background:var(--bg);pointer-events:none}
-.loader .globe-icon{width:48px;height:48px;color:var(--muted);animation:pulse 1.5s ease-in-out infinite}
-@keyframes pulse{0%,100%{opacity:.5;transform:scale(.95)}50%{opacity:1;transform:scale(1)}}
-.skeleton{width:80%;height:12px;background:linear-gradient(90deg,var(--surface) 25%,var(--hover) 50%,var(--surface) 75%);background-size:200% 100%;animation:shimmer 1.5s infinite;border-radius:var(--r-chip);margin:8px 0}
-.skeleton:first-child{width:40%;height:20px}
-@keyframes shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
-.hint{position:absolute;left:10px;right:10px;bottom:10px;padding:10px 12px;border:1px solid var(--border);border-radius:var(--r-pop);box-shadow:var(--shadow);color:var(--muted);font-size:12px;z-index:10}
-.hint-close{float:right;border:0;background:none;color:inherit;font-size:18px;cursor:pointer}
-/* v20.2.2：提示条上的动作按钮（「在新标签页打开」）。用 float:right 与 .hint-close 并排 ——
-   它排在 .hint-close 之后，所以浮到关闭按钮的左边，不会把它挤走。 */
-.hint-act{float:right;margin-left:8px;max-width:62%;padding:5px 10px;border:1px solid var(--border);border-radius:var(--r-ctl);background:color-mix(in srgb,var(--accent) 16%,transparent);color:var(--text);font-size:12px;line-height:1.3;cursor:pointer}
-.panel{position:absolute;top:51px;right:8px;z-index:30;width:400px;max-width:calc(100% - 16px);max-height:calc(100% - 61px);overflow:auto;overscroll-behavior:contain;padding:0;display:flex;flex-direction:column;border:1px solid var(--border);border-radius:var(--r-pop);box-shadow:var(--shadow);cursor:auto;user-select:text}
-.panel-head{position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:8px;padding:11px 12px 11px 14px;flex:0 0 auto;border-bottom:1px solid color-mix(in srgb,var(--border) 34%,transparent);border-radius:calc(var(--r-pop) - 1px) calc(var(--r-pop) - 1px) 0 0}
-.panel-head h3{margin:0;font-size:14px;font-weight:600;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.panel-close{width:27px;height:27px;padding:5px}
-.panel-close svg{width:15px;height:15px}
-.panel-body{padding:14px}
-.panel h3{margin:0 0 12px;font-size:15px}
-.panel h4{color:var(--muted);margin:17px 0 8px;font-size:12px}
-.panel-actions{margin-top:18px;padding-top:14px;border-top:1px solid color-mix(in srgb,var(--border) 40%,transparent);display:flex;flex-direction:column;gap:13px}
-.pa-group{display:flex;flex-direction:column;gap:6px}
-.pa-group>h4{margin:0;color:var(--muted);font-size:11px;font-weight:600;letter-spacing:.04em}
-.pa-buttons{display:grid;grid-template-columns:repeat(auto-fill,minmax(94px,1fr));gap:6px}
-.pa-buttons .text-button{width:100%;padding:8px 6px;text-align:center;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.row{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:12px 0}
-.row>span{flex:1;min-width:0}
-.row select{width:150px;padding:6px 7px;color:var(--text);background:color-mix(in srgb,var(--surface) 72%,transparent);border:1px solid var(--border);border-radius:var(--r-ctl)}
-.row input[type="checkbox"]{width:16px;height:16px;accent-color:var(--accent)}
-.number-control{display:flex;align-items:stretch;width:150px;height:34px;background:color-mix(in srgb,var(--surface) 72%,transparent);border:1px solid var(--border);border-radius:var(--r-ctl)}
-.number-control input[type="number"]{width:0;flex:1;padding:5px 8px;border:0;color:var(--text);background:transparent;outline:none;appearance:textfield;-moz-appearance:textfield}
-.number-control input::-webkit-inner-spin-button,.number-control input::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
-.number-arrows{width:27px;display:flex;flex-direction:column;border-left:1px solid var(--border)}
-.number-arrows button{display:flex;align-items:center;justify-content:center;flex:1;min-height:0;padding:0;border:0;background:transparent;color:var(--muted);font-size:9px;line-height:1;user-select:none}
-.number-arrows button:hover{color:var(--accent);background:var(--hover)}
-.text-button{border:1px solid var(--border);background:color-mix(in srgb,var(--surface) 72%,transparent);color:var(--accent);padding:7px 10px;border-radius:var(--r-ctl);transition:background var(--dur) var(--ease)}
-.text-button:hover{background:var(--hover)}
-.note{font-size:12px;color:var(--muted);line-height:1.7}
-.toast{position:absolute;left:50%;bottom:15px;z-index:40;transform:translateX(-50%);width:max-content;max-width:calc(100% - 24px);padding:9px 12px;border-radius:var(--r-pop);background:color-mix(in srgb,var(--toast) 88%,transparent);box-shadow:0 16px 40px -16px rgba(0,0,0,.5);color:var(--toast-text);text-align:center;pointer-events:none}
-/* 页面级提示条（一个预览窗口都没开时，快捷键 / 拖放反馈的落点）。
-   v20 重做为低干扰胶囊：12px 字号、999px 圆角、半透明 --toast 底 + 细描边 +
-   收敛投影，淡入淡出 0.3s 无位移弹跳 —— 看得见但不抢戏。颜色 / 圆角 / 磨砂
-   全部走调色板令牌，白夜间与外观设置自动跟随（v19.2 起挂在宿主影子根里）。 */
-.standalone-toast{position:absolute;left:50%;bottom:22px;z-index:60;width:max-content;max-width:min(70vw,480px);padding:5px 14px;border:1px solid color-mix(in srgb,var(--border) 55%,transparent);border-radius:999px;background-color:color-mix(in srgb,var(--toast) 78%,transparent);backdrop-filter:var(--glass-filter);-webkit-backdrop-filter:var(--glass-filter);box-shadow:0 6px 20px -10px rgba(0,0,0,.38);color:color-mix(in srgb,var(--toast-text) 90%,transparent);text-align:center;font:12px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;letter-spacing:.02em;pointer-events:none;opacity:0;transform:translateX(-50%);transition:opacity .3s var(--ease)}
-.standalone-toast.show{opacity:1}
-.standalone-toast[hidden]{display:none!important}
-/* 悬停迷你预览小窗：鼠标在链接上停够阈值后出现，比画中画略小。
-   材质与主窗口同一套令牌（--glass-fill / --glass-filter / --border / --shadow / --r-pop），
-   白夜间与外观设置自动跟随。 */
-.hover-peek{position:absolute;width:${PEEK_W}px;max-width:calc(100vw - 24px);display:flex;flex-direction:column;overflow:hidden;pointer-events:auto;border:1px solid var(--border);border-radius:var(--r-pop);box-shadow:var(--shadow);background:transparent;opacity:0;transform:translateY(6px);transition:opacity .18s var(--ease),transform .18s var(--ease)}
-.hover-peek.show{opacity:1;transform:translateY(0)}
-.hover-peek[hidden]{display:none!important}
-.hover-peek .peek-head{display:flex;align-items:center;gap:6px;height:${PEEK_HEAD_H}px;flex:0 0 ${PEEK_HEAD_H}px;padding:0 3px 0 9px;background-color:var(--glass-fill);backdrop-filter:var(--glass-filter);-webkit-backdrop-filter:var(--glass-filter);color:var(--muted);font:11px/1.4 "Segoe UI","Microsoft YaHei",sans-serif;user-select:none;cursor:pointer}
-.hover-peek .peek-head img{width:14px;height:14px;border-radius:3px;flex-shrink:0}
-.hover-peek .peek-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.hover-peek .peek-btn{border:0;background:transparent;color:var(--muted);width:22px;height:22px;flex-shrink:0;padding:3px;border-radius:var(--r-ctl);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;transition:background var(--dur) var(--ease),color var(--dur) var(--ease)}
-.hover-peek .peek-btn:hover{background:color-mix(in srgb,var(--hover) 82%,transparent);color:var(--accent)}
-/* v20.2：停在「已停止播放」状态时按钮保持高亮，一眼能看出小窗是被按停的 */
-.hover-peek .peek-btn.selected{background:color-mix(in srgb,var(--hover) 82%,transparent);color:var(--accent)}
-.hover-peek .peek-btn svg{width:14px;height:14px;pointer-events:none}
-/* 略缩图舞台：iframe 以「窗口内容区的逻辑尺寸」（默认 1000×668）渲染，
-   再由 .peek-stage 的 transform: scale() 整体缩到小窗里 —— 得到的是完整一屏窗口的
-   略缩，而不是页面左上角的一角裁切。尺寸由 JS 按窗口宽高比算好后内联写入。 */
-.hover-peek .peek-body{position:relative;overflow:hidden;background:var(--bg);flex:0 0 auto}
-.hover-peek .peek-stage{position:absolute;top:0;left:0;transform-origin:top left}
-.hover-peek .peek-stage iframe{display:block;border:0;background:var(--bg);color-scheme:normal}
-/* v20.2 小窗占位层：① 点「停止播放」后 iframe 被卸成 about:blank，这里补上说明，
-   不让小窗塌成一个空白块；② 静音快照档在抓取期间 / 抓取失败时也走这里。
-   必须排在 .peek-shield 之前 —— 挡板要压在占位层上面，点这里照样打开完整预览
-   （文案里也就敢写「点击小窗打开完整预览」）。 */
-.hover-peek .peek-note{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:7px;padding:12px;text-align:center;background:var(--bg);color:var(--muted);font:11px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
-.hover-peek .peek-note[hidden]{display:none!important}
-.hover-peek .peek-note svg{width:22px;height:22px;flex:0 0 auto;opacity:.65}
-.hover-peek .peek-note-text{white-space:pre-line;max-width:100%}
-.hover-peek .peek-btn[hidden]{display:none!important}
-/* 透明挡板：小窗是「略缩图」不是可操作界面 —— 点击一律走「打开完整预览」。
-   同时也拦住 iframe 内部吞掉滚动/点击，避免小窗里误触页面。 */
-.hover-peek .peek-shield{position:absolute;inset:0;cursor:pointer;background:transparent}
-.window.image-mode .content{background:transparent}
-.window.image-mode .loader .skeleton{display:none}
-.window.image-mode .loader .globe-icon{animation:pulse 1.2s ease-in-out infinite}
-.window.image-mode .loader{z-index:3}
-.image-viewer{position:absolute;inset:0;z-index:1;overflow:hidden;background-color:var(--bg);background-image:linear-gradient(45deg,color-mix(in srgb,var(--muted) 8%,transparent) 25%,transparent 25%),linear-gradient(-45deg,color-mix(in srgb,var(--muted) 8%,transparent) 25%,transparent 25%),linear-gradient(45deg,transparent 75%,color-mix(in srgb,var(--muted) 8%,transparent) 75%),linear-gradient(-45deg,transparent 75%,color-mix(in srgb,var(--muted) 8%,transparent) 75%);background-size:22px 22px;background-position:0 0,0 11px,11px -11px,-11px 0}
-.image-viewer[hidden]{display:none!important}
-.window.image-mode .image-viewer{-webkit-mask-image:var(--win-mask,none);mask-image:var(--win-mask,none);-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat;-webkit-mask-size:100% 100%;mask-size:100% 100%}
-@supports not ((-webkit-mask-image:linear-gradient(#000,#000)) or (mask-image:linear-gradient(#000,#000))){.window.image-mode .image-viewer{opacity:var(--win-opacity,1);transition:opacity var(--dur2) var(--ease)}}
-.image-stage{position:absolute;inset:0;overflow:auto;padding:22px;overscroll-behavior:contain;scrollbar-width:thin;touch-action:pan-x pan-y}
-.image-el{display:block;margin:0 auto;max-width:none;max-height:none;height:auto;border-radius:4px;background:var(--surface);box-shadow:0 18px 50px -24px rgba(0,0,0,.65),0 2px 8px -4px rgba(0,0,0,.35);cursor:zoom-in;user-select:none;-webkit-user-drag:none;opacity:0;transition:opacity .16s var(--ease)}
-.image-el.ready{opacity:1}
-.image-el.can-pan{cursor:grab}
-.image-el.dragging{cursor:grabbing}
-.image-meta{position:absolute;left:50%;bottom:10px;z-index:3;transform:translateX(-50%);width:max-content;max-width:calc(100% - 26px);padding:4px 11px;border:1px solid color-mix(in srgb,var(--border) 62%,transparent);border-radius:999px;background:color-mix(in srgb,var(--toast) 80%,transparent);color:var(--toast-text);font:10.5px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none;backdrop-filter:var(--glass-filter);-webkit-backdrop-filter:var(--glass-filter);box-shadow:0 6px 18px -10px rgba(0,0,0,.5)}
-.image-meta[hidden]{display:none!important}
-.resize{position:absolute;z-index:20;touch-action:none}
-.n,.s{left:15px;right:15px;height:10px;cursor:ns-resize}.n{top:-5px}.s{bottom:-5px}
-.e,.w{top:15px;bottom:15px;width:10px;cursor:ew-resize}.e{right:-5px}.w{left:-5px}
-.ne,.nw,.se,.sw{width:18px;height:18px}
-.ne{right:-5px;top:-5px;cursor:nesw-resize}.nw{left:-5px;top:-5px;cursor:nwse-resize}
-.se{right:-5px;bottom:-5px;cursor:nwse-resize}.sw{left:-5px;bottom:-5px;cursor:nesw-resize}
-.interacting{user-select:none}
-.snap-indicator{position:absolute;background:color-mix(in srgb,var(--accent) 16%,transparent);border:2px dashed color-mix(in srgb,var(--accent) 78%,transparent);border-radius:var(--r-win);pointer-events:none;z-index:5;display:none}
-.history-item{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:var(--r-chip);cursor:pointer;font-size:12px;transition:background var(--dur) var(--ease)}
-.history-item:hover{background:var(--hover)}
-.history-item span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.findbar{display:flex;align-items:center;gap:5px;padding:6px 8px;border-bottom:1px solid color-mix(in srgb,var(--border) 34%,transparent);border-radius:var(--r-in) var(--r-in) 0 0}
-.findbar input[type="text"]{flex:1;min-width:0;padding:5px 8px;border:1px solid var(--border);border-radius:var(--r-chip);background:color-mix(in srgb,var(--surface) 72%,transparent);color:var(--text);outline:none;transition:border-color var(--dur) var(--ease)}
-.findbar input[type="text"]:focus{border-color:color-mix(in srgb,var(--accent) 68%,transparent)}
-.findbar .fb-btn{width:26px;height:26px;padding:3px;border:0;border-radius:var(--r-chip);background:transparent;color:var(--muted);display:inline-flex;align-items:center;justify-content:center}
-.findbar .fb-btn:hover{background:var(--hover);color:var(--accent)}
-.findbar .fb-btn svg{width:16px;height:16px;pointer-events:none}
-.findbar .fb-label{color:var(--muted);font-size:11px;min-width:44px;text-align:center}
-.findbar .fb-opt{display:flex;align-items:center;gap:2px;color:var(--muted);font-size:11px;white-space:nowrap;cursor:pointer;user-select:none}
-.findbar .fb-opt input{width:12px;height:12px;margin:0;accent-color:var(--accent)}
-.findbar .fb-hint{color:#e76479;font-size:11px;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.drop-overlay{position:absolute;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;background:var(--scrim);backdrop-filter:blur(1.5px);-webkit-backdrop-filter:blur(1.5px);animation:ldp-fade .14s var(--ease);pointer-events:none}
-.drop-ring{position:absolute;inset:12px;border:1.5px dashed color-mix(in srgb,var(--accent) 42%,transparent);border-radius:var(--r-win);pointer-events:none}
-.drop-card{position:relative;display:flex;align-items:center;gap:9px;max-width:min(78vw,420px);padding:12px 18px;border:1px solid var(--border);border-radius:var(--r-pop);box-shadow:var(--shadow),0 0 34px -10px color-mix(in srgb,var(--accent) 30%,transparent);color:var(--text);font:14px/1.5 "Segoe UI","Microsoft YaHei",sans-serif}
-.drop-ico{width:18px;height:18px;flex:0 0 auto;color:var(--accent)}
-.drop-ico svg{width:100%;height:100%;display:block}
-.drop-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-@keyframes ldp-fade{from{opacity:0}}
-/* v19 极简材质：填充（--glass-fill）+ 磨砂（--glass-filter）一组令牌所有层共用，
-   所以「界面玻璃磨砂」一动，整窗一起变。描边与投影走调色板（--border / --shadow）。
-   注意：.window 本身绝不能加 backdrop-filter —— 那会让它成为 backdrop root，
-   子元素（标题栏 / 工具条）就只剩窗口自己的背景可采样，磨砂直接失效；
-   窗口外壳因此保持透明，只靠 1px 描边与投影成形。 */
-.toolbar,.panel,.hint,.drop-card,.header,.findbar,.panel-head,.ldp-launcher{background-color:var(--glass-fill);backdrop-filter:var(--glass-filter);-webkit-backdrop-filter:var(--glass-filter)}
-.toast{backdrop-filter:var(--glass-filter);-webkit-backdrop-filter:var(--glass-filter)}
-/* ============================================================================
-   v21.1 Modern window chrome
-   The old side strip / beige chrome is replaced by a compact app header and a
-   bottom command dock.  Kept as a late CSS layer so the original geometry code
-   and all [data-action] buttons continue to work unchanged.
-   ============================================================================ */
-.window{
-  border-radius:var(--r-win);
-  border:1px solid color-mix(in srgb,var(--border) 78%,transparent);
-  box-shadow:0 28px 82px -28px rgba(0,0,0,.56),0 4px 16px -6px rgba(0,0,0,.2);
-  font-family:"Inter","Segoe UI Variable","SF Pro Display","Segoe UI","Microsoft YaHei UI",sans-serif;
-  font-feature-settings:"cv11","ss01";
-}
-.window.active{
-  border-color:color-mix(in srgb,var(--accent) 42%,var(--border));
-  box-shadow:0 30px 90px -30px rgba(0,0,0,.6),0 0 0 1px color-mix(in srgb,var(--accent) 16%,transparent),0 0 34px -8px color-mix(in srgb,var(--accent) 28%,transparent);
-}
-.header{
-  height:50px!important;
-  flex:0 0 50px!important;
-  padding:0 8px 0 10px!important;
-  gap:3px!important;
-  border-radius:var(--r-in) var(--r-in) 0 0!important;
-  border-bottom:1px solid color-mix(in srgb,var(--border) 52%,transparent)!important;
-  background:linear-gradient(180deg,color-mix(in srgb,var(--surface) 95%,transparent),color-mix(in srgb,var(--surface) 84%,transparent))!important;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.2);
-}
-.grip{width:13px;height:24px;opacity:.34;margin:0 1px 0 0}
-.grip svg{stroke-width:2.4}
-.title{font-size:13.5px!important;font-weight:650!important;letter-spacing:-.012em;padding:0 3px!important}
-.title img{width:15px!important;height:15px!important;border-radius:5px!important}
-.domain{
-  flex:0 1 auto;max-width:128px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
-  padding:3px 8px;border:1px solid color-mix(in srgb,var(--border) 66%,transparent);border-radius:999px;
-  background:color-mix(in srgb,var(--surface) 62%,transparent);color:var(--muted);
-  font-size:10.5px;font-weight:550;letter-spacing:.01em;
-}
-.header .btn{width:30px!important;height:30px!important;padding:6px!important;border-radius:10px!important;color:color-mix(in srgb,var(--text) 70%,var(--muted))!important}
-.header .btn svg{width:17px!important;height:17px!important;stroke-width:1.9}
-.header .btn:hover{background:color-mix(in srgb,var(--hover) 88%,transparent)!important;color:var(--text)!important}
-.header .btn[data-action="close"]:hover{background:#e44b6424!important;color:#e76479!important}
-.content{border-radius:0 0 var(--r-in) var(--r-in)!important;padding-left:0!important}
-.window.tb-right .content{padding-left:0!important}
-.window.tb-inside .content{padding-left:56px!important}
-.window.pip .content{border-radius:var(--r-in)!important;padding-left:0!important}
-.window.pip-bar .header{height:34px!important;flex:0 0 34px!important;padding:0 10px!important}
-.window.pip-bar .domain{display:none!important}
-.toolbar{
-  position:absolute!important;top:58px!important;left:-62px!important;right:auto!important;bottom:auto!important;
-  width:46px!important;max-width:none!important;max-height:calc(100% - 68px)!important;height:auto!important;
-  display:flex!important;flex-direction:column!important;align-items:center!important;justify-content:flex-start!important;gap:2px!important;
-  padding:5px!important;overflow-x:hidden!important;overflow-y:auto!important;scrollbar-width:none;
-  border:1px solid color-mix(in srgb,var(--border) 66%,transparent)!important;
-  border-radius:16px!important;
-  background:color-mix(in srgb,var(--surface) 76%,transparent)!important;
-  box-shadow:0 16px 42px -18px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.18)!important;
-  backdrop-filter:var(--glass-filter)!important;-webkit-backdrop-filter:var(--glass-filter)!important;
-  z-index:25;
-}
-.toolbar::-webkit-scrollbar{height:0;width:0}
-.window.tb-right .toolbar{left:auto!important;right:-62px!important;opacity:1!important}
-.window.tb-inside .toolbar{left:10px!important;right:auto!important;opacity:1!important}
-.window.pip .toolbar{display:none!important}
-.toolbar .btn{width:32px!important;height:32px!important;padding:7px!important;border-radius:10px!important;color:color-mix(in srgb,var(--text) 70%,var(--muted))!important}
-.toolbar .btn:hover{background:color-mix(in srgb,var(--hover) 82%,transparent)!important;color:var(--text)!important}
-.toolbar .btn svg{width:17px!important;height:17px!important;stroke-width:1.9}
-.toolbar .divider{width:24px!important;height:1px!important;flex:0 0 1px!important;margin:3px 0!important;align-self:center!important;background:color-mix(in srgb,var(--border) 58%,transparent)!important}
-.zoom-label{width:auto!important;font-size:9.5px!important;font-weight:650!important;letter-spacing:.01em;color:var(--muted)!important;margin:1px 0 2px}
-.window.image-mode .image-viewer{left:0!important}
-.window.image-mode .loader{left:0!important}
-.window .hint{left:10px!important}
-.window.pip .image-viewer{left:0!important}
-.window.tb-inside.image-mode .image-viewer{left:56px!important}
-.window.tb-inside.image-mode .loader{left:56px!important}
-.window.tb-inside .hint{left:66px!important}
-.panel{
-  top:58px!important;right:10px!important;max-height:calc(100% - 70px)!important;
-  border-radius:16px!important;border-color:color-mix(in srgb,var(--border) 72%,transparent)!important;
-  background:color-mix(in srgb,var(--surface) 94%,transparent)!important;
-  box-shadow:0 24px 65px -22px rgba(0,0,0,.58)!important;
-}
-.panel-head{padding:12px 13px 12px 15px!important;border-bottom-color:color-mix(in srgb,var(--border) 46%,transparent)!important}
-.panel-body{padding:16px!important}
-.settings-panel{width:560px!important;max-width:calc(100% - 20px)!important;max-height:calc(100% - 76px)!important;overflow:hidden!important}
-.settings-panel .panel-body{display:flex;flex-direction:column;min-height:0;overflow:hidden!important}
-.settings-ai-footer{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 14px;border-top:1px solid color-mix(in srgb,var(--border) 44%,transparent);background:color-mix(in srgb,var(--surface) 72%,transparent)}
-.settings-ai-footer>span{flex:1;min-width:0;color:var(--muted);font-size:10px;line-height:1.35}
-.settings-ai-footer .text-button{padding:7px 10px;border:1px solid color-mix(in srgb,var(--border) 62%,transparent);border-radius:9px;background:color-mix(in srgb,var(--surface) 70%,transparent);color:var(--text);font-size:10.5px;font-weight:600;cursor:pointer;white-space:nowrap}
-.settings-ai-footer .text-button[data-action="saveAI"]{border-color:color-mix(in srgb,var(--accent) 42%,var(--border));background:color-mix(in srgb,var(--accent) 17%,var(--surface))}
-.settings-ai-footer .text-button:hover{background:color-mix(in srgb,var(--accent) 24%,var(--surface))}
-.settings-hint{flex:0 0 auto;padding:10px 16px;color:var(--muted);font-size:11px;letter-spacing:.02em;border-bottom:1px solid color-mix(in srgb,var(--border) 40%,transparent);background:color-mix(in srgb,var(--surface) 78%,transparent)}
-.settings-layout{display:flex;flex:1 1 auto;min-height:0;max-height:none;overflow:hidden}
-.settings-nav{width:148px;flex:0 0 148px;padding:9px;display:flex;flex-direction:column;gap:2px;overflow:auto;border-right:1px solid color-mix(in srgb,var(--border) 44%,transparent);background:color-mix(in srgb,var(--surface) 58%,transparent);scrollbar-width:thin}
-.settings-nav-item{width:100%;padding:9px 10px;border:0;border-radius:9px;background:transparent;color:var(--muted);text-align:left;font-size:12px;line-height:1.35;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.settings-nav-item:hover{background:var(--hover);color:var(--text)}
-.settings-nav-item.active{background:color-mix(in srgb,var(--accent) 15%,var(--surface));color:var(--text);font-weight:650;box-shadow:inset 2px 0 var(--accent)}
-.settings-content{flex:1;min-width:0;overflow:auto;padding:14px 16px 18px;scrollbar-width:thin}
-.settings-group{display:none}
-.settings-group.active{display:block;animation:ldp-fade .16s var(--ease)}
-.settings-group h3{margin:0 0 10px;font-size:14px;font-weight:680;letter-spacing:-.01em}
-.settings-content .row{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:6px 0;padding:8px 10px;border:1px solid color-mix(in srgb,var(--border) 42%,transparent);border-radius:10px;background:color-mix(in srgb,var(--surface) 38%,transparent);font-size:12px}
-.settings-content .row>span{flex:1;min-width:0;line-height:1.4}
-.settings-content .row select,.settings-content .row input[type="text"]{width:170px!important;min-width:0;padding:7px 9px!important;border:1px solid color-mix(in srgb,var(--border) 62%,transparent)!important;border-radius:8px!important;background:color-mix(in srgb,var(--bg) 60%,transparent)!important;color:var(--text)!important;font-size:11.5px!important;outline:none}
-.settings-content .row select:focus,.settings-content .row input[type="text"]:focus{border-color:var(--accent)!important;box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 12%,transparent)}
-.settings-content .number-control{width:170px!important;height:31px!important;background:color-mix(in srgb,var(--bg) 60%,transparent)!important;border-radius:8px!important}
-.settings-content .number-control input{font-size:11.5px!important;color:var(--text)!important}
-.settings-content .number-arrows{border-left-color:color-mix(in srgb,var(--border) 55%,transparent)!important}
-.settings-content input[type="checkbox"]{appearance:none;-webkit-appearance:none;position:relative;width:38px;height:22px;flex:0 0 auto;border:0;border-radius:999px;background:color-mix(in srgb,var(--muted) 32%,transparent);cursor:pointer;transition:background var(--dur) var(--ease)}
-.settings-content input[type="checkbox"]::after{content:"";position:absolute;left:2px;top:2px;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.25);transition:transform var(--dur) var(--ease)}
-.settings-content input[type="checkbox"]:checked{background:var(--accent)}
-.settings-content input[type="checkbox"]:checked::after{transform:translateX(16px)}
-.settings-note{margin:8px 0!important;padding:9px 11px!important;border-radius:9px;background:color-mix(in srgb,var(--surface) 45%,transparent);font-size:11.5px;line-height:1.5}
-.domain-editor-row{align-items:flex-start!important}
-.domain-editor{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}
-.domain-list{display:flex;flex-direction:column;gap:4px;max-height:154px;overflow:auto;scrollbar-width:thin}
-.domain-item{display:flex;align-items:center;gap:6px;min-width:0}
-.domain-value{flex:1;min-width:0;height:28px;padding:0 8px;border:1px solid color-mix(in srgb,var(--border) 65%,transparent);border-radius:7px;background:color-mix(in srgb,var(--bg) 58%,transparent);color:var(--text);font:11.5px/1.4 inherit;outline:none}
-.domain-value:focus{border-color:var(--accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 12%,transparent)}
-.domain-remove{width:26px;height:26px;flex:0 0 26px;padding:0;border:0;border-radius:7px;background:transparent;color:var(--muted);font-size:17px;line-height:1;cursor:pointer}
-.domain-remove:hover{background:color-mix(in srgb,#e44b64 14%,transparent);color:#d9435c}
-.domain-add-row{display:flex;align-items:center;gap:6px;min-width:0}
-.domain-input{flex:1;min-width:0;height:29px;padding:0 8px;border:1px solid color-mix(in srgb,var(--border) 62%,transparent);border-radius:7px;background:color-mix(in srgb,var(--bg) 58%,transparent);color:var(--text);font:11px/1.4 inherit;outline:none}
-.domain-input:focus{border-color:var(--accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 12%,transparent)}
-.domain-add-row .text-button{height:29px;padding:0 9px;font-size:10.5px;white-space:nowrap}
-.settings-diagnostic{margin:8px 0;padding:11px 12px;border:1px solid color-mix(in srgb,var(--border) 46%,transparent);border-radius:10px;background:color-mix(in srgb,var(--bg) 48%,transparent);font-size:11.5px;line-height:1.65;color:var(--muted)}
-.settings-content .panel-actions{margin-top:2px;padding-top:2px;border-top:0}
-.settings-content .pa-group>h4{font-size:10.5px}
-.settings-content .pa-buttons{grid-template-columns:repeat(auto-fill,minmax(92px,1fr))}
-.settings-ai-fields{display:flex;flex-direction:column;gap:6px}
-.settings-ai-providers{display:flex;flex-wrap:nowrap;gap:4px;padding:1px 0 3px;overflow-x:auto;scrollbar-width:none}
-.settings-ai-providers::-webkit-scrollbar{height:0}
-.settings-ai-provider-select{position:relative;display:flex;flex-direction:column;gap:5px}
-.settings-ai-provider-pill{display:inline-flex;align-items:center;gap:7px;align-self:flex-start;padding:7px 11px;border:1px solid color-mix(in srgb,var(--accent) 34%,var(--border));border-radius:999px;background:color-mix(in srgb,var(--accent) 11%,var(--surface));color:var(--text);font:11.5px/1.2 inherit;font-weight:650;cursor:pointer}
-.settings-ai-provider-pill:hover{background:color-mix(in srgb,var(--accent) 17%,var(--surface))}
-.settings-ai-provider-chevron{color:var(--muted);font-size:12px;line-height:1}
-.settings-ai-provider-menu{display:flex;flex-wrap:wrap;gap:5px;padding:6px;border:1px solid color-mix(in srgb,var(--border) 52%,transparent);border-radius:10px;background:color-mix(in srgb,var(--bg) 42%,transparent)}
-.settings-ai-provider-menu .settings-ai-provider{display:block;width:auto;flex:0 0 auto;padding:5px 9px;border:1px solid color-mix(in srgb,var(--border) 52%,transparent);border-radius:999px;background:color-mix(in srgb,var(--surface) 62%,transparent);color:var(--muted);font-size:10.5px;cursor:pointer}
-.settings-ai-provider-menu .settings-ai-provider:hover{color:var(--text);border-color:color-mix(in srgb,var(--accent) 36%,var(--border))}
-.settings-ai-provider-menu .settings-ai-provider.active{color:var(--text);border-color:color-mix(in srgb,var(--accent) 56%,var(--border));background:color-mix(in srgb,var(--accent) 14%,var(--surface));font-weight:650}
-.settings-ai-provider{flex:0 0 auto;padding:5px 8px;border:1px solid color-mix(in srgb,var(--border) 58%,transparent);border-radius:999px;background:color-mix(in srgb,var(--bg) 45%,transparent);color:var(--muted);font-size:10.5px;cursor:pointer;transition:all var(--dur) var(--ease)}
-.settings-ai-provider:hover{color:var(--text);border-color:color-mix(in srgb,var(--accent) 36%,var(--border))}
-.settings-ai-provider.active{color:var(--text);border-color:color-mix(in srgb,var(--accent) 56%,var(--border));background:color-mix(in srgb,var(--accent) 14%,var(--surface));font-weight:650}
-.settings-ai-field{display:flex;flex-direction:column;gap:3px}
-.settings-ai-field>span{font-size:11.5px;font-weight:650;color:var(--text)}
-.settings-ai-field>span small{font-weight:400;color:var(--muted);font-size:10px}
-.settings-ai-note{font-size:10px;line-height:1.45;color:var(--muted)}
-.settings-ai-field input{width:100%;padding:7px 9px;border:1px solid color-mix(in srgb,var(--border) 62%,transparent);border-radius:9px;background:color-mix(in srgb,var(--bg) 58%,transparent);color:var(--text);font:11.5px/1.5 inherit;outline:none}
-.settings-ai-field input:focus{border-color:var(--accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 12%,transparent)}
-.settings-ai-inline{display:flex;align-items:center;gap:7px}
-.settings-ai-inline input{flex:1;min-width:0}
-.settings-ai-inline .text-button{flex:0 0 auto;padding:7px 11px}
-.window.settings-standalone{left:0!important;top:0!important;width:100%!important;height:100%!important;border-radius:0!important;border:0!important;box-shadow:none!important;background:#f3f5f8!important;color:#18202a!important;color-scheme:light;--bg:#f3f5f8;--surface:#ffffff;--panel:#ffffff;--text:#18202a;--muted:#596475;--border:#c8d0dc;--accent:#2e6fb7;--overlay:rgba(20,30,45,.06)}
-.settings-ai-model-row{display:flex;align-items:center;gap:6px}
-.settings-ai-model-row input{flex:1;min-width:0}
-.settings-ai-model-row .text-button{flex:0 0 auto;padding:7px 9px;border:1px solid color-mix(in srgb,var(--border) 62%,transparent);border-radius:9px;background:color-mix(in srgb,var(--surface) 70%,transparent);color:var(--text);font-size:10.5px;cursor:pointer;white-space:nowrap}
-.settings-ai-model-row .text-button:hover{background:var(--hover)}
-.settings-ai-model-search{width:100%;padding:6px 9px;border:1px solid color-mix(in srgb,var(--border) 52%,transparent);border-radius:8px;background:color-mix(in srgb,var(--bg) 48%,transparent);color:var(--text);font:10.5px/1.5 inherit;outline:none}
-.settings-ai-model-search:focus{border-color:var(--accent)}
-.settings-ai-model-select{flex:1;min-width:0;padding:7px 9px;border:1px solid color-mix(in srgb,var(--border) 62%,transparent);border-radius:9px;background:color-mix(in srgb,var(--bg) 58%,transparent);color:var(--text);font:11.5px/1.5 inherit;outline:none}
-.settings-ai-model-status{min-height:13px;color:var(--muted);font-size:10px;line-height:1.35}
-.settings-ai-model-list{display:flex;flex-wrap:wrap;gap:6px;max-height:120px;overflow:auto;padding:3px 0}
-.settings-ai-model-item{max-width:100%;padding:6px 10px;border:1px solid color-mix(in srgb,var(--border) 62%,transparent);border-radius:8px;background:color-mix(in srgb,var(--surface) 78%,var(--bg));color:var(--text);font:12px/1.35 inherit;font-weight:550;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.settings-ai-model-item:hover{color:var(--text);border-color:color-mix(in srgb,var(--accent) 52%,var(--border));background:var(--hover)}
-.settings-ai-model-item.active{color:var(--text);border-color:color-mix(in srgb,var(--accent) 70%,var(--border));background:color-mix(in srgb,var(--accent) 16%,var(--surface));font-weight:700}
-.settings-ai-fields .text-button{align-self:flex-start;padding:7px 13px;border:1px solid color-mix(in srgb,var(--border) 62%,transparent);border-radius:9px;background:color-mix(in srgb,var(--accent) 14%,var(--surface));color:var(--text);font-size:11.5px;cursor:pointer}
-@media (max-width:650px){
-  .settings-panel{width:calc(100% - 18px)!important}
-  .settings-layout{flex-direction:column;max-height:calc(100vh - 230px)}
-  .settings-nav{width:auto;flex:0 0 auto;flex-direction:row;overflow-x:auto;border-right:0;border-bottom:1px solid color-mix(in srgb,var(--border) 44%,transparent);padding:6px}
-  .settings-nav-item{width:auto;flex:0 0 auto;padding:7px 10px}
-  .settings-nav-item.active{box-shadow:inset 0 -2px var(--accent)}
-  .settings-content{max-height:none}
-}
-.ai-actions{display:flex;flex-wrap:wrap;gap:7px;margin:10px 0 12px}
-.ai-model-row{position:relative;display:flex;align-items:center;gap:8px;margin:2px 0 4px}
-.ai-vendor-row{position:relative;display:flex;align-items:center;margin:2px 0 6px}
-.ai-vendor-pill{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border:1px solid color-mix(in srgb,var(--accent) 35%,var(--border));border-radius:999px;background:color-mix(in srgb,var(--accent) 11%,var(--surface));color:var(--text);font-size:11px;font-weight:650;cursor:pointer}
-.ai-vendor-pill:hover{background:color-mix(in srgb,var(--accent) 18%,var(--surface))}
-.ai-vendor-dot{width:6px;height:6px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 14%,transparent)}
-.ai-vendor-chevron{margin-left:2px;color:var(--muted);font-size:12px;line-height:1}
-.ai-vendor-meta{margin-left:4px;color:var(--muted);font-size:9.5px;font-weight:450}
-.ai-provider-menu{position:absolute;z-index:4;top:30px;left:0;min-width:150px;padding:5px;border:1px solid color-mix(in srgb,var(--border) 62%,transparent);border-radius:11px;background:color-mix(in srgb,var(--surface) 97%,transparent);box-shadow:0 16px 36px -16px rgba(0,0,0,.55);display:flex;flex-direction:column;gap:1px}
-.ai-provider-choice{width:100%;padding:7px 9px;border:0;border-radius:7px;background:transparent;color:var(--text);text-align:left;font-size:11px;cursor:pointer}
-.ai-provider-choice:hover{background:var(--hover)}
-.ai-provider-choice.active{background:color-mix(in srgb,var(--accent) 13%,var(--surface));font-weight:650}
-.ai-model-label{flex:0 0 auto;color:var(--muted);font-size:10.5px;letter-spacing:.03em;text-transform:uppercase;font-weight:650}
-.ai-model-picker{flex:1;min-width:0;padding:7px 9px;border:1px solid color-mix(in srgb,var(--border) 62%,transparent);border-radius:9px;background:color-mix(in srgb,var(--bg) 58%,transparent);color:var(--text);font:11.5px/1.5 inherit;outline:none}
-.ai-model-trigger{flex:1;min-width:0;padding:8px 10px;border:1px solid color-mix(in srgb,var(--border) 62%,transparent);border-radius:9px;background:color-mix(in srgb,var(--bg) 58%,transparent);color:var(--text);text-align:left;font:12px/1.4 inherit;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ai-model-trigger:hover{border-color:color-mix(in srgb,var(--accent) 45%,var(--border))}
-.ai-model-popover{position:absolute;z-index:8;top:34px;left:38px;right:0;max-height:300px;display:flex;flex-direction:column;gap:5px;padding:7px;border:1px solid color-mix(in srgb,var(--border) 72%,transparent);border-radius:11px;background:color-mix(in srgb,var(--surface) 98%,transparent);box-shadow:0 18px 42px -16px rgba(0,0,0,.62);overflow:hidden}
-.ai-model-popover-search{width:100%;padding:7px 9px;border:1px solid color-mix(in srgb,var(--border) 62%,transparent);border-radius:8px;background:color-mix(in srgb,var(--bg) 62%,transparent);color:var(--text);font:11.5px/1.5 inherit;outline:none}
-.ai-model-popover-search:focus{border-color:var(--accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 12%,transparent)}
-.ai-model-popover-list{display:flex;flex-direction:column;gap:2px;max-height:245px;overflow:auto}
-.ai-model-option{width:100%;padding:8px 9px;border:0;border-radius:7px;background:transparent;color:var(--text);text-align:left;font:12px/1.4 inherit;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ai-model-option:hover,.ai-model-option.active{background:color-mix(in srgb,var(--accent) 14%,var(--surface));color:var(--text);font-weight:650}
-.ai-actions .text-button,.ai-ask-row .text-button{padding:8px 12px;border:1px solid color-mix(in srgb,var(--border) 70%,transparent);border-radius:10px;background:color-mix(in srgb,var(--surface) 74%,transparent);color:var(--text);font-size:12px;cursor:pointer}
-.ai-actions .text-button:hover,.ai-ask-row .text-button:hover{background:var(--hover);border-color:color-mix(in srgb,var(--accent) 38%,var(--border))}
-.ai-question{width:100%;min-height:76px;resize:vertical;padding:10px 12px;border:1px solid color-mix(in srgb,var(--border) 72%,transparent);border-radius:11px;background:color-mix(in srgb,var(--bg) 68%,transparent);color:var(--text);font:12.5px/1.6 inherit;outline:none}
-.ai-question:focus{border-color:color-mix(in srgb,var(--accent) 55%,var(--border));box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 12%,transparent)}
-.ai-ask-row{display:flex;gap:8px;margin-top:8px}
-.ai-ask-row .primary-text{background:color-mix(in srgb,var(--accent) 18%,var(--surface));font-weight:650}
-.ai-answer{margin-top:13px;padding:13px 14px;min-height:58px;max-height:330px;overflow:auto;color:var(--text);font-size:12.5px;line-height:1.7;border:1px solid color-mix(in srgb,var(--border) 58%,transparent);border-radius:13px;background:color-mix(in srgb,var(--bg) 58%,transparent);white-space:pre-wrap;word-break:break-word}
-.panel.ai-panel{width:640px!important;max-width:calc(100% - 20px)!important;max-height:calc(100% - 70px)!important;overflow:hidden!important}
-.ai-panel .panel-body{display:block!important;min-height:0;overflow:auto!important;padding-bottom:18px!important}
-.ai-panel .ai-answer{min-height:180px;max-height:none;font-size:13.5px;line-height:1.72;white-space:normal;overflow:visible}
-.panel.video-panel{width:620px!important;max-width:calc(100% - 20px)!important;max-height:calc(100% - 70px)!important;overflow:hidden!important}
-.window.summary-window{background:transparent!important;border:0!important;box-shadow:none!important;max-width:none!important;max-height:none!important}
-.window.summary-window .header,.window.summary-window .content,.window.summary-window .toolbar,.window.summary-window .resize{display:none!important}
-.window.summary-window .panel{position:relative!important;inset:auto!important;width:100%!important;height:100%!important;max-width:none!important;max-height:none!important;border:1px solid var(--border)!important;box-shadow:var(--shadow)!important}
-.window.summary-window[data-summary-dock="right"] .panel{border-radius:var(--r-win) 0 0 var(--r-win)!important}
-.window.summary-window[data-summary-dock="left"] .panel{border-radius:0 var(--r-win) var(--r-win) 0!important}
-.window.summary-window[data-summary-dock="free"] .panel{border-radius:var(--r-win)!important}
-.window.summary-window .panel-head{cursor:default;user-select:none;touch-action:none}
-.window.summary-window[data-summary-dock="free"] .panel-head{cursor:grab}
-.window.summary-window[data-summary-dock="free"] .panel-head:active{cursor:grabbing}
-.window.settings-standalone{left:0!important;top:0!important;width:100%!important;height:100%!important;border-radius:0!important;border:0!important;box-shadow:none!important;background:var(--bg)!important}
-.window.settings-standalone .header,.window.settings-standalone .toolbar,.window.settings-standalone .content,.window.settings-standalone .resize{display:none!important}
-.window.settings-standalone .panel{position:absolute!important;inset:0!important;width:100%!important;height:100%!important;max-width:none!important;max-height:none!important;border:0!important;border-radius:0!important;box-shadow:none!important;overflow:auto!important}
-.window.settings-standalone .panel-head{position:sticky!important;top:0!important;z-index:2!important}
-.window.settings-standalone .panel-body{max-width:860px;margin:0 auto;padding:8px 22px 32px!important;width:100%;box-sizing:border-box}
-.video-panel .panel-body{display:block!important;overflow:auto!important;min-height:0}
-.text-ai-panel .panel-body{display:flex!important;flex-direction:column!important;overflow:auto!important;min-height:0!important;gap:0}
-.text-ai-answer{min-height:190px;max-height:none;padding:12px 14px;border:1px solid color-mix(in srgb,var(--border) 62%,transparent);border-radius:11px;background:color-mix(in srgb,var(--bg) 55%,transparent);font-size:13.5px;line-height:1.72;white-space:normal;overflow:visible;overscroll-behavior:contain;scrollbar-width:thin}
-.text-ai-panel .note{word-break:break-all;flex:0 0 auto}.text-ai-panel .summary-actions{flex:0 0 auto;margin:0!important}
-.video-summary-status{font-size:11px;color:var(--muted);margin:7px 0}
-.video-summary-answer{min-height:190px;padding:12px 14px;border:1px solid color-mix(in srgb,var(--border) 62%,transparent);border-radius:11px;background:color-mix(in srgb,var(--bg) 55%,transparent);font-size:13.5px;line-height:1.72;white-space:normal;overflow:visible}
-.video-summary-answer:empty::before{content:'正在读取视频字幕…';color:var(--muted)}
-.video-summary-meta{min-height:15px;margin:6px 0;color:var(--muted);font-size:10.5px}
-.video-panel .markdown h1,.video-panel .markdown h2,.video-panel .markdown h3{margin:1em 0 .42em;line-height:1.35}
-.video-panel .markdown p{margin:.55em 0}
-.video-panel .markdown ul,.video-panel .markdown ol{margin:.5em 0;padding-left:1.4em}
-.video-panel .markdown li{margin:.22em 0}
-.video-panel .markdown code{padding:1px 4px;border-radius:4px;background:color-mix(in srgb,var(--text) 8%,transparent)}
-.video-panel .markdown pre{padding:9px 11px;border-radius:8px;background:color-mix(in srgb,var(--text) 7%,transparent);overflow:auto}
-.panel.media-panel{width:660px!important;max-width:calc(100% - 20px)!important;max-height:calc(100% - 70px)!important;overflow:hidden!important}
-.media-panel .panel-body{display:block!important;overflow:auto!important;min-height:0}
-.media-summary-status{font-size:11px;color:var(--muted);margin:7px 0 5px}
-.media-progress{height:4px;border-radius:999px;background:color-mix(in srgb,var(--text) 10%,transparent);overflow:hidden;margin:0 0 9px}
-.media-progress-bar{display:block;width:0;height:100%;border-radius:999px;background:var(--accent);transition:width .25s ease}
-.media-summary-answer{min-height:190px;padding:12px 14px;border:1px solid color-mix(in srgb,var(--border) 62%,transparent);border-radius:11px;background:color-mix(in srgb,var(--bg) 55%,transparent);font-size:13.5px;line-height:1.72;white-space:normal;overflow:visible}
-.media-summary-meta{min-height:15px;margin:6px 0;color:var(--muted);font-size:10.5px}
-/* v1.9.43 summary studio polish: one calm surface, a clear accent, and an
-   action bar that remains reachable while the answer scrolls. */
-.window.summary-window .panel{background:linear-gradient(155deg,color-mix(in srgb,var(--surface) 97%,#fff 3%),var(--surface))!important;border:1px solid color-mix(in srgb,var(--border) 72%,transparent)!important;box-shadow:0 28px 80px -34px rgba(18,28,48,.55),inset 0 1px 0 rgba(255,255,255,.28)!important;overflow:hidden!important}
-.window.summary-window .panel::before{content:"";position:absolute;z-index:1;left:0;right:0;top:0;height:3px;background:linear-gradient(90deg,var(--accent),color-mix(in srgb,var(--accent) 42%,#8b5cf6),transparent 82%);opacity:.9;pointer-events:none}
-.window.summary-window .panel-head{position:relative;z-index:2;padding:20px 22px 15px!important;border-bottom:1px solid color-mix(in srgb,var(--border) 48%,transparent)!important;background:linear-gradient(120deg,color-mix(in srgb,var(--accent) 7%,transparent),transparent 58%)!important}
-.window.summary-window .panel-head h3{display:flex;align-items:center;gap:10px;font-size:15.5px!important;letter-spacing:-.02em;color:var(--text)}
-.window.summary-window .panel-head h3::before{content:"✦";display:inline-grid;place-items:center;flex:0 0 28px;width:28px;height:28px;border-radius:10px;background:linear-gradient(135deg,var(--accent),color-mix(in srgb,var(--accent) 55%,#8b5cf6));color:#fff;font-size:14px;font-weight:700;box-shadow:0 6px 16px -7px color-mix(in srgb,var(--accent) 75%,transparent),inset 0 1px 0 rgba(255,255,255,.35)}
-.window.summary-window .panel-close{width:30px!important;height:30px!important;border-radius:10px!important;color:var(--muted)!important;background:color-mix(in srgb,var(--surface) 55%,transparent)!important}
-.window.summary-window .panel-close:hover{color:var(--text)!important;background:var(--hover)!important}
-.window.summary-window .panel-body{display:flex!important;flex:1 1 0!important;flex-direction:column!important;gap:0;height:0!important;padding:0!important;min-height:0;overflow:hidden!important}
-.window.summary-window .panel::-webkit-scrollbar,.window.summary-window .panel-body::-webkit-scrollbar{width:0;height:0}
-.summary-scroll{display:flex;flex:1 1 0;flex-direction:column;gap:11px;min-height:0;padding:17px 21px 13px;overflow-x:hidden!important;overflow-y:auto!important;overscroll-behavior:contain;scrollbar-gutter:stable;scrollbar-width:thin}
-.media-panel .summary-scroll>.note,.video-panel .summary-scroll>.note{margin:0;padding:11px 13px;border:1px solid color-mix(in srgb,var(--border) 45%,transparent);border-radius:12px;background:linear-gradient(120deg,color-mix(in srgb,var(--accent) 5%,var(--bg)),var(--bg));color:var(--muted);font-size:11.5px;line-height:1.55;white-space:pre-line}
-.media-summary-status,.video-summary-status{display:flex;align-items:center;gap:7px;margin:0;color:var(--muted);font-size:11px;font-weight:600}
-.media-summary-status::before,.video-summary-status::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 13%,transparent)}
-.media-progress{height:6px;margin:0!important;border-radius:999px;background:color-mix(in srgb,var(--accent) 11%,var(--bg));box-shadow:inset 0 1px 2px rgba(0,0,0,.05)}
-.media-progress-bar{background:linear-gradient(90deg,var(--accent),color-mix(in srgb,var(--accent) 52%,#8b5cf6))}
-.media-progress-percent{top:-16px!important;font-weight:650!important;color:var(--muted)!important}
-.summary-answer-card{position:relative;flex:0 0 auto;border:1px solid color-mix(in srgb,var(--border) 55%,transparent)!important;border-radius:15px!important;background:linear-gradient(160deg,color-mix(in srgb,var(--surface) 72%,var(--bg)),color-mix(in srgb,var(--bg) 76%,transparent))!important;box-shadow:inset 0 1px 0 rgba(255,255,255,.32),0 10px 28px -24px rgba(20,32,60,.42);white-space:normal}
-.media-summary-answer,.video-summary-answer{min-height:180px!important;padding:17px 18px!important;font-size:13.5px;line-height:1.78!important;overflow:visible!important;max-height:none!important}
-.summary-answer-card:empty::before{content:"正在整理内容…";color:var(--muted);font-weight:500}
+  const CSS = '';
 
-.summary-actions{position:relative!important;bottom:auto!important;z-index:3;display:flex;flex:0 0 auto;flex-wrap:wrap;align-items:center;gap:7px;margin:0!important;padding:10px 21px 12px!important;border-top:1px solid color-mix(in srgb,var(--border) 42%,transparent);background:linear-gradient(180deg,color-mix(in srgb,var(--surface) 88%,transparent),var(--surface) 48%);box-shadow:0 -10px 24px -26px rgba(20,32,60,.48);border-radius:0}
-.summary-actions .text-button{padding:8px 11px!important;border-radius:9px!important;font-weight:600!important}
-.summary-actions .summary-action-primary{color:#fff!important;border-color:transparent!important;background:linear-gradient(135deg,var(--accent),color-mix(in srgb,var(--accent) 55%,#7c5ce7))!important;box-shadow:0 8px 18px -10px color-mix(in srgb,var(--accent) 72%,transparent)}
-.summary-actions .summary-action-primary:hover{filter:brightness(1.06)}
-.summary-actions .summary-action-secondary{background:color-mix(in srgb,var(--surface) 78%,var(--bg))!important}
-.summary-actions .text-button:disabled{opacity:.48;cursor:not-allowed;filter:none}
-.summary-appearance{margin-left:auto;padding-left:5px;border-left:1px solid color-mix(in srgb,var(--border) 45%,transparent)}
-.ai-panel .ai-meta{flex:0 0 auto}
-.ai-answer.markdown{white-space:normal;overflow-wrap:anywhere}
-.ai-answer.markdown p{margin:.55em 0}
-.ai-answer.markdown h1,.ai-answer.markdown h2,.ai-answer.markdown h3,.ai-answer.markdown h4{margin:.8em 0 .35em;line-height:1.35;font-weight:700}
-.ai-answer.markdown h1{font-size:1.35em}.ai-answer.markdown h2{font-size:1.2em}.ai-answer.markdown h3{font-size:1.08em}
-.ai-answer.markdown ul,.ai-answer.markdown ol{margin:.5em 0;padding-left:1.4em}
-.ai-answer.markdown li{margin:.2em 0}
-.ai-answer.markdown blockquote{margin:.7em 0;padding:4px 10px;border-left:3px solid color-mix(in srgb,var(--accent) 55%,var(--border));color:var(--muted)}
-.ai-answer.markdown code{padding:1px 5px;border-radius:5px;background:color-mix(in srgb,var(--bg) 72%,transparent);font:11.5px/1.5 "Cascadia Code","SFMono-Regular",Consolas,monospace}
-.ai-answer.markdown pre{margin:.7em 0;padding:10px 12px;border-radius:9px;background:color-mix(in srgb,var(--bg) 72%,transparent);overflow:auto}
-.ai-answer.markdown pre code{padding:0;background:transparent;font-size:11.5px;white-space:pre}
-.ai-answer.markdown a{color:var(--accent);text-decoration:underline;text-underline-offset:2px}
-.ai-answer.markdown hr{border:0;border-top:1px solid var(--border);margin:1em 0}
-/* Markdown tables and images inside summary/answer surfaces. */
-.md-table-wrap{max-width:100%;margin:.75em 0;overflow-x:auto;overscroll-behavior-x:contain;border:1px solid color-mix(in srgb,var(--border) 62%,transparent);border-radius:10px;background:color-mix(in srgb,var(--surface) 46%,transparent);-webkit-overflow-scrolling:touch}
-.md-table-wrap table{border-collapse:collapse;width:100%;font-size:.94em;line-height:1.55}
-.md-table-wrap th,.md-table-wrap td{padding:7px 10px;border-bottom:1px solid color-mix(in srgb,var(--border) 55%,transparent);text-align:left;vertical-align:top;word-break:break-word}
-.md-table-wrap th{position:sticky;top:0;background:color-mix(in srgb,var(--accent) 9%,var(--surface));font-weight:650;white-space:nowrap}
-.md-table-wrap tbody tr:last-child td{border-bottom:0}
-.md-table-wrap tbody tr:nth-child(even){background:color-mix(in srgb,var(--text) 3%,transparent)}
-.md-table-wrap code{padding:0 3px;font-size:.92em}
-.markdown img{max-width:100%;height:auto;display:block;margin:.7em auto;border-radius:10px;border:1px solid color-mix(in srgb,var(--border) 50%,transparent);background:var(--bg)}
-.markdown ul.md-tasks{padding-left:1.1em;list-style:none}
-.markdown li.md-task{display:flex;align-items:flex-start;gap:6px}
-.markdown li.md-task input{margin:.35em 0 0;flex:0 0 auto;accent-color:var(--accent)}
-.markdown li.md-task-done{color:var(--muted);text-decoration:line-through}
-.markdown del{color:var(--muted)}
-/* 总结目录：默认只显示一个按钮，点开才展开；当前章节标题吸顶。 */
-.summary-toc{position:absolute;inset:0;z-index:6;pointer-events:none}
-/* 目录图标就在「当前章节横条」最左侧：竖条右边、标题文字之前。
-   它是叠加层，不写进 Markdown，因此不会干扰流式重绘。 */
-/* 图标不要做成「横条里的另一个小方块」：无边框、无填充，直接用横条自身的
-   强调色，靠透明度弱化，只在悬停/展开时轻轻铺一层同色底，视觉上属于横条本身。 */
-/* 图标用横条自己的强调色（不能用 inherit：它不在标题元素内，会继承面板的
-   深色正文色，看起来就是一块深色小方块）。无边框、无常态底色，只在悬停/展开
-   时铺一层同色淡底，视觉上属于横条本身。 */
-.toc-inline-trigger{position:absolute;display:inline-grid;place-items:center;width:20px;height:20px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--toc-accent,var(--accent));opacity:.7;cursor:pointer;pointer-events:auto;z-index:2;appearance:none;-webkit-appearance:none;box-shadow:none;outline:none;transition:opacity .16s ease,background-color .16s ease}
-.toc-inline-trigger:hover{opacity:1;background-color:color-mix(in srgb,var(--toc-accent,var(--accent)) 12%,transparent)}
-.toc-inline-trigger:focus-visible{opacity:1;outline:2px solid color-mix(in srgb,var(--toc-accent,var(--accent)) 40%,transparent);outline-offset:1px}
-.toc-inline-trigger[hidden]{display:none}
-.toc-inline-trigger[aria-expanded="true"]{opacity:1;background-color:color-mix(in srgb,var(--toc-accent,var(--accent)) 15%,transparent)}
-.summary-toc-toggle{pointer-events:auto;display:inline-grid;place-items:center;width:30px;height:30px;padding:0;border:1px solid color-mix(in srgb,var(--border) 62%,transparent);border-radius:9px;background:color-mix(in srgb,var(--surface) 88%,transparent);color:var(--muted);cursor:pointer;box-shadow:0 6px 16px -12px rgba(18,28,48,.5)}
-.summary-toc-toggle:hover{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,var(--border))}
-.summary-toc.open .summary-toc-toggle{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,var(--border))}
-.summary-toc-list{position:absolute;pointer-events:auto;width:min(240px,60vw);max-height:min(52vh,360px);overflow-y:auto;padding:6px;border:1px solid color-mix(in srgb,var(--border) 62%,transparent);border-radius:11px;background:color-mix(in srgb,var(--surface) 96%,transparent);box-shadow:0 18px 44px -24px rgba(18,28,48,.6);scrollbar-width:thin}
-.summary-toc-item{display:block;width:100%;padding:6px 8px;border:0;border-radius:7px;background:transparent;color:var(--text);text-align:left;font-size:11.5px;line-height:1.45;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.summary-toc-item:hover{background:color-mix(in srgb,var(--toc-accent,var(--accent)) 9%,transparent);color:var(--toc-accent,var(--accent))}
-.summary-toc-item.active{background:color-mix(in srgb,var(--toc-accent,var(--accent)) 13%,transparent);color:var(--toc-accent,var(--accent));font-weight:650}
-.summary-toc-item[data-level="3"]{padding-left:18px;font-size:11px}
-.summary-toc-item[data-level="4"]{padding-left:28px;font-size:10.5px;color:var(--muted)}
-/* 章节标题吸顶：滚动到本章节时贴住滚动区顶部。 */
-/* 章节标题吸顶：只让「当前章节」的标题 sticky。
-   早期把每个标题都设成 sticky，结果所有标题同时贴在顶部互相覆盖，
-   滚动位置完全看不出来，点目录也像是「没跳」。
-   现在由滚动监听给当前章节加 .toc-sticky，滚到下一章时下一个标题接管。 */
-.summary-scroll .markdown h1,.summary-scroll .markdown h2,.summary-scroll .markdown h3,.summary-scroll .markdown h4{scroll-margin-top:8px}
-/* 当前章节的吸顶标题要明显区别于普通标题：左侧强调色竖条 + 主色文字 +
-   加粗放大 + 投影，让人一眼看出「我正停在这一章」。 */
-.summary-scroll .markdown .toc-sticky{
-  position:sticky;top:0;z-index:4;isolation:isolate;
-  margin:2px -8px 10px;padding:9px 12px 9px 38px;
-  font-size:calc(var(--summary-font-size,14px) + 1.5px);
-  font-weight:800;letter-spacing:.01em;
-  color:var(--toc-accent);
-  background:linear-gradient(90deg,color-mix(in srgb,var(--toc-accent) 11%,var(--bg)) 0%,color-mix(in srgb,var(--toc-accent) 5%,var(--bg)) 58%,var(--bg) 100%);
-  border-radius:10px;
-  box-shadow:0 4px 12px -10px color-mix(in srgb,var(--toc-accent) 45%,transparent);
-  backdrop-filter:blur(8px);
-}
-.summary-scroll .markdown .toc-sticky::before{
-  content:"";position:absolute;left:0;top:6px;bottom:6px;width:4px;border-radius:4px;
-  background:linear-gradient(180deg,var(--toc-accent),color-mix(in srgb,var(--toc-accent) 55%,transparent));
-}
-.summary-scroll .markdown .toc-sticky::after{
-  content:attr(data-toc-badge);position:absolute;right:10px;top:50%;transform:translateY(-50%);
-  padding:1px 7px;border-radius:999px;font-size:9.5px;font-weight:700;letter-spacing:.02em;
-  color:var(--toc-accent);background:color-mix(in srgb,var(--toc-accent) 13%,transparent);
-  border:0;opacity:.92;
-}
-.summary-scroll .markdown .toc-sticky:not([data-toc-badge])::after{display:none}
-.summary-scroll .markdown .toc-passed{opacity:.9}
-/* 总结内容区必须保有可用高度：追问框和操作栏都在 scroll 之外，
-   没有这条下限时它们会把正文挤到几十像素，目录点击就无处可滚。 */
-.window.summary-window{--toc-accent:#2f6fed}
-:host([data-theme="dark"]) .window.summary-window{--toc-accent:#8fb4ff}
-.window.summary-window .summary-scroll{min-height:150px}
-/* 下载进度：先下完再保存，进度条在总结内容区下方。 */
-.download-progress{flex:0 0 auto;display:flex;flex-direction:column;gap:5px;margin:2px 0 0;padding:9px 12px;border:1px solid color-mix(in srgb,var(--border) 58%,transparent);border-radius:11px;background:color-mix(in srgb,var(--surface) 52%,transparent)}
-.download-progress[hidden]{display:none!important}
-.download-progress-track{position:relative;height:6px;border-radius:999px;background:color-mix(in srgb,var(--accent) 12%,var(--bg));overflow:hidden}
-.download-progress-bar{display:block;width:0;height:100%;border-radius:999px;background:linear-gradient(90deg,var(--accent),color-mix(in srgb,var(--accent) 52%,#8b5cf6));transition:width .18s linear}
-.download-progress-text{color:var(--muted);font-size:10.5px;line-height:1.45;font-variant-numeric:tabular-nums}
-.download-progress[data-tone="bad"] .download-progress-bar{background:#d85a6d}
-.download-progress[data-tone="bad"] .download-progress-text{color:#d85a6d}
-.download-progress[data-tone="good"] .download-progress-text{color:var(--accent)}
-/* 总结追问：总结正文下方常驻的对话框 */
-/* The composer sits between the scrolling answer and the action bar.  It must
-   never live inside .summary-scroll: that container is clipped by the panel's
-   overflow:hidden, which left the textarea invisible and impossible to type in. */
-.followup-box{flex:0 0 auto;min-height:0;display:flex;flex-direction:column;gap:6px;margin:0;padding:9px 21px 10px;border-top:1px solid color-mix(in srgb,var(--border) 46%,transparent);background:linear-gradient(180deg,color-mix(in srgb,var(--surface) 92%,transparent),var(--surface));z-index:3;position:relative}
-.followup-box[hidden]{display:none!important}
-.followup-head{display:flex;align-items:baseline;gap:7px;flex-wrap:wrap}
-.followup-title{font-size:calc(var(--summary-font-size,14px) - 2px);font-weight:700;color:var(--text)}
-.followup-title::before{content:"✦";margin-right:5px;color:var(--accent)}
-.followup-hint{font-size:calc(var(--summary-font-size,14px) - 4px);color:var(--muted)}
-.followup-list{display:flex;flex-direction:column;gap:7px;max-height:min(28vh,220px);overflow-y:auto;padding:2px;scrollbar-width:thin;overscroll-behavior:contain}
-.followup-list[hidden]{display:none!important}
-.followup-turn{display:flex;gap:7px;align-items:flex-start}
-.followup-role{flex:0 0 auto;padding:1px 6px;border-radius:6px;font-size:calc(var(--summary-font-size,14px) - 4.5px);font-weight:700;line-height:1.6}
-.followup-ask .followup-role{background:color-mix(in srgb,var(--accent) 16%,transparent);color:var(--accent)}
-.followup-answer .followup-role{background:color-mix(in srgb,var(--text) 8%,transparent);color:var(--muted)}
-.followup-text{flex:1;min-width:0;font-size:var(--summary-font-size,14px);line-height:1.72;overflow-wrap:anywhere}
-.followup-text[data-tone="bad"]{color:#d85a6d}
-.followup-text p{margin:.4em 0}
-.followup-text ul,.followup-text ol{margin:.4em 0;padding-left:1.3em}
-.followup-text pre{margin:.5em 0;padding:8px 10px;border-radius:8px;background:color-mix(in srgb,var(--bg) 72%,transparent);overflow:auto}
-.followup-input-row{display:flex;align-items:flex-end;gap:7px}
-.followup-input{flex:1;min-width:0;min-height:30px;max-height:120px;resize:none;padding:7px 10px;border:1px solid color-mix(in srgb,var(--border) 62%,transparent);border-radius:9px;background:color-mix(in srgb,var(--bg) 62%,transparent);color:var(--text);font-family:inherit;font-size:var(--summary-font-size,14px);line-height:1.55;outline:none}
-.followup-input:focus{border-color:var(--accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 12%,transparent)}
-.followup-input:disabled{opacity:.6}
-.followup-send{flex:0 0 auto;padding:7px 12px!important;border-radius:9px!important;color:#fff!important;border-color:transparent!important;background:linear-gradient(135deg,var(--accent),color-mix(in srgb,var(--accent) 55%,#7c5ce7))!important;font-weight:650!important}
-.followup-send:disabled{opacity:.55;filter:none}
-.ai-prompt-box{margin:2px 0 8px;padding:8px 10px;border:1px solid color-mix(in srgb,var(--border) 48%,transparent);border-radius:10px;background:color-mix(in srgb,var(--surface) 38%,transparent)}
-.ai-prompt-head{display:flex;align-items:center;justify-content:space-between;gap:7px;margin-bottom:4px;min-height:16px}
-.ai-prompt-label{font-size:11px;font-weight:650;color:var(--text);flex:0 0 auto}
-.ai-prompt-preview{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:10px}
-.ai-prompt-toggle,.ai-prompt-reset{padding:2px 6px;border:0;border-radius:5px;background:transparent;color:var(--muted);font-size:10px;cursor:pointer;flex:0 0 auto}
-.ai-prompt-toggle:hover,.ai-prompt-reset:hover{background:var(--hover);color:var(--text)}
-.ai-summary-prompt{width:100%;min-height:46px;max-height:120px;resize:vertical;padding:7px 9px;border:1px solid color-mix(in srgb,var(--border) 58%,transparent);border-radius:8px;background:color-mix(in srgb,var(--bg) 55%,transparent);color:var(--text);font:11.5px/1.55 inherit;outline:none}
-.ai-summary-prompt:focus{border-color:var(--accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 12%,transparent)}
-
-.ai-meta{margin-top:7px;min-height:16px;color:var(--muted);font-size:10.5px;letter-spacing:.01em}
-.ai-answer[data-tone="bad"]{color:#d85a6d;border-color:color-mix(in srgb,#d85a6d 38%,var(--border))}
-.ai-answer[data-tone="good"]{border-color:color-mix(in srgb,var(--accent) 26%,var(--border))}
-.reader-outline{display:flex;flex-direction:column;gap:2px;max-height:390px;overflow:auto;margin:6px -4px 10px}
-.reader-outline-item{display:block;width:100%;padding:8px 10px;border:0;border-radius:8px;background:transparent;color:var(--text);text-align:left;font-size:12.5px;line-height:1.45;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.reader-outline-item:hover{background:var(--hover);color:var(--accent)}
-.panel h3{font-size:15px!important;letter-spacing:-.01em}
-.panel h4{font-size:11px!important;letter-spacing:.055em;text-transform:uppercase}
-.findbar{
-  padding:7px 10px!important;gap:6px!important;
-  border-bottom:1px solid color-mix(in srgb,var(--border) 46%,transparent)!important;
-  background:color-mix(in srgb,var(--surface) 88%,transparent)!important;
-}
-.findbar input[type="text"]{border-radius:10px!important;background:color-mix(in srgb,var(--bg) 70%,transparent)!important}
-.hint{
-  border-radius:14px!important;border-color:color-mix(in srgb,var(--border) 72%,transparent)!important;
-  background:color-mix(in srgb,var(--surface) 94%,transparent)!important;
-  box-shadow:0 16px 40px -18px rgba(0,0,0,.5)!important;
-}
-.toast{
-  bottom:15px!important;border-radius:14px!important;
-  border:1px solid color-mix(in srgb,var(--border) 50%,transparent);
-  background:color-mix(in srgb,var(--surface) 96%,transparent)!important;
-  box-shadow:0 18px 44px -18px rgba(0,0,0,.55)!important;
-}
-.window.pip .toast{bottom:16px!important}
-.loader{background:color-mix(in srgb,var(--bg) 94%,transparent)!important;backdrop-filter:blur(5px);-webkit-backdrop-filter:blur(5px)}
-.skeleton{background:linear-gradient(90deg,color-mix(in srgb,var(--surface) 72%,transparent) 25%,color-mix(in srgb,var(--hover) 82%,transparent) 50%,color-mix(in srgb,var(--surface) 72%,transparent) 75%);background-size:200% 100%!important;border-radius:8px!important}
-.image-meta{padding:5px 12px!important;border-radius:999px!important;background:color-mix(in srgb,var(--surface) 88%,transparent)!important;color:var(--text)!important;box-shadow:0 8px 24px -10px rgba(0,0,0,.55)!important}
-.image-stage{scrollbar-width:none;scrollbar-color:transparent transparent}
-.image-stage::-webkit-scrollbar{width:0;height:0}
-.image-stage::-webkit-scrollbar-track{background:transparent}
-.image-stage::-webkit-scrollbar-thumb{background:transparent;border:0}
-.panel{scrollbar-width:thin;scrollbar-color:color-mix(in srgb,var(--muted) 34%,transparent) transparent}
-.panel::-webkit-scrollbar{width:8px;height:8px}
-.panel::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--muted) 34%,transparent);border:2px solid transparent;border-radius:999px;background-clip:padding-box}
-@media (max-width:560px){
-  .domain{display:none!important}
-  .header .btn{width:28px!important;height:28px!important}
-  .toolbar .btn{width:28px!important;height:28px!important}
-}
-@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}`;
-
-  const TEMPLATE_HTML = `<template id="ldp-win-tpl"><section class="window" role="dialog"><div class="header"><span class="grip">${icon('grip')}</span><span class="title"></span><span class="domain" hidden></span>${button('read', 'read', '阅读模式')}${button('pip', 'pip', '画中画')}${button('forceDark', 'dark', '强制暗色')}${button('theme', 'moon', '切换主题')}${button('pin', 'pin', '固定窗口')}${button('reload', 'refresh', '刷新')}${button('new', 'external', '新标签页')}${button('close', 'close', '关闭')}</div><div class="findbar" hidden><input type="text" class="fb-input" placeholder="在预览页内查找（回车下一个 / Shift+回车上一个）"><span class="fb-label">0/0</span><button type="button" class="btn fb-btn" data-action="findPrev" title="上一个（Shift+回车）">▲</button><button type="button" class="btn fb-btn" data-action="findNext" title="下一个（回车）">▼</button><label class="fb-opt" title="区分大小写"><input type="checkbox" class="fb-case">Aa</label><label class="fb-opt" title="全词匹配"><input type="checkbox" class="fb-ww">词</label><span class="fb-hint"></span><button type="button" class="btn fb-btn" data-action="findClose" title="关闭（Esc）">✕</button></div><div class="content"><div class="progress-bar"></div><iframe title="网页预览" sandbox="${FULL_SANDBOX}" allow="fullscreen"></iframe><div class="image-viewer" hidden><div class="image-stage"><img class="image-el" alt="" draggable="false"></div><div class="image-meta" hidden></div></div><div class="shield" hidden></div><div class="loader" hidden><div class="globe-icon">${icon('globe')}</div><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div><div class="hint" hidden><button type="button" class="hint-close" data-action="hideHint">×</button><button type="button" class="hint-act" data-action="openTab" hidden></button><span class="hint-text"></span></div></div><div class="toolbar">${button('url', 'link', '复制网址')}<div class="divider"></div>${button('plus', 'plus', '放大')}${button('minus', 'minus', '缩小')}${button('resetZoom', 'reset', '100%')}<span class="zoom-label">100%</span><div class="divider"></div>${button('resetSize', 'fit', '重置尺寸')}<button type="button" class="btn" data-action="grid" title="排列版式" hidden>${icon('layout')}</button><button type="button" class="btn" data-action="arrange" title="智能排列" hidden>${icon('grid')}</button>${button('find', 'search', '预览内查找')}${button('history', 'history', '预览历史')}<button type="button" class="btn reader-tool" data-action="outline" title="文章目录" hidden>${icon('list')}</button><button type="button" class="btn reader-tool" data-action="speak" title="朗读正文" hidden>${icon('volume')}</button><button type="button" class="btn reader-tool" data-action="saveReader" title="导出正文" hidden>${icon('download')}</button>${button('ai', 'spark', 'AI 页面助手')}${button('help', 'help', '使用说明')}${button('settings', 'settings', '设置')}</div><div class="panel" hidden></div><div class="toast" hidden></div>${['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'].map(d => `<div class="resize ${d}" data-direction="${d}"></div>`).join('')}</section></template><div class="backdrop" hidden></div><div class="snap-indicator"></div><div class="drop-overlay" hidden><div class="drop-ring"></div><div class="drop-card"><span class="drop-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5v11"/><path d="m7.6 10.6 4.4 4.4 4.4-4.4"/><path d="M4.5 20.5h15"/></svg></span><span class="drop-text">松手即在此页浮出预览</span></div></div><div class="hover-peek" hidden><div class="peek-head"><span class="peek-title"></span><button type="button" class="peek-btn peek-mute" title="停止播放（静音）" aria-label="停止播放">${icon('mute')}</button><button type="button" class="peek-btn peek-open" title="打开完整预览" aria-label="打开完整预览">${icon('external')}</button></div><div class="peek-body"><div class="peek-stage"><iframe class="peek-frame" title="悬停预览" sandbox="${FULL_SANDBOX}" allow="${PEEK_ALLOW_BLOCK}"></iframe></div><div class="peek-note" hidden><span class="peek-note-ico">${icon('mute')}</span><span class="peek-note-text"></span></div><div class="peek-shield" title="点击打开完整预览"></div></div></div>`;
+  const TEMPLATE_HTML = `<template id="ldp-win-tpl"><section class="window" role="dialog" aria-modal="true" aria-label="LinkDrag 窗口"><div class="header"><span class="grip">${icon('grip')}</span><span class="title"></span><span class="domain" hidden></span>${button('read', 'read', '阅读模式')}${button('pip', 'pip', '画中画')}${button('forceDark', 'dark', '强制暗色')}${button('theme', 'moon', '切换主题')}${button('pin', 'pin', '固定窗口')}${button('reload', 'refresh', '刷新')}${button('new', 'external', '新标签页')}${button('close', 'close', '关闭')}</div><div class="findbar" hidden><input type="text" class="fb-input" placeholder="在预览页内查找（回车下一个 / Shift+回车上一个）"><span class="fb-label">0/0</span><button type="button" class="btn fb-btn" data-action="findPrev" title="上一个（Shift+回车）">▲</button><button type="button" class="btn fb-btn" data-action="findNext" title="下一个（回车）">▼</button><label class="fb-opt" title="区分大小写"><input type="checkbox" class="fb-case">Aa</label><label class="fb-opt" title="全词匹配"><input type="checkbox" class="fb-ww">词</label><span class="fb-hint"></span><button type="button" class="btn fb-btn" data-action="findClose" title="关闭（Esc）">✕</button></div><div class="content"><div class="progress-bar"></div><iframe title="网页预览" sandbox="${FULL_SANDBOX}" allow="fullscreen"></iframe><div class="image-viewer" hidden><div class="image-stage"><img class="image-el" alt="" draggable="false"></div><div class="image-meta" hidden></div></div><div class="shield" hidden></div><div class="loader" hidden><div class="globe-icon">${icon('globe')}</div><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div><div class="hint" hidden><button type="button" class="hint-close" data-action="hideHint">×</button><button type="button" class="hint-act" data-action="openTab" hidden></button><span class="hint-text"></span></div></div><div class="toolbar">${button('url', 'link', '复制网址')}<div class="divider"></div>${button('plus', 'plus', '放大')}${button('minus', 'minus', '缩小')}${button('resetZoom', 'reset', '100%')}<span class="zoom-label">100%</span><div class="divider"></div>${button('resetSize', 'fit', '重置尺寸')}<button type="button" class="btn" data-action="grid" title="排列版式" hidden>${icon('layout')}</button><button type="button" class="btn" data-action="arrange" title="智能排列" hidden>${icon('grid')}</button>${button('find', 'search', '预览内查找')}${button('history', 'history', '预览历史')}<button type="button" class="btn reader-tool" data-action="outline" title="文章目录" hidden>${icon('list')}</button><button type="button" class="btn reader-tool" data-action="speak" title="朗读正文" hidden>${icon('volume')}</button><button type="button" class="btn reader-tool" data-action="saveReader" title="导出正文" hidden>${icon('download')}</button>${button('ai', 'spark', 'AI 页面助手')}${button('help', 'help', '使用说明')}${button('settings', 'settings', '设置')}</div><div class="panel" hidden></div><div class="toast" hidden></div>${['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'].map(d => `<div class="resize ${d}" data-direction="${d}"></div>`).join('')}</section></template><div class="backdrop" hidden></div><div class="snap-indicator"></div><div class="drop-overlay" hidden><div class="drop-ring"></div><div class="drop-card"><span class="drop-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5v11"/><path d="m7.6 10.6 4.4 4.4 4.4-4.4"/><path d="M4.5 20.5h15"/></svg></span><span class="drop-text">松手即在此页浮出预览</span></div></div><div class="hover-peek" hidden><div class="peek-head"><span class="peek-title"></span><button type="button" class="peek-btn peek-mute" title="停止播放（静音）" aria-label="停止播放">${icon('mute')}</button><button type="button" class="peek-btn peek-open" title="打开完整预览" aria-label="打开完整预览">${icon('external')}</button></div><div class="peek-body"><div class="peek-stage"><iframe class="peek-frame" title="悬停预览" sandbox="${FULL_SANDBOX}" allow="${PEEK_ALLOW_BLOCK}"></iframe></div><div class="peek-note" hidden><span class="peek-note-ico">${icon('mute')}</span><span class="peek-note-text"></span></div><div class="peek-shield" title="点击打开完整预览"></div></div></div>`;
 
   /* ==================================================================================
    *  §7 手势：链接命中 / 预热 / 拖拽与长按 / 浮出按钮
@@ -2085,17 +1504,6 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
   /** 从事件路径里找出真正指向外链的那个 <a>（顶层与子框架共用的唯一权威实现） */
   function findLink(event) {
     const path = event.composedPath ? event.composedPath() : [event.target];
-    // v21: dragging an image is an image preview, not a web-page preview.
-    // Returning null here keeps mousedown/long-press/dragstart/Alt+click from
-    // opening the wrapper <a>'s page before the image handler gets a turn.
-    // When image preview is disabled, image links must keep normal link behavior.
-    const imagePreviewOn = (typeof imageDragPreview !== 'undefined')
-      ? imageDragPreview
-      : (!(typeof settings === 'object' && settings) || settings.imageDragPreview !== false);
-    if (imagePreviewOn) {
-      const candidateImage = imageElementAtEvent(event);
-      if (candidateImage && imageInfoFromElement(candidateImage)) return null;
-    }
     for (let node of path) {
       if (node && node.nodeType === 3) node = node.parentElement;
       while (node && node !== document && node !== window) {
@@ -2557,7 +1965,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
    * ================================================================================== */
   if (!TOP) {
     let enabled = false, bridgeToken = '', bridgeNavSeq = 0, parentOrigin = '*', threshold = 12,
-      longPressDelay = 500, dragHold = 150, launcherEnabled = true, imageDragPreview = true,
+      longPressDelay = 500, dragHold = 150, launcherEnabled = true,
       frameGlassPx = 22, frameRadiusPx = 26, frameDark = false,
       frameHost = null, frameRoot = null, lastFocusSent = 0, frameBound = false,
       scrollReportSuppressUntil = 0;   // setScroll/sync 引发的程序滚动不回传（防 A↔B 回环）
@@ -2641,7 +2049,6 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         if (!enabled || !launcherEnabled) { frameLauncher.handleLeave(); return; }
         const t = event.target;
         const node = t && t.nodeType === 1 ? t : (t && t.parentElement) || null;
-        if (imageDragPreview && node && node.closest && node.closest('img')) { frameLauncher.handleLeave(); return; }
         const anchor = node && node.closest ? node.closest('a[href]') : null;
         if (!anchor || anchor.hasAttribute('download') || anchor.isContentEditable) { frameLauncher.handleLeave(); return; }
         const url = httpUrl(anchor.getAttribute('href') || '', anchor.baseURI || location.href);
@@ -2699,7 +2106,6 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         bridgeCfg.longPressOpen = data.longPressOpen !== false;
         bridgeCfg.altClickOpen = data.altClickOpen !== false;
         launcherEnabled = data.linkButton !== false;
-        imageDragPreview = data.imageDragPreview !== false;
         // The child frame does not run the host's async storage loader, so the
         // parent must push these policy values with init.  Otherwise nested
         // link gestures silently use DEFAULTS (empty blacklist, warmup on).
@@ -2736,33 +2142,6 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       }
     });
 
-    // v21: images dragged inside a preview iframe must become nested image
-    // previews, not web-page previews.  The parent validates the token/source.
-    function sendChildImage(info, event) {
-      if (!info || !enabled || !imageDragPreview) return;
-      const vw = Math.max(1, window.innerWidth), vh = Math.max(1, window.innerHeight);
-      const nx = Number.isFinite(event && event.clientX) ? clamp(event.clientX / vw, 0, 1) : 0.5;
-      const ny = Number.isFinite(event && event.clientY) ? clamp(event.clientY / vh, 0, 1) : 0.5;
-      send({ type: 'openImage', image: info, nx: nx, ny: ny });
-    }
-    window.addEventListener('dragstart', event => {
-      if (!enabled || !imageDragPreview) return;
-      if (event.ctrlKey || event.metaKey || event.shiftKey) return;
-      const info = imageInfoFromEvent(event);
-      if (!info) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      sendChildImage(info, event);
-    }, true);
-    window.addEventListener('click', event => {
-      if (!enabled || !imageDragPreview || !bridgeCfg.altClickOpen) return;
-      if (event.button !== 0 || !event.altKey || event.ctrlKey || event.shiftKey || event.metaKey) return;
-      const info = imageInfoFromEvent(event);
-      if (!info) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      sendChildImage(info, event);
-    }, true);
     return;   // 子框架不再执行宿主逻辑
   }
 
@@ -2775,6 +2154,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
   const themeMedia = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
 
   let shell = null;
+  let ignoreBackdropClickUntil = 0;
   let launcher = null;
   let sequence = 0;
   let gesture = null;
@@ -2808,7 +2188,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     // API keys from input values and retarget the AI endpoint.
     const root = host.attachShadow({ mode: 'closed' });
     root.innerHTML = TEMPLATE_HTML;
-    adoptStyles(root, CSS, 'shell');
+    adoptContentStylesheet(root);
     shell = {
       host, root,
       backdrop: root.querySelector('.backdrop'),
@@ -2835,6 +2215,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     // 窗口重建时把已有窗口重新挂回新的 shadow root
     if (windows.length) for (const item of windows) if (!item.closed) root.append(item.ui.win);
     shell.backdrop.addEventListener('click', () => {
+      if (Date.now() < ignoreBackdropClickUntil) return;
       if (!settings.backdropClose) return;
       // A summary window is a page-side panel, not a modal preview.  Clicking
       // page content must never close it or leave an empty backdrop behind.
@@ -3720,6 +3101,11 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     item.ui.gridBtn.hidden = windows.length < 2;
     win.__ldpItem = item;   // 便于扩展 / 调试时从 DOM 反查窗口记录
     shell.root.append(win);
+    // A drag opens the window before the mouse is released; the trailing click
+    // is then retargeted to the modal backdrop, which closed the brand-new
+    // window immediately (image drag looked like "nothing happens").  Ignore
+    // backdrop clicks for a moment after any window opens from a gesture.
+    ignoreBackdropClickUntil = Date.now() + 450;
 
     win.addEventListener('mousedown', () => focusWindow(item), true);
     win.addEventListener('click', event => {
@@ -3764,6 +3150,13 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       if (!input.matches('[data-setting]')) return;
       if (input.type === 'number') saveNumber(item, input, true);
       else updateSetting(item, input.dataset.setting, input.type === 'checkbox' ? input.checked : input.value);
+      if (input.dataset.setting === 'ocrProvider') {
+        applyOcrProviderVisibilityInPanel(panel);
+      }
+      if (input.dataset.setting === 'ocrSiliconflowModel' && input.matches('[data-ocr-model-input]')) {
+        settings.ocrSiliconflowModel = String(input.value || '');
+        writeStore(SETTINGS_KEY, settings);
+      }
     });
     panel.addEventListener('focusout', event => {
       if (event.target.matches('input[type="number"][data-setting]')) saveNumber(item, event.target, true);
@@ -3826,16 +3219,32 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     toast(item, ok ? (successMessage || '已复制总结') : '复制失败，请手动选择文本');
     return ok;
   }
-  function openQuickTextAISummary(value, fallbackTitle, point) {
+  /** Keep only one AI summary window: a new summary replaces the previous one. */
+  function closeOtherSummaryWindows(nextItem) {
+    for (const existing of windows.slice()) {
+      if (!existing || existing.closed || existing === nextItem) continue;
+      if (!existing.summaryProtected) continue;
+      const summary = existing.panelMode === 'text-ai' || existing.panelMode === 'video'
+        || existing.panelMode === 'media'
+        || (existing.ui && existing.ui.win && existing.ui.win.classList.contains('summary-window'));
+      if (!summary) continue;
+      existing.summaryCloseRequested = true;
+      try { closeWindow(existing, true); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function openQuickTextAISummary(value, fallbackTitle, point, options) {
     const url = httpUrl(value);
     if (!url) { try { toastStandalone('这个链接不是有效网页地址，无法总结'); } catch (e) { /* ignore */ } return null; }
     try {
       const item = openWindow('', fallbackTitle, null, point, { bare: true });
       if (!item) return null;
+      closeOtherSummaryWindows(item);
       item.url = url;
       item.originalUrl = url;
       item.title = String(fallbackTitle || url).slice(0, 180);
       item.textAIState = { url, title: item.title, busy: false };
+      if (options && options.selectionText) item.selectionText = String(options.selectionText).slice(0, 30000);
       item.summaryProtected = true;
       openPanel(item, 'text-ai');
       return item;
@@ -3845,12 +3254,992 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     }
   }
 
+﻿  /**
+   * Export the current summary as a mobile-friendly long PNG.  This is a small
+   * canvas typesetter rather than an SVG/foreignObject screenshot so it works
+   * identically in every Chromium build and never taints the canvas.
+   */
+﻿  let fullPageShotRunning = false;
+  let fullPageShotCancel = false;
+  let lastCaptureFailure = '';
+
+  /** A reloaded extension leaves a dead content script in already-open tabs. */
+  function extensionContextAlive() {
+    try {
+      return !!(EXT && EXT.runtime && EXT.runtime.id);
+    } catch (e) { return false; }
+  }
+
+  function sleepFrame(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  function loadCaptureImage(dataUrl) {
+    return new Promise(resolve => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => resolve(null);
+      image.src = dataUrl;
+    });
+  }
+
+  /** One visible-tab snapshot through the worker (fallback path). */
+  function captureVisibleTabOnce(attempt) {
+    const retry = Number(attempt) || 0;
+    return new Promise(resolve => {
+      if (!EXT || !EXT.runtime || !EXT.runtime.sendMessage) { lastCaptureFailure = '扩展后台不可用'; resolve(null); return; }
+      let settled = false;
+      const finish = value => { if (settled) return; settled = true; clearTimeout(watchdog); resolve(value); };
+      const watchdog = setTimeout(() => {
+        lastCaptureFailure = extensionContextAlive()
+          ? '后台截图没有返回（可能被浏览器限流或后台休眠）'
+          : '扩展已更新，当前页面还是旧脚本，请刷新本页';
+        finish(null);
+      }, 6000);
+      try {
+        EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:captureVisibleTab' }, reply => {
+          try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+          if (reply && reply.ok && reply.dataUrl) { finish(reply.dataUrl); return; }
+          lastCaptureFailure = String((reply && (reply.detail || reply.reason)) || '截图消息没有返回').slice(0, 200);
+          if (retry < 3) {
+            setTimeout(() => { captureVisibleTabOnce(retry + 1).then(finish); }, 420 + retry * 380);
+            return;
+          }
+          finish(null);
+        });
+      } catch (e) { lastCaptureFailure = String((e && e.message) || e); finish(null); }
+    });
+  }
+
+  /** Nodes that would repeat in every frame of a long screenshot. */
+  function repeatingOverlayNodes() {
+    const nodes = [];
+    try {
+      const all = document.querySelectorAll('body *');
+      const limit = Math.min(all.length, 6000);
+      for (let index = 0; index < limit; index += 1) {
+        const node = all[index];
+        if (!node || node.nodeType !== 1) continue;
+        if (/^(SCRIPT|STYLE|LINK|META|NOSCRIPT|BR|HEAD)$/i.test(node.tagName || '')) continue;
+        let position = '';
+        try { position = getComputedStyle(node).position; } catch (e) { position = ''; }
+        if (position !== 'fixed' && position !== 'sticky') continue;
+        const rect = node.getBoundingClientRect();
+        if (!rect || rect.width < 8 || rect.height < 8) continue;
+        nodes.push(node);
+        if (nodes.length >= 220) break;
+      }
+    } catch (e) { /* ignore */ }
+    return nodes;
+  }
+
+  /** Bottom edge (document coordinates) of the article the reader is looking at. */
+  function currentArticleBottom(viewportH) {
+    const selectors = [
+      'article',
+      '[itemprop="articleBody"]',
+      '[data-testid="article-body"]',
+      '.article-body',
+      '.article-content',
+      'main article',
+      '#article-body'
+    ];
+    for (const selector of selectors) {
+      let nodes = [];
+      try { nodes = Array.from(document.querySelectorAll(selector)); } catch (e) { nodes = []; }
+      // Take the FIRST qualifying article in document order.  Only picking the
+      // last one (or the maximum bottom) swallowed the "read on" article that
+      // sites like MSN render right below the current story.
+      for (const node of nodes.slice(0, 6)) {
+        if (!node || !node.getBoundingClientRect) continue;
+        const rect = node.getBoundingClientRect();
+        if (!rect || rect.height < viewportH * 1.2) continue;
+        const bottom = rect.bottom + (Number(window.scrollY) || 0);
+        if (Number.isFinite(bottom) && bottom > viewportH * 1.2) return bottom + 24;
+      }
+    }
+    return 0;
+  }
+
+  function showShotProgress(text) {
+    try {
+      if (!shell || !shell.host || !shell.host.isConnected) ensureShell();
+      const root = shell && shell.root;
+      if (!root) return null;
+      let card = root.querySelector('.ldp-shot-progress');
+      if (!card) {
+        card = el('div', 'ldp-shot-progress');
+        card.setAttribute('role', 'status');
+        card.setAttribute('aria-live', 'polite');
+        const head = el('div', 'ldp-shot-progress-head');
+        const label = el('span', 'ldp-shot-progress-text', '');
+        const stop = el('button', 'ldp-shot-progress-stop', '停止');
+        stop.type = 'button';
+        stop.title = '停止截图并立即导出已截取的部分';
+        stop.addEventListener('click', event => {
+          if (event) { event.preventDefault(); event.stopPropagation(); }
+          if (fullPageShotCancel) return;
+          stopFullPageCapture();
+          stop.disabled = true;
+          stop.textContent = '正在输出…';
+          if (label) label.textContent = '正在停止并生成长图…';
+        });
+        const track = el('div', 'ldp-shot-progress-track');
+        const fill = el('i', 'ldp-shot-progress-fill');
+        track.appendChild(fill);
+        head.appendChild(label);
+        head.appendChild(stop);
+        card.appendChild(head);
+        card.appendChild(track);
+        card.__label = label;
+        card.__stop = stop;
+        card.__fill = fill;
+        root.appendChild(card);
+      }
+      if (card.__label) card.__label.textContent = String(text || '');
+      else card.textContent = String(text || '');
+      card.hidden = !text;
+      return card;
+    } catch (e) { return null; }
+  }
+
+  /**
+   * Save a generated image.  The anchor-click path silently does nothing on
+   * pages that sandbox downloads, so try chrome.downloads first.
+   */
+  /** Copy a generated PNG to the system clipboard. */
+  async function copyImageToClipboard(blob) {
+    if (!blob) return false;
+    // Page-side first: the click that produced the image still counts as user
+    // activation, which is what Chrome wants for image clipboard writes.
+    try {
+      if (window.isSecureContext && navigator.clipboard && typeof window.ClipboardItem === 'function') {
+        await navigator.clipboard.write([new window.ClipboardItem({ 'image/png': blob })]);
+        return true;
+      }
+    } catch (e) { /* fall back to the extension context */ }
+    try {
+      const dataUrl = await new Promise(resolve => {
+        const reader = new FileReader();
+        reader.onerror = () => resolve('');
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.readAsDataURL(blob);
+      });
+      if (!dataUrl || !EXT || !EXT.runtime || !EXT.runtime.sendMessage) return false;
+      const reply = await new Promise(resolve => {
+        try {
+          EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:copyImage', dataUrl }, value => {
+            try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+            resolve(value || null);
+          });
+        } catch (e) { resolve(null); }
+      });
+      return !!(reply && reply.ok);
+    } catch (e) { return false; }
+  }
+
+  function saveImageViaBackground(blob, filename) {
+    return new Promise(resolve => {
+      if (!EXT || !EXT.runtime || !EXT.runtime.sendMessage) { resolve(downloadBlob(blob, filename)); return; }
+      const reader = new FileReader();
+      reader.onerror = () => resolve(downloadBlob(blob, filename));
+      reader.onload = () => {
+        const dataUrl = String(reader.result || '');
+        if (!dataUrl) { resolve(downloadBlob(blob, filename)); return; }
+        try {
+          EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:saveImage', dataUrl, filename }, reply => {
+            try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+            if (reply && reply.ok) { resolve(true); return; }
+            resolve(downloadBlob(blob, filename));
+          });
+        } catch (e) { resolve(downloadBlob(blob, filename)); }
+      };
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  /* --------------------------------------------------------------------- */
+  /*  § 整页长截图                                                          */
+  /* --------------------------------------------------------------------- */
+
+  let activeCaptureId = '';
+  let activeShotProgress = null;
+
+  /**
+   * One message drives the whole capture: the worker scrolls the tab with
+   * chrome.scripting and snapshots each frame itself.  Sending one request
+   * instead of one per frame keeps the capture alive even if this page's script
+   * is busy, and the worker reads the real scroll offset back so a clamped or
+   * sticky scroll can never shift the stitched image.
+   */
+  function requestFullPageCapture(captureId, plan) {
+    return new Promise(resolve => {
+      if (!EXT || !EXT.runtime || !EXT.runtime.sendMessage) { resolve(null); return; }
+      let settled = false;
+      const finish = value => { if (settled) return; settled = true; clearTimeout(timer); resolve(value); };
+      const timer = setTimeout(() => finish(null), Math.min(240000, 6000 + plan.length * 2600));
+      try {
+        EXT.runtime.sendMessage({
+          namespace: 'LPS_EXT',
+          type: 'ldp:captureFullPage',
+          captureId,
+          plan
+        }, reply => {
+          try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+          finish(reply || null);
+        });
+      } catch (e) { finish(null); }
+    });
+  }
+
+  function stopFullPageCapture() {
+    if (fullPageShotCancel) return;
+    fullPageShotCancel = true;
+    try {
+      EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:captureStop', captureId: activeCaptureId }, () => {
+        try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+
+  async function captureFullPageScreenshot() {
+    if (fullPageShotRunning) { toastStandalone('正在生成整页长截图，请稍候'); return false; }
+    if (!TOP) { toastStandalone('请在顶层页面使用整页长截图'); return false; }
+    if (!EXT || !EXT.runtime) { toastStandalone('当前环境不支持整页截图'); return false; }
+    if (typeof document.visibilityState === 'string' && document.visibilityState === 'hidden') {
+      toastStandalone('当前标签页不在前台，浏览器不允许截图；请切回该页面后重试');
+      return false;
+    }
+    fullPageShotRunning = true;
+    fullPageShotCancel = false;
+    // Snapshot the title now: sites like MSN rewrite document.title when the
+    // next article is auto-loaded, which renamed the saved file.
+    const shotTitle = String(document.title || 'page').replace(/\s+/g, ' ').trim();
+    const captureId = 'cap-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+    activeCaptureId = captureId;
+    const hostEl = shell && shell.host ? shell.host : null;
+    const originalX = Number(window.scrollX) || 0;
+    const originalY = Number(window.scrollY) || 0;
+    const hidden = [];
+    let scrollbarStyle = null;
+    const onShotKey = event => {
+      if (!event || event.key !== 'Escape') return;
+      try { event.preventDefault(); event.stopPropagation(); } catch (e) { /* ignore */ }
+      stopFullPageCapture();
+    };
+    document.addEventListener('keydown', onShotKey, true);
+    // The card stays visible for the whole capture.  Frames after the first one
+    // are stitched from below the card's band, so it never lands in the image.
+    const progress = showShotProgress('准备整页截图… · 按 Esc 或点「停止」可提前结束');
+    activeShotProgress = progress;
+    try {
+      // Scrollbars would be drawn in every frame and look like repeated rails.
+      try {
+        scrollbarStyle = document.createElement('style');
+        scrollbarStyle.textContent = 'html::-webkit-scrollbar,body::-webkit-scrollbar{width:0!important;height:0!important;display:none!important}html{scrollbar-width:none!important}';
+        (document.head || document.documentElement).appendChild(scrollbarStyle);
+      } catch (e) { scrollbarStyle = null; }
+      await sleepFrame(90);
+      const viewportW = Math.max(320, document.documentElement.clientWidth || window.innerWidth || 0);
+      const viewportH = Math.max(240, document.documentElement.clientHeight || window.innerHeight || 0);
+      const totalH = Math.max(
+        document.documentElement.scrollHeight || 0,
+        document.body ? document.body.scrollHeight : 0,
+        viewportH
+      );
+      // Everything below this line appeared after the click (infinite scroll /
+      // auto-loaded next article) and must stay out of the image.  When the page
+      // exposes the current article container, stop at its bottom so a
+      // "read on" page does not include the next story at all.
+      const articleBottom = currentArticleBottom(viewportH);
+      const frozenHeight = articleBottom
+        ? Math.max(viewportH, Math.min(totalH, Math.round(articleBottom)))
+        : totalH;
+      const dpr = Math.max(1, Math.min(3, Number(window.devicePixelRatio) || 1));
+      // 80% steps keep a 20% overlap: a small layout shift between frames then
+      // cannot leave a blank strip in the stitched image.
+      const stepSize = Math.max(200, Math.round(viewportH * 0.8));
+      const steps = [];
+      if (frozenHeight <= viewportH + 4) {
+        steps.push(0);
+      } else {
+        for (let y = 0; y < frozenHeight - 4; y += stepSize) {
+          steps.push(Math.min(y, Math.max(0, frozenHeight - viewportH)));
+        }
+      }
+      const MAX_STEPS = 40;
+      const cappedSteps = steps.slice(0, MAX_STEPS);
+      const plannedHeight = Math.min(frozenHeight, cappedSteps[cappedSteps.length - 1] + viewportH);
+      const MAX_DIM = 16384;
+      const scale = Math.min(1, MAX_DIM / Math.max(1, plannedHeight * dpr));
+
+      // The progress card covers this band at the top of every frame after the
+      // first one; the stitcher skips exactly those pixels.
+      let cardBand = 0;
+      if (progress && progress.isConnected) {
+        try {
+          const cardRect = progress.getBoundingClientRect();
+          if (cardRect && cardRect.bottom > 0) {
+            cardBand = Math.min(Math.round(cardRect.bottom + 10), Math.floor(viewportH * 0.18));
+          }
+        } catch (e) { cardBand = 0; }
+      }
+
+      // Sticky headers / floating buttons would repeat in every frame.
+      for (const node of repeatingOverlayNodes()) {
+        try {
+          hidden.push({ node, visibility: node.style.visibility });
+          node.style.visibility = 'hidden';
+        } catch (e) { /* ignore */ }
+      }
+
+      const frames = [];
+      const reply = await requestFullPageCapture(captureId, cappedSteps);
+      if (reply && Array.isArray(reply.frames)) {
+        for (const frame of reply.frames) {
+          if (!frame || !frame.dataUrl) continue;
+          const image = await loadCaptureImage(frame.dataUrl);
+          if (!image || !image.width || !image.height) continue;
+          frames.push({ y: Number(frame.y) || 0, image });
+        }
+        if (reply.lastFailure && !frames.length) lastCaptureFailure = String(reply.lastFailure).slice(0, 200);
+        if (progress && progress.__label && !fullPageShotCancel) {
+          progress.__label.textContent = '正在生成长图…';
+        }
+      }
+
+      // Fallback: the worker could not drive the capture (rare).  Do it from
+      // here, one frame at a time, exactly like before.
+      if (!frames.length && !fullPageShotCancel) {
+        let consecutiveFailures = 0;
+        for (let index = 0; index < cappedSteps.length; index += 1) {
+          if (fullPageShotCancel) break;
+          const y = cappedSteps[index];
+          if (y > frozenHeight) break;
+          try { window.scrollTo({ left: 0, top: y, behavior: 'instant' }); }
+          catch (e) { try { window.scrollTo(0, y); } catch (e2) { /* ignore */ } }
+          await sleepFrame(index === 0 ? 180 : 430);
+          if (fullPageShotCancel) break;
+          if (progress && progress.__label) {
+            progress.__label.textContent = '正在截取第 ' + (index + 1) + '/' + cappedSteps.length + ' 屏…';
+            if (progress.__fill) progress.__fill.style.width = Math.round(((index + 1) / cappedSteps.length) * 100) + '%';
+          }
+          const progressParent = progress && progress.parentNode ? progress.parentNode : null;
+          if (progress) { try { progress.remove(); } catch (e) { /* ignore */ } }
+          try { if (hostEl) hostEl.style.setProperty('visibility', 'hidden', 'important'); } catch (e) { /* ignore */ }
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          const dataUrl = await captureVisibleTabOnce(0);
+          try { if (hostEl) hostEl.style.removeProperty('visibility'); } catch (e) { /* ignore */ }
+          if (progress && progressParent) { try { progressParent.appendChild(progress); } catch (e) { /* ignore */ } }
+          if (!dataUrl) {
+            consecutiveFailures += 1;
+            if (consecutiveFailures >= 2) break;
+            continue;
+          }
+          const image = await loadCaptureImage(dataUrl);
+          if (!image || !image.width || !image.height) {
+            consecutiveFailures += 1;
+            if (consecutiveFailures >= 2) break;
+            continue;
+          }
+          consecutiveFailures = 0;
+          frames.push({ y, image: image });
+        }
+      }
+
+      if (!frames.length) {
+        // Stopped before the first frame finished: still export what the reader
+        // is looking at right now instead of failing the whole action.
+        try { window.scrollTo({ left: 0, top: originalY, behavior: 'instant' }); } catch (e) { /* ignore */ }
+        await sleepFrame(140);
+        if (progress) { try { progress.remove(); } catch (e) { /* ignore */ } }
+        try { if (hostEl) hostEl.style.setProperty('visibility', 'hidden', 'important'); } catch (e) { /* ignore */ }
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const fallbackUrl = await captureVisibleTabOnce(0);
+        try { if (hostEl) hostEl.style.removeProperty('visibility'); } catch (e) { /* ignore */ }
+        const fallbackImage = fallbackUrl ? await loadCaptureImage(fallbackUrl) : null;
+        if (fallbackImage && fallbackImage.width) {
+          frames.push({ y: 0, image: fallbackImage });
+        } else {
+          toastStandalone('整页截图失败：' + (lastCaptureFailure || '浏览器没有返回画面')
+            + '（请保持该标签页在前台且窗口未最小化后重试）');
+          return false;
+        }
+      }
+
+      const first = frames[0].image;
+      const shotW = first.width;
+      const shotH = first.height;
+      const cssToShot = shotH / viewportH;
+      // Size the canvas from the frames we actually captured, not from the
+      // planned step list: stopping early must not leave a white tail.
+      const lastFrame = frames[frames.length - 1];
+      const capturedCss = Math.max(viewportH, Math.min(plannedHeight, lastFrame.y + viewportH));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(shotW * scale));
+      canvas.height = Math.max(1, Math.round(capturedCss * cssToShot * scale));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) { toastStandalone('当前浏览器无法合成整页长图'); return false; }
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      for (let index = 0; index < frames.length; index += 1) {
+        const frame = frames[index];
+        // Frame 0 was captured with our card hidden; every later frame carries
+        // it at the top, and that band was already painted by the frame above.
+        const band = index > 0 && frame.y > 0 ? Math.round(cardBand * cssToShot) : 0;
+        const srcH = Math.max(1, frame.image.height - band);
+        const drawY = Math.round((frame.y + band / cssToShot) * cssToShot * scale);
+        const drawH = Math.round(srcH * scale);
+        const drawW = Math.round(frame.image.width * scale);
+        try { ctx.drawImage(frame.image, 0, band, frame.image.width, srcH, 0, drawY, drawW, drawH); } catch (e) { /* ignore single frame */ }
+      }
+      if (progress && progress.__label) progress.__label.textContent = '正在生成 PNG…';
+      const blob = await new Promise(resolve => {
+        try { canvas.toBlob(value => resolve(value), 'image/png'); } catch (e) { resolve(null); }
+      });
+      if (!blob) { toastStandalone('长图生成失败'); return false; }
+      const filename = clampDownloadName(shotTitle, 'page') + '-长截图.png';
+      const copied = await copyImageToClipboard(blob);
+      const stoppedEarly = frames.length < cappedSteps.length;
+      const sizeText = '（' + frames.length + ' 屏 · ' + Math.round(canvas.width) + '×' + Math.round(canvas.height) + '）';
+      if (copied) {
+        toastStandalone((stoppedEarly ? '已停止：' : '') + '长截图已复制到剪贴板' + sizeText);
+        return true;
+      }
+      const ok = await saveImageViaBackground(blob, filename);
+      toastStandalone(ok
+        ? (stoppedEarly ? '已停止：' : '') + '无法写入剪贴板，已改为下载' + sizeText
+        : '长截图下载失败');
+      return ok;
+    } catch (e) {
+      lastCaptureFailure = '异常：' + String((e && e.message) || e);
+      toastStandalone('整页截图失败：' + String((e && e.message) || e));
+      return false;
+    } finally {
+      for (const entry of hidden) {
+        try { entry.node.style.visibility = entry.visibility || ''; } catch (e) { /* ignore */ }
+      }
+      try { if (hostEl) hostEl.style.removeProperty('visibility'); } catch (e) { /* ignore */ }
+      if (scrollbarStyle) { try { scrollbarStyle.remove(); } catch (e) { /* ignore */ } }
+      try { window.scrollTo({ left: originalX, top: originalY, behavior: 'instant' }); }
+      catch (e) { try { window.scrollTo(originalX, originalY); } catch (e2) { /* ignore */ } }
+      try { document.removeEventListener('keydown', onShotKey, true); } catch (e) { /* ignore */ }
+      if (progress) { try { progress.remove(); } catch (e) { /* ignore */ } }
+      activeShotProgress = null;
+      activeCaptureId = '';
+      fullPageShotRunning = false;
+      fullPageShotCancel = false;
+    }
+  }
+
+  function summaryLongImagePayload(item, kind) {
+    const videoState = item && item.videoState;
+    const mediaState = item && item.mediaState;
+    const base = String((item && item.aiAnswer) || (videoState && videoState.answer) || (mediaState && mediaState.answer) || '').trim();
+    // Exported images must keep the follow-up conversation: it is part of what
+    // the reader saw in the panel.
+    const turns = (item && Array.isArray(item.followupHistory) ? item.followupHistory : [])
+      .filter(turn => turn && String(turn.text || '').trim())
+      .slice(-24);
+    const followup = turns.length
+      ? '## 追问记录\n\n' + turns.map(turn => (turn.role === 'user' ? '**问：** ' : '**答：** ')
+        + String(turn.text || '').replace(/\s+\n/g, '\n').trim()).join('\n\n')
+      : '';
+    const answer = followup ? (base ? base + '\n\n' + followup : followup) : base;
+    const type = kind === 'video' ? '视频总结' : kind === 'media' ? '音视频总结' : '网页总结';
+    return {
+      answer,
+      title: String((item && (item.title || item.fallbackTitle)) || (videoState && videoState.info && videoState.info.title) || document.title || type).slice(0, 160),
+      url: String((item && (currentPageUrl(item) || item.originalUrl)) || location.href),
+      type
+    };
+  }
+
+  /**
+   * Timestamps ([mm:ss], 【h:mm:ss】, ranges) are navigation aids inside the
+   * panel: clicking one jumps the player.  An exported image cannot be clicked,
+   * so the markers are removed when rendering the long image.
+   */
+  function stripSummaryImageTimestamps(value) {
+    const TIME = '\\d{1,2}(?::\\d{2}){1,2}';
+    const RANGE = TIME + '(?:\\s*(?:[-–—~～至到]|→|->)\\s*' + TIME + ')?';
+    const raw = String(value || '');
+    const stripped = raw
+      .replace(new RegExp('[\\[【]\\s*' + RANGE + '\\s*[\\]】]', 'g'), ' ')
+      .replace(new RegExp('[（(]\\s*' + RANGE + '\\s*[)）]', 'g'), ' ')
+      .replace(new RegExp('^\\s*' + RANGE + '\\s*[-–—:：]?\\s*'), '');
+    if (stripped === raw) return raw;
+    // Removing a marker in the middle of a sentence must not leave a space
+    // hanging before Chinese punctuation ("流程。 先交代背景").
+    return stripped
+      .replace(/([，。！？；：、）】」』》])\s+(?=[\u4e00-\u9fff（【「『《])/g, '$1')
+      .replace(/\s+([，。！？；：、）】」』》])/g, '$1')
+      .replace(/([（【「『《])\s+/g, '$1')
+      .replace(/ {2,}/g, ' ')
+      .replace(/^[\s，,、；;：:·\-–—]+/, '')
+      .trim();
+  }
+
+  function stripSummaryMarkdownInline(value) {
+    return stripSummaryImageTimestamps(String(value || '')
+      .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/`{1,3}([^`]*)`{1,3}/g, '$1')
+      .replace(/(\*\*|__)(?=\S)([\s\S]*?\S)\1/g, '$2')
+      .replace(/~~([\s\S]*?)~~/g, '$1')
+      .replace(/(^|[\s(（【\[])(\*|_)(?=\S)([^*_\n]+?)\2(?=[\s)）】\]。，、！？；：:;,.!?]|$)/g, '$1$3')
+      .replace(/\*{2,}/g, '')
+      .replace(/<[^>]*>/g, '')
+      .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+      .replace(/\s+/g, ' ')
+      .trim());
+  }
+
+  /** Nesting level of a list item, from its leading whitespace. */
+  function listDepth(prefix) {
+    const raw = String(prefix || '').replace(/\t/g, '  ');
+    return Math.max(0, Math.min(2, Math.floor(raw.length / 2)));
+  }
+
+  function summaryLongImageBlocks(markdown) {
+    const lines = String(markdown || '').replace(/\r\n/g, '\n').split('\n');
+    const blocks = [];
+    let paragraph = [];
+    let code = null;
+    let table = null;
+    const flushTable = () => {
+      if (!table) return;
+      const width = Math.max(table.header ? table.header.length : 0, ...table.rows.map(row => row.length), 1);
+      const pad = row => {
+        const cells = row.slice(0, width);
+        while (cells.length < width) cells.push('');
+        return cells;
+      };
+      const header = table.header ? pad(table.header) : null;
+      const rows = table.rows.map(pad);
+      if (header || rows.length) blocks.push({ type: 'table', header, rows, aligns: table.aligns });
+      table = null;
+    };
+    const flush = () => {
+      flushTable();
+      if (!paragraph.length) return;
+      const text = stripSummaryMarkdownInline(paragraph.join(' '));
+      if (text) blocks.push({ type: 'p', text });
+      paragraph = [];
+    };
+    for (const raw of lines) {
+      const line = String(raw || '');
+      const fence = line.match(/^\s*(```|~~~)/);
+      if (fence) {
+        flush();
+        if (code) { if (code.lines.length) blocks.push({ type: 'code', text: code.lines.join('\n') }); code = null; }
+        else code = { lines: [] };
+        continue;
+      }
+      if (code) { code.lines.push(line); continue; }
+      if (!line.trim()) { flush(); continue; }
+      const heading = line.match(/^\s*(#{1,6})\s+(.+)$/);
+      if (heading) { flush(); flush(); blocks.push({ type: 'h', level: heading[1].length, text: stripSummaryMarkdownInline(heading[2]) }); continue; }
+      if (/^\s*(?:---|\*\*\*|___)\s*$/.test(line)) { flush(); blocks.push({ type: 'hr' }); continue; }
+      const quote = line.match(/^\s*>\s?(.*)$/);
+      if (quote) { flush(); blocks.push({ type: 'quote', text: stripSummaryMarkdownInline(quote[1]) }); continue; }
+      const bullet = line.match(/^(\s*)[-*+]\s+(.*)$/);
+      if (bullet) {
+        flush();
+        blocks.push({ type: 'li', depth: listDepth(bullet[1]), text: stripSummaryMarkdownInline(bullet[2]) });
+        continue;
+      }
+      const numbered = line.match(/^(\s*)(\d+)[.)]\s+(.*)$/);
+      if (numbered) {
+        flush();
+        blocks.push({ type: 'li', depth: listDepth(numbered[1]), ordinal: numbered[2], text: stripSummaryMarkdownInline(numbered[3]) });
+        continue;
+      }
+      if (/\|/.test(line)) {
+        const cells = line.replace(/^\s*\|/, '').replace(/\|\s*$/, '').split('|').map(cell => cell.trim());
+        // `| --- | :--: |` is the header separator, not a row of data.
+        const isSeparator = cells.length > 0 && cells.every(cell => /^:?-{2,}:?$/.test(cell));
+        if (isSeparator) {
+          if (table) table.aligns = cells.map(cell => {
+            const left = cell.startsWith(':');
+            const right = cell.endsWith(':');
+            return left && right ? 'center' : right ? 'right' : 'left';
+          });
+          continue;
+        }
+        if (cells.length > 1) {
+          if (paragraph.length) flush();
+          const values = cells.map(cell => stripSummaryMarkdownInline(cell));
+          if (!table) table = { header: values, rows: [], aligns: null };
+          else table.rows.push(values);
+          continue;
+        }
+      }
+      paragraph.push(line);
+    }
+    flush();
+    if (code && code.lines.length) blocks.push({ type: 'code', text: code.lines.join('\n') });
+    return blocks;
+  }
+
+  function exportSummaryLongImage(item, kind) {
+    // Records coming from the summary library have no summary window attached,
+    // so reporting must work with a plain object too.
+    const notify = text => {
+      try { toast(item, text); return; } catch (e) { /* no window for this item */ }
+      try { toastStandalone(text); } catch (e) { /* ignore */ }
+    };
+    const payload = summaryLongImagePayload(item, kind);
+    if (!payload.answer) { notify('还没有可导出的总结'); return false; }
+    const blocks = summaryLongImageBlocks(payload.answer);
+    if (!blocks.length) { notify('总结内容为空，无法导出图片'); return false; }
+    const W = 1080;
+    const PAD = 64;
+    const CONTENT = W - PAD * 2;
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) { notify('当前浏览器不支持图片导出'); return false; }
+    const sans = '"Segoe UI","Microsoft YaHei","PingFang SC","Noto Sans SC",sans-serif';
+    const mono = '"Cascadia Code","Consolas","SFMono-Regular",monospace';
+    const ops = [];
+    let y = PAD + 28;
+    /** Greedy wrap honouring CJK text (no spaces) and long tokens. */
+    const wrapText = (text, font, maxWidth) => {
+      ctx.font = font;
+      const lines = [];
+      for (const rawLine of String(text || '').split('\n')) {
+        const tokens = rawLine.split(/(\s+)/);
+        let current = '';
+        for (const token of tokens) {
+          if (!token) continue;
+          const candidate = current + token;
+          if (ctx.measureText(candidate).width <= maxWidth) { current = candidate; continue; }
+          if (current) { lines.push(current.trimEnd()); current = ''; }
+          if (ctx.measureText(token).width <= maxWidth) { current = token; continue; }
+          for (const ch of Array.from(token)) {
+            const next = current + ch;
+            if (ctx.measureText(next).width > maxWidth && current) { lines.push(current); current = ''; }
+            current += ch;
+          }
+        }
+        if (current || !lines.length) lines.push(current);
+      }
+      return lines.length ? lines : [''];
+    };
+    const pushText = (text, options) => {
+      const opt = options || {};
+      const font = opt.font || ('28px ' + sans);
+      const maxWidth = opt.maxWidth || CONTENT;
+      const lineHeight = opt.lineHeight || 44;
+      const top = y;
+      const lines = wrapText(text, font, maxWidth);
+      for (const line of lines) {
+        ops.push({ kind: 'text', text: line, x: opt.x || PAD, y, font, color: opt.color || '#2a3448', lineHeight });
+        y += lineHeight;
+      }
+      if (opt.gap) y += opt.gap;
+      return { top, bottom: y, lines: lines.length, lineHeight };
+    };
+    // Header: compact brand + type + title + source + date.
+    ops.push({ kind: 'text', text: 'LinkDrag · ' + payload.type, x: PAD, y: PAD - 4, font: 'bold 22px ' + sans, color: '#4c6fe8', lineHeight: 30 });
+    y += 34;
+    pushText(payload.title, { font: 'bold 46px ' + sans, lineHeight: 62, color: '#172033', gap: 18 });
+    pushText(payload.url, { font: '22px ' + sans, lineHeight: 34, color: '#6b7890', gap: 10 });
+    // No wall-clock stamp: a shared summary image should not carry the
+    // moment it was exported (it also used to print UTC, not local time).
+    pushText('共 ' + payload.answer.length + ' 字', { font: '22px ' + sans, lineHeight: 34, color: '#8a94a8', gap: 34 });
+    ops.push({ kind: 'line', x1: PAD, x2: W - PAD, y, color: '#e2e7f2' });
+    y += 34;
+    for (const block of blocks) {
+      if (block.type === 'h') {
+        y += block.level <= 2 ? 24 : 16;
+        const size = block.level === 1 ? 38 : block.level === 2 ? 34 : 30;
+        const body = pushText(block.text, {
+          x: PAD + 26,
+          maxWidth: CONTENT - 26,
+          font: 'bold ' + size + 'px ' + sans,
+          lineHeight: size + 20,
+          color: '#172033',
+          gap: 12
+        });
+        ops.push({
+          kind: 'rect',
+          x: PAD,
+          y: body.top + 6,
+          w: 8,
+          h: Math.max(26, body.lines * (size + 20) - 18),
+          color: '#4c6fe8',
+          radius: 4
+        });
+        continue;
+      }
+      if (block.type === 'hr') {
+        y += 16;
+        ops.push({ kind: 'line', x1: PAD, x2: W - PAD, y, color: '#e2e7f2' });
+        y += 28;
+        continue;
+      }
+      if (block.type === 'quote') {
+        const body = pushText(block.text, {
+          x: PAD + 26,
+          maxWidth: CONTENT - 26,
+          font: '26px ' + sans,
+          lineHeight: 42,
+          color: '#59677f',
+          gap: 12
+        });
+        ops.push({
+          kind: 'rect',
+          x: PAD + 4,
+          y: body.top,
+          w: 5,
+          h: Math.max(24, body.lines * 42 - 14),
+          color: '#8fb4ff',
+          radius: 3
+        });
+        continue;
+      }
+      if (block.type === 'li') {
+        // The marker lives in its own gutter so wrapped lines line up with the
+        // first character of the item instead of with the bullet.
+        const depth = Math.max(0, Math.min(2, Number(block.depth) || 0));
+        const indent = PAD + depth * 30;
+        const gutter = block.ordinal ? 60 : 42;
+        const font = '28px ' + sans;
+        ctx.font = font;
+        const marker = block.ordinal ? block.ordinal + '.' : '•';
+        const markerWidth = ctx.measureText(marker).width;
+        const body = pushText(block.text, {
+          x: indent + gutter,
+          maxWidth: CONTENT - (indent - PAD) - gutter,
+          font,
+          lineHeight: 44,
+          color: '#2a3448',
+          gap: 8
+        });
+        const markerX = block.ordinal ? indent + gutter - 16 - markerWidth : indent + 12;
+        ops.push({
+          kind: 'text',
+          text: marker,
+          x: Math.round(markerX),
+          y: body.top,
+          font,
+          color: '#4c6fe8',
+          lineHeight: 44
+        });
+        continue;
+      }
+      if (block.type === 'code') {
+        const codeLines = block.text.split('\n');
+        const lineHeight = 36;
+        const codeH = Math.max(1, codeLines.length) * lineHeight + 28;
+        ops.push({ kind: 'rect', x: PAD, y, w: CONTENT, h: codeH, color: '#f2f5fb', radius: 14 });
+        let lineY = y + 14;
+        for (const line of codeLines) {
+          ops.push({ kind: 'text', text: line, x: PAD + 18, y: lineY, font: '24px ' + mono, color: '#33405a', lineHeight });
+          lineY += lineHeight;
+        }
+        y += codeH + 12;
+        continue;
+      }
+      if (block.type === 'table') {
+        const cellFont = '24px ' + sans;
+        const headFont = 'bold 24px ' + sans;
+        const CELL_PAD = 16;
+        const cellLine = 36;
+        const header = block.header || null;
+        const rows = Array.isArray(block.rows) ? block.rows : [];
+        const aligns = Array.isArray(block.aligns) ? block.aligns : [];
+        const grid = (header ? [header] : []).concat(rows);
+        if (!grid.length) continue;
+        const colCount = Math.max(1, ...grid.map(row => row.length));
+
+        // Natural column widths, then fit / distribute the leftover space.
+        let widths = new Array(colCount).fill(96);
+        for (let r = 0; r < grid.length; r += 1) {
+          ctx.font = header && r === 0 ? headFont : cellFont;
+          for (let c = 0; c < colCount; c += 1) {
+            const text = String(grid[r][c] || '');
+            const natural = ctx.measureText(text).width + CELL_PAD * 2;
+            widths[c] = Math.max(widths[c], Math.min(natural, CONTENT * 0.62));
+          }
+        }
+        const total = widths.reduce((sum, value) => sum + value, 0);
+        if (total > CONTENT) {
+          const factor = CONTENT / total;
+          widths = widths.map(value => Math.max(78, Math.floor(value * factor)));
+        } else if (total < CONTENT) {
+          const extra = (CONTENT - total) / colCount;
+          widths = widths.map(value => Math.floor(value + extra));
+        }
+        const tableW = widths.reduce((sum, value) => sum + value, 0);
+
+        // Row heights follow the wrapped cell text.
+        const cellLines = [];
+        const rowHeights = [];
+        for (let r = 0; r < grid.length; r += 1) {
+          const font = header && r === 0 ? headFont : cellFont;
+          let maxLines = 1;
+          const lines = [];
+          for (let c = 0; c < colCount; c += 1) {
+            const wrapped = wrapText(String(grid[r][c] || ''), font, Math.max(40, widths[c] - CELL_PAD * 2));
+            lines.push(wrapped);
+            maxLines = Math.max(maxLines, wrapped.length);
+          }
+          cellLines.push(lines);
+          rowHeights.push(maxLines * cellLine + CELL_PAD);
+        }
+        const tableH = rowHeights.reduce((sum, value) => sum + value, 0);
+        const tableTop = y;
+
+        ops.push({ kind: 'rect', x: PAD, y: tableTop, w: tableW, h: tableH, color: '#fbfcff', radius: 12, stroke: '#e0e7f5' });
+        if (header) {
+          ops.push({ kind: 'rect', x: PAD, y: tableTop, w: tableW, h: rowHeights[0], color: '#eef3fd', radius: 12 });
+        }
+        let gridY = tableTop;
+        for (let r = 0; r < grid.length - 1; r += 1) {
+          gridY += rowHeights[r];
+          ops.push({ kind: 'line', x1: PAD, x2: PAD + tableW, y: gridY, color: '#e3e9f6' });
+        }
+        let gridX = PAD;
+        for (let c = 1; c < colCount; c += 1) {
+          gridX += widths[c - 1];
+          ops.push({ kind: 'line', x1: gridX, y: tableTop, y2: tableTop + tableH, color: '#e3e9f6' });
+        }
+
+        const colLeft = [];
+        let cursor = PAD;
+        for (let c = 0; c < colCount; c += 1) { colLeft.push(cursor); cursor += widths[c]; }
+
+        let rowTop = tableTop;
+        for (let r = 0; r < grid.length; r += 1) {
+          const font = header && r === 0 ? headFont : cellFont;
+          const color = header && r === 0 ? '#172033' : '#33405a';
+          ctx.font = font;
+          const blockH = cellLines[r].reduce((max, lines) => Math.max(max, lines.length), 1) * cellLine;
+          for (let c = 0; c < colCount; c += 1) {
+            const lines = cellLines[r][c];
+            const inner = Math.max(40, widths[c] - CELL_PAD * 2);
+            const align = aligns[c] || 'left';
+            let textY = rowTop + (rowHeights[r] - lines.length * cellLine) / 2;
+            for (const line of lines) {
+              const textW = ctx.measureText(line).width;
+              const offset = align === 'right' ? inner - textW : align === 'center' ? (inner - textW) / 2 : 0;
+              ops.push({
+                kind: 'text',
+                text: line,
+                x: Math.round(colLeft[c] + CELL_PAD + Math.max(0, offset)),
+                y: textY,
+                font,
+                color,
+                lineHeight: cellLine
+              });
+              textY += cellLine;
+            }
+          }
+          void blockH;
+          rowTop += rowHeights[r];
+        }
+        y = tableTop + tableH + 16;
+        continue;
+      }
+      pushText(block.text, { font: '28px ' + sans, lineHeight: 46, color: '#2a3448', gap: 16 });
+    }
+    y += 24;
+    ops.push({ kind: 'text', text: '由 LinkDrag 生成 · 长图导出', x: PAD, y, font: '22px ' + sans, color: '#8a94a8', lineHeight: 32 });
+    y += 48;
+    const totalHeight = Math.max(640, Math.ceil(y + PAD - 28));
+    const dpr = totalHeight > 14000 ? 1 : 2;
+    if (totalHeight * dpr > 32000) {
+      notify('总结过长，无法导出为单张长图；请改用 Markdown 导出');
+      return false;
+    }
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(totalHeight * dpr);
+    ctx.scale(dpr, dpr);
+    ctx.fillStyle = '#eef2fb';
+    ctx.fillRect(0, 0, W, totalHeight);
+    const radius = 24;
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(14, 18, W - 28, totalHeight - 36, radius);
+    else ctx.rect(14, 18, W - 28, totalHeight - 36);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.strokeStyle = '#e3e9f5';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    for (const op of ops) {
+      if (op.kind === 'text') {
+        ctx.font = op.font;
+        ctx.fillStyle = op.color;
+        ctx.textBaseline = 'top';
+        ctx.fillText(op.text, op.x, op.y);
+      } else if (op.kind === 'line') {
+        ctx.beginPath();
+        if (Number.isFinite(op.y2)) {
+          ctx.moveTo(op.x1, op.y);
+          ctx.lineTo(op.x1, op.y2);
+        } else {
+          ctx.moveTo(op.x1, op.y);
+          ctx.lineTo(op.x2, op.y);
+        }
+        ctx.strokeStyle = op.color;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      } else if (op.kind === 'rect') {
+        ctx.beginPath();
+        if (ctx.roundRect) ctx.roundRect(op.x, op.y, op.w, op.h, op.radius || 0);
+        else ctx.rect(op.x, op.y, op.w, op.h);
+        ctx.fillStyle = op.color;
+        ctx.fill();
+        if (op.stroke) {
+          ctx.strokeStyle = op.stroke;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+      }
+    }
+    const filename = clampDownloadName(payload.title, 'summary') + '-长图.png';
+    try {
+      canvas.toBlob(blob => {
+        if (!blob) { notify('图片生成失败'); return; }
+        // Copy AND save.  Copying alone only helps someone who is about to
+        // paste, and the next clipboard write wipes it; the file on disk is
+        // what actually gets kept, so both happen here.
+        const copyTask = copyImageToClipboard(blob).catch(() => false);
+        const saveTask = saveImageViaBackground(blob, filename).catch(() => false);
+        Promise.all([copyTask, saveTask]).then(([copied, saved]) => {
+          if (copied && saved) notify('长图已保存，并已复制到剪贴板');
+          else if (saved) notify('长图已保存（无法写入剪贴板）');
+          else if (copied) notify('已复制到剪贴板，但保存失败');
+          else notify('长图导出失败');
+        });
+      }, 'image/png');
+    } catch (e) {
+      notify('图片导出失败：' + String((e && e.message) || e));
+      return false;
+    }
+    return true;
+  }
+
+  function exportSummaryLongImageRecord(record) {
+    if (!record || !record.answer) { toastStandalone('这条总结没有可导出的内容'); return false; }
+    return exportSummaryLongImage({
+      title: record.title || '总结',
+      originalUrl: record.url || '',
+      aiAnswer: record.answer
+    }, record.type === 'video' ? 'video' : record.type === 'media' ? 'media' : 'text');
+  }
+
   function renderTextAISummaryPanel(item) {
     item.panelMode = 'text-ai';
     const body = panelFrame(item, '网页 AI 总结', 'close');
     if (typeof configureSummaryWindow === 'function') configureSummaryWindow(item);
     item.ui.panel.classList.add('text-ai-panel');
-    const source = el('p', 'note', item.textAIState && item.textAIState.url ? item.textAIState.url : '');
+    const source = el('p', 'note', item.selectionText
+      ? '仅总结选中内容（' + item.selectionText.length + ' 字）'
+      : (item.textAIState && item.textAIState.url ? item.textAIState.url : ''));
     const status = el('div', 'video-summary-status', '正在读取网页正文…');
     const out = el('div', 'ai-answer markdown text-ai-answer summary-answer-card');
     const meta = el('div', 'video-summary-meta', '');
@@ -3862,12 +4251,18 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       if (!text) { toast(item, '还没有可复制的总结'); return; }
       copySummaryText(item, text, '已复制总结');
     });
+    const longImage = el('button', 'text-button', '导出长图');
+    longImage.type = 'button';
+    longImage.addEventListener('click', () => exportSummaryLongImage(item, 'text'));
     const retry = el('button', 'text-button', '重新总结');
     retry.type = 'button';
     retry.addEventListener('click', () => {
       if (!item.aiBusy) runAIAction(item, 'summary', '', out, meta, status);
     });
-    actions.appendChild(copy); actions.appendChild(retry);
+    const selection = el('button', 'text-button', '总结选中内容');
+    selection.type = 'button';
+    selection.addEventListener('click', () => summarizeSelection());
+    actions.appendChild(copy); actions.appendChild(longImage); actions.appendChild(retry); actions.appendChild(selection);
     if (typeof addSummaryAppearance === 'function') addSummaryAppearance(item, actions);
     const scroll = el('div', 'summary-scroll');
     scroll.appendChild(source);
@@ -3974,16 +4369,20 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       seenEarly: false, initPings: [],
       isReaderMode: false, readerSource: null, readerDirty: false, readerMode: '', readerUrl: '',
       forceDark: imageUrl ? false : !!settings.forceDark, bare, dockMode: '',
-      imageMode: !!imageUrl, imageSourceUrl: '', imageCandidates: [], imageCandidateIndex: 0,
+      imageMode: !!imageUrl, image: normalizedImage,
+      imageSourceUrl: (normalizedImage && normalizedImage.sourceUrl) || '',
+      imageCandidates: (normalizedImage && Array.isArray(normalizedImage.candidates)) ? normalizedImage.candidates.slice() : (imageUrl ? [imageUrl] : []),
+      imageCandidateIndex: 0,
       imageNaturalW: 0, imageNaturalH: 0, imageFitScale: 1, imageLoadTimer: 0,
       synthetic: false, synthUrl: '',
       preReaderRect: null, prePipRect: null, preMaxRect: null, lastRect: null, animation: null,
       toastTimer: 0, loadTimer: 0, pipTransTimer: 0, progressTimer: 0, progressStep: 0,
-      findNodes: null, findState: null
+      findNodes: null, findState: null, fromDrag: !!o.fromDrag
     };
     item.rect = spawnRect(item, parent, point);
     windows.push(item);
     createUI(item);
+    if (item.fromDrag) installDragDismiss(item);
     renderGeometry(item, true);
     renderZoom(item);
     renderTitle(item);
@@ -4020,9 +4419,48 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       req.resolve(null);
     }
   }
+  /**
+   * Drag-opened previews are transient: clicking anywhere else on the page
+   * should dismiss them.  Other windows (toolbar previews, summaries, reader,
+   * downloads) keep their explicit close behaviour.
+   */
+  function installDragDismiss(item) {
+    if (!item || item._dragDismiss) return;
+    const onPointer = event => {
+      if (!item || item.closed) return;
+      if (Date.now() < (item.dragDismissReadyAt || 0)) return;
+      if (event && event.button !== 0) return;
+      if (item.pinned || isEffPip(item)) return;
+      const ui = item.ui;
+      if (!ui || !ui.win) return;
+      let inside = false;
+      try {
+        const rect = ui.win.getBoundingClientRect();
+        inside = event.clientX >= rect.left && event.clientX <= rect.right
+          && event.clientY >= rect.top && event.clientY <= rect.bottom;
+      } catch (e) { inside = false; }
+      if (inside) return;
+      closeWindow(item);
+    };
+    item._dragDismiss = onPointer;
+    item.dragDismissReadyAt = Date.now() + 350;
+    setTimeout(() => {
+      if (!item || item.closed) return;
+      try { document.addEventListener('pointerdown', onPointer, true); } catch (e) { /* ignore */ }
+    }, 360);
+  }
+
   function closeWindow(item, silent) {
+    if (item && item._dragDismiss) {
+      try { document.removeEventListener('pointerdown', item._dragDismiss, true); } catch (e) { /* ignore */ }
+      item._dragDismiss = null;
+    }
     stopReaderSpeech(item);
     stopAIPort(item);
+    if (item && item._settingsEscHandler) {
+      try { document.removeEventListener('keydown', item._settingsEscHandler, true); } catch (e) { /* ignore */ }
+      item._settingsEscHandler = null;
+    }
     if (!item || item.closed) return;
     // Summary panels are page-side companions.  Only an explicit close action
     // may remove them; outside clicks / focus changes must not close them.
@@ -4063,6 +4501,8 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     layoutPips.fp = '';
     layoutPips();
     syncStack();
+    if (!hasSummaryWindows()) stopSummaryBackdropTimer();
+    syncSummaryBackdrop();
     // 关掉最后一个窗口是关键节点：必须立刻同步落盘把 closed 标记写进去，
     // 不能走可能被推迟的 idle 回调（用户关完就跳转的话标记会丢，下次又自动弹回来）。
     if (windows.some(w => !w.closed && !w.bare)) scheduleSessionSave();
@@ -4259,7 +4699,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         // 把「界面玻璃磨砂」与「统一圆角」下发给子框架，让预览窗里的浮出按钮
         // 与宿主侧共用同一份玻璃配方与圆角（否则宿主关掉磨砂、窗内按钮还是磨砂的）
         glass: settings.glassBlur, radius: settings.radius,
-        linkButton: settings.linkButton, imageDragPreview: settings.imageDragPreview !== false,
+        linkButton: settings.linkButton,
         blacklist: settings.blacklist || '', warmup: settings.warmup !== false,
         dark: getEffectiveDark()
       }, '*');
@@ -4456,25 +4896,6 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     }
     if (data.type === 'focus') { focusWindow(item); return; }
     if (data.type === 'escape') { escapeWindow(item); return; }
-    if (data.type === 'openImage') {
-      if (settings.imageDragPreview === false || !interactionEnabled()) return;
-      const image = normalizeImageInfo(data.image);
-      if (!image || !image.url || !allowNestedOpen(item)) return;
-      const now = performance.now();
-      if (item.lastNested && item.lastNested.url === image.url && now - item.lastNested.time < 700) return;
-      item.lastNested = { url: image.url, time: now };
-      const bounds = item.ui.frame.getBoundingClientRect();
-      const nx = Number.isFinite(data.nx) ? clamp(data.nx, 0, 1) : 0.5;
-      const ny = Number.isFinite(data.ny) ? clamp(data.ny, 0, 1) : 0.5;
-      const zoom = item.zoom || 1;
-      const v = viewport();
-      const point = {
-        x: clamp(bounds.left + nx * bounds.width * zoom, 40, Math.max(40, v.w - 40)),
-        y: clamp(bounds.top + ny * bounds.height * zoom, 40, Math.max(40, v.h - 40))
-      };
-      openWindow(image.url, image.title || '', item, point, { image: image });
-      return;
-    }
     if (data.type === 'open') {
       const url = httpUrl(data.url);
       if (!url || !allowNestedOpen(item)) return;
@@ -4558,6 +4979,12 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     close.title = '关闭面板';
     close.setAttribute('aria-label', '关闭面板');
     close.innerHTML = icon('close');
+    // Summary panels show the product mark in their header; every other panel
+    // hides it (CSS `.panel-brand` is display:none unless .summary-window).
+    const brand = el('span', 'panel-brand');
+    brand.setAttribute('aria-hidden', 'true');
+    brand.innerHTML = BRAND_ICON;
+    head.appendChild(brand);
     head.appendChild(el('h3', '', title));
     head.appendChild(close);
     const body = el('div', 'panel-body');
@@ -4567,10 +4994,10 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
   }
   /** 设置面板底部的动作区：按语义分组，每组一行等宽网格 */
   const SETTINGS_ACTIONS = [
-    { title: '主题', items: [['retheme', '重新取色']] },
     { title: '设置数据', items: [['exportSettings', '导出设置'], ['importSettings', '导入设置'], ['defaults', '恢复默认']] },
+    { title: '云端与外观', items: [['syncUpload', '上传到云端'], ['syncDownload', '从云端恢复'], ['retheme', '重新取色']] },
     { title: '窗口与会话', items: [['saveSession', '记住当前窗口'], ['restoreSession', '恢复上次窗口'], ['sessions', '会话管理']] },
-    { title: '记录', items: [['clearLayouts', '清空布局'], ['clearHistory', '清空历史']] },
+    { title: '诊断与记录', items: [['diagnostics', '站点解析诊断'], ['downloads', '下载任务中心'], ['summaries', '总结历史'], ['clearLayouts', '清空布局'], ['clearHistory', '清空历史']] },
     { title: '帮助', items: [['help', '使用说明']] }
   ];
   function actionGroupsHtml(groups) {
@@ -4584,7 +5011,13 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
   const FIELDS = [
     ['常规'],
     ['language', '界面语言', 'select', [['zh-CN', '简体中文'], ['en', 'English']]],
-    ['动画与外观'],
+    ['扩展集成'],
+    ['enabled', '在网页中启用 LinkDrag', 'checkbox'],
+    ['disabledSites', '暂停站点（逗号分隔）', 'text', null, '例如 example.com, news.site'],
+    ['contextMenu', '右键菜单「预览此链接」', 'checkbox'],
+    ['badgeCount', '工具栏图标显示窗口数', 'checkbox'],
+    ['extensionNote', '暂停站点会立即收起本站自动入口；设置/说明窗口仍可打开，便于重新启用', 'note'],
+    ['外观与主题'],
     ['unifyAnim', '统一设置所有动画', 'checkbox'],
     ['unifiedAnim', '统一动画样式', 'select', ANIM_CHOICES],
     ['animation', '打开动画', 'select', ANIM_CHOICES],
@@ -4602,20 +5035,25 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     ['glassBlur', '界面玻璃磨砂(px)', 'number'],
     ['windowOpacity', '窗口不透明度%', 'number'],
     ['radius', '统一圆角(px)', 'number'],
-    ['窗口行为'],
+    ['窗口与布局'],
     ['spawnMode', '新窗口出现位置', 'select', [['default', '固定默认位置（不跟鼠标）'], ['cursor', '跟随指针 / 手势'], ['cascade', '依次错位铺开']]],
     ['dblClick', '双击标题栏', 'select', [['center', '回到中心'], ['maximize', '最大化 / 还原'], ['none', '不做任何事']]],
+    ['maxWindows', '最大窗口数', 'number'],
     ['remember', '记忆布局', 'checkbox'],
     ['grouping', '布局记忆范围', 'select', [['site', '同域名(推荐)'], ['section', '同栏目/一级目录'], ['page', '精确页面(完整路径)']]],
+    ['snapEnabled', '边缘磁吸', 'checkbox'],
+    ['gridMenu', '排列版式菜单', 'checkbox'],
+    ['findBar', '启用预览内查找（按需唤出）', 'checkbox'],
+    ['autoFocus', '打开时自动聚焦窗口', 'checkbox'],
+    ['favicon', '标题栏显示网站图标', 'checkbox'],
     ['lockScroll', '锁定背景滚动', 'checkbox'], ['lockScrollWhenPip', '画中画时也锁滚动', 'checkbox'],
     ['pauseVideos', '暂停背景视频', 'checkbox'], ['backdropClose', '点击背景关闭', 'checkbox'],
-    ['escapeClose', 'Esc关闭', 'checkbox'], ['snapEnabled', '边缘磁吸', 'checkbox'],
+    ['escapeClose', 'Esc关闭', 'checkbox'],
     ['sessionMemory', '记住每个站点的窗口组合', 'checkbox'],
     ['sessionAuto', '刷新后自动恢复窗口', 'checkbox'],
     ['syncScroll', '多窗口同步滚动', 'checkbox'],
-    ['gridMenu', '排列版式菜单', 'checkbox'],
-    ['findBar', '启用预览内查找（按需唤出）', 'checkbox'],
-    ['pipEnabled', '画中画', 'checkbox'], ['maxWindows', '最大窗口数', 'number'],
+    ['画中画'],
+    ['pipEnabled', '启用画中画', 'checkbox'],
     ['pipSide', '画中画停靠侧', 'select', [['right', '右侧'], ['left', '左侧']]],
     ['pipStack', '画中画排列方向', 'select', [['down', '从上到下'], ['up', '从下到上']]],
     ['pipCompact', '多画中画标题小条', 'checkbox'],
@@ -4631,7 +5069,6 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     ['longPressOpen', '长按弹出', 'checkbox'], ['longPressDelay', '长按时长', 'number'],
     ['altClickOpen', 'Alt+点击', 'checkbox'], ['linkButton', '链接旁浮出按钮', 'checkbox'],
     ['hoverPeek', '悬停预览小窗', 'checkbox'], ['hoverDelay', '悬停预览延迟(ms)', 'number'],
-    ['imageDragPreview', '拖拽图片时预览高清原图', 'checkbox'],
     ['peekVideo', '小窗内视频', 'select', [
       ['block', '实时页面 · 拒绝自动播放（推荐）'],
       ['snapshot', '静音快照（绝对无声）'],
@@ -4640,32 +5077,75 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     ['peekVideoNote', '小窗无法远程静音（跨域），标题条上的喇叭按钮可一键停声', 'note'],
     ['threshold', '拖拽阈值(px)', 'number'], ['dragHold', '拖拽按住时长(ms)', 'number'],
     ['warmup', '拖拽时预热链接', 'checkbox'],
+    ['图片 OCR'],
+    ['imageOcr', '图片上显示 OCR 按钮', 'checkbox'],
+    ['ocrProvider', 'OCR 引擎', 'select', [['siliconflow', '硅基流动 AI（默认）'], ['baidu', '百度 OCR'], ['custom', '自定义接口']]],
+    ['ocrSiliconflowKey', '硅基流动 API Key', 'text'],
+    ['ocrSiliconflowModel', '硅基流动视觉模型', 'text'],
+    ['ocrBaiduKey', '百度 OCR API Key', 'text'],
+    ['ocrBaiduSecret', '百度 OCR Secret Key', 'text'],
+    ['ocrBaiduEndpoint', '百度 OCR 接口地址', 'text'],
+    ['ocrBaiduVersion', '百度 OCR 版本', 'select', [['general', '标准版（含坐标）'], ['accurate', '高精度版（含坐标）'], ['general_basic', '基础版（无坐标）']]],
+    ['ocrButtonScale', '图片 OCR 按钮大小(%)', 'number'],
+    ['ocrCompressLevel', '本地压缩强度', 'select', [['small', '小 · 640px / 350KB（最快）'], ['medium', '中 · 800px / 700KB'], ['large', '大 · 1200px / 1.2MB']]],
+    ['ocrCustomEndpoint', '自定义接口地址（…/chat/completions）', 'text'],
+    ['ocrCustomKey', '自定义接口 Key', 'text'],
+    ['ocrCustomModel', '自定义模型名', 'text'],
     ['快捷 AI'],
     ['aiQuick', '链接旁 AI 总结按钮', 'checkbox'],
     ['videoAI', '视频旁 AI 总结按钮', 'checkbox'],
+    ['videoButtonScale', '视频按钮大小（总结 / 下载，%）', 'number'],
+    ['videoDownload', '视频旁下载按钮', 'checkbox'],
     ['aiQuickWhitelist', 'AI 白名单（当前页面域名）', 'text'],
     ['aiQuickBlacklist', 'AI 黑名单（当前页面域名）', 'text'],
     ['总结窗口'],
     ['summaryDock', '贴边位置', 'select', [['right', '右侧贴边'], ['left', '左侧贴边']]],
     ['summaryOpacity', '透明度(%)', 'number'],
     ['summaryFontSize', '总结文字字号(px)', 'number'],
+    ['summaryTemplate', '总结模板', 'select', [['general', '通用总结'], ['meeting', '会议纪要'], ['study', '学习笔记'], ['timeline', '时间线'], ['qa', '问答卡片']]],
+    ['summaryLanguage', '总结语言', 'select', [['auto', '跟随原文'], ['zh', '简体中文'], ['en', 'English'], ['ja', '日本語']]],
     ['captureRate', '后台音轨捕获倍速', 'number'],
-    ['扩展集成'],
-    ['enabled', '在网页中启用 LinkDrag', 'checkbox'],
-    ['disabledSites', '暂停站点（逗号分隔）', 'text', null, '例如 example.com, news.site'],
-    ['contextMenu', '右键菜单「预览此链接」', 'checkbox'],
-    ['badgeCount', '工具栏图标显示窗口数', 'checkbox'],
-    ['extensionNote', '暂停站点会立即收起本站自动入口；设置/说明窗口仍可打开，便于重新启用', 'note'],
+    ['导出与同步'],
+    ['cloudSync', '自动同步设置到云端（不含 AI 密钥）', 'checkbox'],
+    ['exportWebhook', '总结导出 Webhook（可接飞书/Slack 自动化）', 'text', null, 'https://…'],
+    ['notionToken', 'Notion 集成 Token', 'text', null, 'secret_…'],
+    ['notionDatabaseId', 'Notion 数据库 ID', 'text', null, '32 位数据库 ID'],
+    ['readwiseToken', 'Readwise Token', 'text', null, '用于保存到 Readwise Reader'],
+    ['下载'],
+    ['downloadNameTemplate', '文件名模板', 'text', null, '{title} · {quality} · {site} · {date} · {kind}'],
+    ['saveExtrasWithVideo', '下载视频时同时保存封面和首条字幕', 'checkbox'],
+    ['audioFormat', '音轨格式', 'select', [['original', '原始音轨（推荐）'], ['mp3', '转换 MP3（浏览器需支持）']]],
+    ['downloadConcurrency', '同时下载任务数', 'number'],
+    ['downloadCenterNote', '下载开始后点顶部胶囊或按快捷键可打开任务中心', 'note'],
     ['高级'],
     ['shortcutsMap', '快捷键设置', 'text', null, '组合=动作，逗号分隔'],
-    ['autoFocus', '打开时自动聚焦窗口', 'checkbox'],
-    ['favicon', '标题栏显示网站图标', 'checkbox'],
-    ['blacklist', '黑名单', 'text'], ['forceDark', '强制暗色滤镜', 'checkbox'],
+    ['blacklist', '黑名单', 'text'],
+    ['forceDark', '强制暗色滤镜', 'checkbox'],
     ['embedFallback', '禁止嵌入的站点自动改用抓取快照', 'checkbox'],
     ['默认尺寸'],
     ['desktopWidth', '宽度', 'number'], ['desktopHeight', '高度', 'number'],
     ['offsetX', '水平偏移%', 'number'], ['offsetY', '垂直偏移%', 'number']
   ];
+  /** Only the selected OCR provider's rows stay visible. */
+  function applyOcrProviderVisibilityInPanel(panel) {
+    if (!panel) return;
+    const provider = String(settings.ocrProvider || 'siliconflow');
+    const groups = {
+      siliconflow: ['ocrSiliconflowKey', 'ocrSiliconflowModel'],
+      baidu: ['ocrBaiduKey', 'ocrBaiduSecret', 'ocrBaiduEndpoint'],
+      custom: ['ocrCustomEndpoint', 'ocrCustomKey', 'ocrCustomModel']
+    };
+    const all = new Set(Object.values(groups).flat());
+    const visible = new Set(groups[provider] || groups.siliconflow);
+    for (const key of all) {
+      const control = panel.querySelector('[data-setting="' + key + '"]');
+      const row = control && control.closest ? control.closest('.row') : null;
+      if (row) row.hidden = !visible.has(key);
+    }
+    const tools = panel.querySelector('.settings-ocr-tools');
+    if (tools) tools.hidden = provider === 'baidu';
+  }
+
   function controlHtml(name, type, options, placeholder) {
     if (type === 'select') {
       return `<select data-setting="${name}">${options.map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}</select>`;
@@ -4704,10 +5184,12 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     }
     if (settings.theme === 'auto') {
       const rep = themeReport();
-      groups.push({
-        title: '主题诊断',
-        rows: [`<div class="settings-diagnostic">当前识别：<b>${rep.label}</b>（${rep.mode}）<br>依据：${rep.reasons}<br>页面底色：${rep.base}　界面色调：${rep.tint}</div>`]
-      });
+      const diagnosticRow = `<div class="settings-diagnostic">当前识别：<b>${rep.label}</b>（${rep.mode}）<br>依据：${rep.reasons}<br>页面底色：${rep.base}　界面色调：${rep.tint}</div>`;
+      // Keep the diagnostic next to the theme controls instead of creating a
+      // separate top-level section that only appears in auto mode.
+      const appearance = groups.find(g => g.title === '外观与主题');
+      if (appearance) appearance.rows.push(diagnosticRow);
+      else groups.push({ title: '主题诊断', rows: [diagnosticRow] });
     }
     const activeProvider = AI_PROVIDERS.find(p => p.id === (aiConfig.provider || DEFAULT_AI_CONFIG.provider)) || AI_PROVIDERS[0];
     const activeKeySaved = !!String((aiConfig.apiKeys && aiConfig.apiKeys[activeProvider.id])
@@ -4732,6 +5214,18 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         </div>`
       ]
     });
+    const ocrGroup = groups.find(g => g.title === '图片 OCR');
+    if (ocrGroup) {
+      const currentModel = String(settings.ocrSiliconflowModel || 'Qwen/Qwen2.5-VL-32B-Instruct');
+      ocrGroup.rows.push(`<div class="settings-ocr-tools">
+        <div class="settings-ai-model-row">
+          <input type="text" data-ocr-model-input list="ocrModelOptions" value="${currentModel.replace(/"/g, '&quot;')}" placeholder="模型，例如 Qwen/Qwen2.5-VL-32B-Instruct" autocomplete="off" spellcheck="false">
+          <datalist id="ocrModelOptions"></datalist>
+          <button type="button" class="text-button" data-action="ocrListModels">拉取模型</button>
+        </div>
+        <div class="settings-ai-inline"><span class="settings-ai-model-status" data-ocr-status></span><button type="button" class="text-button" data-action="ocrTest">测试连接</button></div>
+      </div>`);
+    }
     groups.push({ title: '操作与维护', rows: [actionGroupsHtml(SETTINGS_ACTIONS)] });
     let active = Number.isInteger(item.settingsGroup) ? item.settingsGroup : 0;
     if (active < 0 || active >= groups.length) active = 0;
@@ -4751,6 +5245,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       if (input.type === 'checkbox') input.checked = !!v;
       else input.value = String(v);
     });
+    applyOcrProviderVisibilityInPanel(body);
     body.querySelectorAll('[data-domain-row]').forEach(row => {
       const name = row.dataset.domainRow;
       const list = row.querySelector('[data-domain-list]');
@@ -4960,12 +5455,26 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       }
     } catch (e) { /* ignore */ }
   }
+  function cloudSyncSettings() {
+    if (!settings.cloudSync || !EXT || !EXT.storage || !EXT.storage.sync) return;
+    try {
+      const payload = Object.assign({}, settings);
+      delete payload.aiConfig;
+      delete payload.notionToken;
+      delete payload.notionDatabaseId;
+      delete payload.readwiseToken;
+      delete payload.exportWebhook;
+      EXT.storage.sync.set({ [STORE + '_SYNC']: payload }, () => { try { void EXT.runtime.lastError; } catch (e) { /* ignore */ } });
+    } catch (e) { /* ignore */ }
+  }
+
   function updateSetting(item, name, value) {
     if (!(name in DEFAULTS)) return;
     if (settings[name] === value) return;
     settings[name] = value;
     normalizeSettings();
     writeStore(SETTINGS_KEY, settings);
+    try { if (settings.cloudSync) cloudSyncSettings(); } catch (e) { /* ignore */ }
     if (name === 'syncScroll') {
       // 同 toggleSyncScroll：不在开关时广播比例（宿主页锁定滚动时会把窗口拍回顶部）
     }
@@ -5017,7 +5526,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     }
     // 需要下发给子框架的字段：触发参数 + 材质参数（玻璃磨砂 / 统一圆角）
     const bridgeKeys = ['threshold', 'longPressOpen', 'altClickOpen', 'longPressDelay',
-      'dragHold', 'linkButton', 'glassBlur', 'radius', 'blurAmount', 'imageDragPreview'];
+      'dragHold', 'linkButton', 'glassBlur', 'radius', 'blurAmount'];
     applySettings(bridgeKeys.indexOf(name) >= 0);
     if (name === 'videoAI' && typeof hideVideoAI === 'function') hideVideoAI();
     if ((name === 'summaryDock' || name === 'summaryOpacity') && typeof applySummaryWindow === 'function') {
@@ -5027,7 +5536,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         }
       }
     }
-    if (((name === 'linkButton' && !settings.linkButton) || name === 'aiQuick' || name === 'videoAI' || name === 'aiQuickWhitelist' || name === 'aiQuickBlacklist') && launcher) launcher.hide();
+    if (((name === 'linkButton' && !settings.linkButton) || name === 'aiQuick' || name === 'videoAI' || name === 'videoDownload' || name === 'aiQuickWhitelist' || name === 'aiQuickBlacklist') && launcher) launcher.hide();
     // 主题相关选项会改变面板里的可选项与诊断行，重绘一次
     if (themeKeys.indexOf(name) >= 0 && item && !item.closed && !item.ui.panel.hidden && item.panelMode === 'settings') {
       renderSettings(item);
@@ -5185,22 +5694,88 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     renderTitle(item);
     showHelpIn(item);
   }
+  /**
+   * Close the full-screen settings window.
+   *
+   * The X used to depend on the delegated `data-action` click handler of the
+   * window; with the bare full-screen shell that path could be skipped, so the
+   * X looked dead and the window stayed until the page was refreshed.  This
+   * closes directly, removes the DOM synchronously and keeps the delegated
+   * path as a fallback.
+   */
+  function closeStandaloneSettings(item) {
+    if (!item || item.closed) return;
+    try { commitNumbers(item); } catch (e) { /* ignore */ }
+    item.summaryCloseRequested = true;
+    try { closeWindow(item, true); } catch (e) {
+      try { item.ui.win.remove(); } catch (e2) { /* ignore */ }
+      item.closed = true;
+    }
+  }
+
+  /** Visible close controls for the full-screen settings page. */
+  function installSettingsCloseControls(item) {
+    if (!item || !item.ui || !item.ui.panel) return;
+    const panel = item.ui.panel;
+    const close = () => closeStandaloneSettings(item);
+    const headClose = panel.querySelector('.panel-close');
+    if (headClose && !headClose.dataset.ldpDirectClose) {
+      headClose.dataset.ldpDirectClose = '1';
+      // Capture phase: the click is handled here even if a later delegated
+      // handler decides to stop propagation.
+      headClose.addEventListener('click', event => {
+        event.preventDefault();
+        event.stopPropagation();
+        close();
+      }, true);
+    }
+    if (!panel.querySelector('.settings-close-bar')) {
+      const bar = el('div', 'settings-close-bar');
+      bar.appendChild(el('span', 'settings-close-hint', '设置只保存在本机，修改即时生效。'));
+      const button = el('button', 'settings-close-btn', '关闭设置');
+      button.type = 'button';
+      button.addEventListener('click', event => {
+        event.preventDefault();
+        event.stopPropagation();
+        close();
+      });
+      bar.appendChild(button);
+      panel.appendChild(bar);
+    }
+    if (!item._settingsEscHandler) {
+      item._settingsEscHandler = event => {
+        if (!item.closed && (event.key === 'Escape' || event.key === 'Esc')) {
+          event.preventDefault();
+          event.stopPropagation();
+          close();
+        }
+      };
+      document.addEventListener('keydown', item._settingsEscHandler, true);
+    }
+  }
+
   function openSettingsStandalone() {
     const v = viewport();
     const item = openWindow('', '设置', null, { x: v.w / 2, y: v.h / 2 }, { bare: true });
     if (!item) return;
-    item.ui.win.style.visibility = 'hidden';
     item.title = 'LinkDrag 设置';
     item.settingsStandalone = true;
     item.pinned = true;
     item.ui.win.classList.add('settings-standalone');
     item.ui.win.classList.add('pinned');
-    item.rect = { x: 0, y: 0, w: v.w, h: v.h };
+    // A docked sheet: wide enough for the settings columns, but it never takes
+    // the whole page.  The CSS !important rules above own the final geometry;
+    // the rect is only the logical size used by the layout helpers.
+    item.rect = { x: Math.max(0, v.w - Math.min(720, Math.round(v.w * 0.92))), y: Math.round(v.h * 0.03), w: Math.min(720, Math.round(v.w * 0.92)), h: Math.round(v.h * 0.94) };
     item.lastRect = null;
     renderGeometry(item, true);
+    // The window must be interactive from the first frame; waiting for rAF to
+    // clear a hidden state left it invisible/unreachable in some tabs.
+    item.ui.win.style.setProperty('visibility', 'visible', 'important');
+    item.ui.win.style.setProperty('pointer-events', 'auto', 'important');
     renderTitle(item);
     openPanel(item, 'settings');
-    requestAnimationFrame(() => { if (!item.closed && item.ui && item.ui.win) item.ui.win.style.visibility = ''; });
+    installSettingsCloseControls(item);
     item.ui.win.addEventListener('wheel', event => event.stopPropagation(), { capture: true, passive: true });
     // 设置页自身消费滚轮，避免滚到边缘后把事件传给背后的页面。
     item.ui.panel.addEventListener('wheel', event => event.stopPropagation(), { passive: true });
@@ -5239,7 +5814,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         '不想要这个色调就取消勾选「窗口色调跟随网页」，界面立刻回到恒定中性灰（v18 的绝对不偏色）',
         '「取色依据」与色调跟随相互独立：前者决定「判断明暗时听谁的」，后者决定「窗口沾不沾页面的色」',
         '强调色不参与色调跟随的采集（旧版会取 <meta theme-color>、主按钮底色、链接默认色，实际常常把整窗染成纯蓝）',
-        '设置面板底部的「主题诊断」会直接写出当前识别结果、依据、页面底色与色调取值，取色不对时先看它'
+        '设置 →「外观与主题」底部的主题诊断会直接写出当前识别结果、依据、页面底色与色调取值，取色不对时先看它'
       ]],
       ['界面质感与外观', [
         'v19 起为极简风：细描边 + 投影 + 一层可调轻磨砂，无棱线 / 无透镜 / 无指针高光 / 无边缘折射（v17–v18 的液态玻璃三件套已按用户要求整体下线）',
@@ -5264,14 +5839,11 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         '回车下一个 / Shift+回车上一个；可勾选「Aa」区分大小写、「词」全词匹配；同一段文字里的多处匹配会全部高亮',
         '仅对同源页面有效；跨域页面可以用「新标签页」打开后再查找'
       ]],
-      ['图片拖拽高清预览（v21 新增）', [
-        '按住图片直接拖动，不再打开缩略网页，而是浮出一个高清图片窗口：直接把图片原文件按原始分辨率加载出来',
-        '自动挑选最高清地址：优先 <a> 链接指向的原图、data-full / data-original / data-large 等原图属性、srcset 中最大的候选，最后才回退到当前缩略图；同一张图加载失败会按候选顺序自动换下一个',
-        '窗口内双击图片在「适应窗口 / 1:1 原始像素」之间切换；Ctrl/⌘ + 滚轮以指针为中心缩放（10%–800%）；放大后可拖动平移，触控板也可滚动',
-        '工具条的放大 / 缩小 / 重置按钮同样可用；「新标签页」打开当前实际加载的图片地址，「复制网址」复制图片地址',
-        '图片预览计入窗口数、画中画、版式排列、布局记忆与会话恢复；退出后刷新页面也能恢复同一张图',
-        '图片本身被热链保护或需要登录时会加载失败，提示条会给出「在新标签页打开」，可在原站登录后查看；不支持拖拽 CSS 背景图（浏览器不会为背景图派发 dragstart）',
-        '也可以直接在图片上右键，选择「用 LinkDrag 查看高清图片」；不想要拖拽行为可在设置 →「触发方式」取消勾选「拖拽图片时预览高清原图」'
+      ['图片拖拽已下线（v5.3.37）', [
+        '拖拽只对**链接**生效：按住链接拖动会浮出网页预览',
+        '在图片上拖动会交还给浏览器/网站本身的行为，不再弹出图片窗口',
+        '仍想查看图片原图时：右键图片选择「用 LinkDrag 查看高清图片」，或用相机/放大入口打开图片窗口',
+        '这样图片可以正常拖到别的应用（设计软件、聊天工具），不会再被本站手势拦截'
       ]],
       ['悬停迷你预览（v20 新增，v20.2 补上声音治理）', [
         '鼠标在链接上停留超过阈值（默认 600ms，设置 →「触发方式」里可调 200–2000ms）会弹出一个比画中画略小的迷你小窗',
@@ -5430,6 +6002,60 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         writeStore(AI_CONFIG_KEY, aiConfig);
         toast(item, 'AI 接口设置已保存');
         renderSettings(item);
+        break;
+      }
+      case 'ocrListModels': {
+        const panel = item.ui.panel;
+        const status = panel.querySelector('[data-ocr-status]');
+        const input = panel.querySelector('[data-ocr-model-input]');
+        const list = panel.querySelector('#ocrModelOptions');
+        const key = String(settings.ocrSiliconflowKey || '').trim();
+        if (!key) { toast(item, '请先填写硅基流动 API Key'); break; }
+        if (status) status.textContent = '正在拉取模型…';
+        try {
+          EXT.runtime.sendMessage({
+            namespace: 'LPS_EXT',
+            type: 'ldp:listModels',
+            endpoint: 'https://api.siliconflow.cn/v1/chat/completions',
+            apiKey: key
+          }, res => {
+            try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+            if (!res || !res.ok) {
+              if (status) status.textContent = '拉取失败：' + String((res && (res.detail || res.reason)) || '后台没有响应');
+              return;
+            }
+            const models = Array.isArray(res.models) ? res.models : [];
+            if (!models.length) { if (status) status.textContent = '接口没有返回模型列表'; return; }
+            if (list) {
+              list.innerHTML = '';
+              for (const name of models.slice(0, 400)) {
+                const option = document.createElement('option');
+                option.value = name;
+                list.appendChild(option);
+              }
+            }
+            // The single text box is both the model field and the search box:
+            // the datalist filters as the user types.
+            if (input && !input.value) input.value = String(settings.ocrSiliconflowModel || models[0]);
+            if (status) status.textContent = '已拉取 ' + models.length + ' 个模型，直接在输入框里输入即过滤';
+          });
+        } catch (e) { if (status) status.textContent = '拉取失败：' + String((e && e.message) || e); }
+        break;
+      }
+      case 'ocrTest': {
+        const panel = item.ui.panel;
+        const status = panel.querySelector('[data-ocr-status]');
+        if (status) status.textContent = '正在测试连接…';
+        try {
+          EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:testOCR', config: ocrConfig() }, res => {
+            try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+            const text = res && res.ok
+              ? '连接成功' + (Number.isFinite(Number(res.elapsed)) ? ' · ' + Number(res.elapsed).toFixed(1) + ' 秒' : '')
+              : '连接失败：' + String((res && (res.detail || res.reason)) || '后台没有响应');
+            if (status) status.textContent = text;
+            toast(item, text);
+          });
+        } catch (e) { if (status) status.textContent = '测试失败：' + String((e && e.message) || e); }
         break;
       }
       case 'listModels': {
@@ -5705,6 +6331,43 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         if (!item.ui.panel.hidden && item.panelMode === 'help') closePanel(item, false);
         else openPanel(item, 'help');
         break;
+      case 'diagnostics':
+        openSiteDiagnostics();
+        break;
+      case 'downloads':
+        openDownloadCenter();
+        break;
+      case 'summaries':
+        openSummaryLibrary();
+        break;
+      case 'syncUpload': {
+        if (!EXT || !EXT.storage || !EXT.storage.sync) { toastStandalone('当前环境不支持云端同步'); break; }
+        const payload = Object.assign({}, settings, { cloudSync: true });
+        EXT.storage.sync.set({ [STORE + '_SYNC']: payload }, () => {
+          const error = EXT.runtime.lastError;
+          toastStandalone(error ? '上传失败：' + error.message : '设置已上传到云端（不含 AI 密钥）');
+        });
+        break;
+      }
+      case 'syncDownload': {
+        if (!EXT || !EXT.storage || !EXT.storage.sync) { toastStandalone('当前环境不支持云端同步'); break; }
+        EXT.storage.sync.get(STORE + '_SYNC', result => {
+          const remote = result && result[STORE + '_SYNC'];
+          if (!remote || typeof remote !== 'object') { toastStandalone('云端还没有设置备份'); return; }
+          for (const key of Object.keys(remote)) {
+            if (key in DEFAULTS) settings[key] = remote[key];
+          }
+          normalizeSettings();
+          writeStore(SETTINGS_KEY, settings);
+          applySettings(true);
+          if (item && !item.closed && item.panelMode === 'settings') renderSettings(item);
+          toastStandalone('已从云端恢复设置');
+        });
+        break;
+      }
+      case 'backToLibrary':
+        openSummaryLibrary();
+        break;
       case 'hideHelp':
       case 'closePanel':
         closePanel(item, action === 'closePanel');
@@ -5819,7 +6482,13 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
 
   /* ---- 快捷键 -------------------------------------------------------------------- */
   function topWindow() { return windows[windows.length - 1] || null; }
-  function refreshShortcuts() { shortcutsMap = parseShortcuts(settings.shortcutsMap); }
+  function refreshShortcuts() {
+    const map = parseShortcuts(settings.shortcutsMap);
+    // New actions are always reachable even for users with an older saved map.
+    const defaults = { 'alt+shift+k': 'palette', 'alt+shift+a': 'summary', 'alt+shift+x': 'selection', 'alt+shift+d': 'download', 'alt+shift+g': 'diagnostics', 'alt+shift+j': 'downloads' };
+    for (const combo of Object.keys(defaults)) if (!map[combo]) map[combo] = defaults[combo];
+    shortcutsMap = map;
+  }
   function runShortcut(action) {
     if (!action) return false;
     const it = topWindow();
@@ -5862,7 +6531,74 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       return true;
     }
     if (action === 'grand') { applyGridPreset('grid'); return true; }
+    if (action === 'summary') { openPageSummary(); return true; }
+    if (action === 'selection') { return !!summarizeSelection(); }
+    if (action === 'download') {
+      Promise.resolve(openDownloadDialog(null, 'video')).catch(error => {
+        try { toastStandalone('下载面板打开失败：' + String((error && error.message) || error)); } catch (e) { /* ignore */ }
+      });
+      return true;
+    }
+    if (action === 'palette') { return openCommandPalette(); }
+    if (action === 'diagnostics') { openSiteDiagnostics(); return true; }
+    if (action === 'downloads') { openDownloadCenter(); return true; }
+  if (action === 'fullshot') {
+    Promise.resolve(captureFullPageScreenshot()).catch(error => {
+      try { toastStandalone('整页截图失败：' + String((error && error.message) || error)); } catch (e) { /* ignore */ }
+    });
+    return true;
+  }
     return false;
+  }
+
+  let toolsPanelRequested = false;
+  let toolsPanelAction = '';
+  function ensureToolsPanel(action) {
+    toolsPanelAction = action || toolsPanelAction;
+    try {
+      window.__LPS_TP_DEPS__ = {
+        getShell: () => shell,
+        ensureShell, el, openWindow, panelFrame, T, toastStandalone,
+        requestSiteDescriptor,
+        getSiteHookRequested: () => siteHookRequested,
+        getDiagnosticStats: () => siteDiagnosticStats,
+        openPageSummary, summarizeSelection, openPageOrMediaSummary,
+        openDownloadDialog, openDownloadCenter, openSummaryLibrary,
+        openSettingsStandalone, openHelpStandalone, captureFullPageScreenshot
+      };
+    } catch (e) { /* ignore */ }
+    if (toolsPanelRequested) return;
+    toolsPanelRequested = true;
+    try {
+      EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:inject-tools-panel' }, () => {
+        try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+        setTimeout(() => {
+          toolsPanelRequested = false;
+          const actionName = toolsPanelAction;
+          toolsPanelAction = '';
+          if (window.__LPS_TP__) {
+            if (actionName === 'diagnostics') window.__LPS_TP__.openSiteDiagnostics();
+            else window.__LPS_TP__.openCommandPalette();
+          } else {
+            toastStandalone('工具面板加载失败，请刷新页面重试');
+          }
+        }, 90);
+      });
+    } catch (e) {
+      toolsPanelRequested = false;
+    }
+  }
+
+  function openSiteDiagnostics() {
+    if (window.__LPS_TP__) return window.__LPS_TP__.openSiteDiagnostics();
+    ensureToolsPanel('diagnostics');
+    return { id: 'site-diagnostics', closed: false };
+  }
+
+  function openCommandPalette() {
+    if (window.__LPS_TP__) return window.__LPS_TP__.openCommandPalette();
+    ensureToolsPanel('palette');
+    return true;
   }
 
   /* ==================================================================================
@@ -6516,7 +7252,29 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     catch (e) { try { target.scrollIntoView(); } catch (e2) { /* ignore */ } }
     return true;
   }
+  /** Read just the article body: the reader-mode density extractor on a
+   *  cloned DOM, so navigation, recommendations and comment threads do not
+   *  pollute the summary. */
+  function extractReadablePageText() {
+    try {
+      const root = readerExtract(document.body) || document.querySelector('article,main') || document.body;
+      if (!root) return '';
+      const clone = root.cloneNode(true);
+      try { readerPurify(clone, true); } catch (e) { /* keep the clone */ }
+      let text = String(clone.textContent || '').replace(/\s+/g, ' ').trim();
+      if (text.length < 200) {
+        const fallback = document.querySelector('article,main,[role="article"]');
+        if (fallback) text = String(fallback.innerText || fallback.textContent || '').replace(/\s+/g, ' ').trim();
+      }
+      return text.slice(0, 30000);
+    } catch (e) {
+      try { return String(document.body.innerText || document.body.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 30000); }
+      catch (e2) { return ''; }
+    }
+  }
+
   function aiPageText(item, callback) {
+    if (item && item.selectionText) { callback(String(item.selectionText).slice(0, 30000)); return; }
     if (item.isReaderMode && item.readerSource) { callback(readerPlainText(item)); return; }
     const pageUrl = currentPageUrl(item) || item.originalUrl;
     if (!pageUrl) { callback(''); return; }
@@ -6527,13 +7285,22 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       const target = new URL(pageUrl, location.href);
       const here = new URL(location.href);
       if (target.origin === here.origin && target.pathname === here.pathname && target.search === here.search && document.body) {
-        const currentText = String(document.body.innerText || document.body.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 20000);
+        const currentText = extractReadablePageText();
         if (currentText.length >= 30) { callback(currentText); return; }
       }
     } catch (e) { /* fall back to fetch */ }
     const buildPlain = (html) => {
       try {
         const raw = new window.DOMParser().parseFromString(String(html || ''), 'text/html');
+        try {
+          const best = readerExtract(raw.body || raw.documentElement);
+          if (best) {
+            const clone = best.cloneNode(true);
+            readerPurify(clone, true);
+            const bodyText = String(clone.textContent || '').replace(/\s+/g, ' ').trim();
+            if (bodyText.length >= 200) return bodyText.slice(0, 20000);
+          }
+        } catch (e) { /* fall through to the basic strip */ }
         try {
           raw.querySelectorAll('script,style,noscript,iframe,svg,nav,aside,footer,header,form').forEach(node => node.remove());
         } catch (e) { /* ignore */ }
@@ -6633,168 +7400,31 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     closeAIDropdowns();
   }, true);
   function markdownToHtml(source) {
-    const esc = value => String(value == null ? '' : value)
-      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-    const safeHref = href => {
-      const value = String(href || '').trim();
-      return /^(https?:\/\/|mailto:)/i.test(value) ? esc(value) : '';
-    };
-    const inline = text => {
-      let value = esc(text);
-      value = value.replace(/`([^`]+)`/g, (_, code) => '<code>' + code + '</code>');
-      // Images must be handled before links, otherwise `![alt](src)` becomes a
-      // broken nested anchor.  Only http(s)/data-image sources are accepted.
-      value = value.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;([^&]*)&quot;)?\)/g, (match, alt, src, title) => {
-        const href = safeHref(src) || (/^data:image\//i.test(src) ? esc(src) : '');
-        if (!href) return esc(alt || '');
-        return '<img src="' + href + '" alt="' + alt + '"' + (title ? ' title="' + title + '"' : '') + ' loading="lazy" decoding="async">';
-      });
-      value = value.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|mailto:[^\s)]+)\)/g, (_, label, href) =>
-        '<a href="' + href + '" target="_blank" rel="noopener noreferrer">' + label + '</a>');
-      value = value.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-      value = value.replace(/__([^_]+)__/g, '<strong>$1</strong>');
-      value = value.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
-      value = value.replace(/~~([^~]+)~~/g, '<del>$1</del>');
-      return value;
-    };
-    const lines = String(source || '').replace(/\r\n?/g, '\n').split('\n');
-    const html = [];
-    let paragraph = [];
-    let list = '';
-    let code = null;
-    let codeLang = '';
-    const flushParagraph = () => {
-      if (!paragraph.length) return;
-      html.push('<p>' + paragraph.map(inline).join('<br>') + '</p>');
-      paragraph = [];
-    };
-    const closeList = () => {
-      if (!list) return;
-      html.push('</' + list + '>');
-      list = '';
-    };
-    const closeCode = () => {
-      if (code === null) return;
-      html.push('<pre><code' + (codeLang ? ' class="language-' + esc(codeLang) + '"' : '') + '>' + esc(code.join('\n')) + '</code></pre>');
-      code = null;
-      codeLang = '';
-    };
-    const splitRow = line => String(line || '')
-      .trim()
-      .replace(/^\|/, '').replace(/\|$/, '')
-      .split('|')
-      .map(cell => cell.trim());
-    const alignOf = line => splitRow(line).map(cell => {
-      const left = /^:/.test(cell);
-      const right = /:$/.test(cell);
-      if (left && right) return 'center';
-      if (right) return 'right';
-      if (left) return 'left';
-      return '';
-    });
-    const isTableDivider = line => /\|/.test(String(line || ''))
-      && splitRow(line).every(cell => /^:?-{2,}:?$/.test(cell));
-    const renderTable = (headerLine, dividerLine, bodyLines) => {
-      const aligns = alignOf(dividerLine);
-      const head = splitRow(headerLine);
-      const alignAttr = index => {
-        const value = aligns[index] || '';
-        return value ? ' style="text-align:' + value + '"' : '';
-      };
-      const parts = ['<div class="md-table-wrap"><table><thead><tr>'];
-      head.forEach((cell, index) => { parts.push('<th' + alignAttr(index) + '>' + inline(cell) + '</th>'); });
-      parts.push('</tr></thead><tbody>');
-      for (const row of bodyLines) {
-        const cells = splitRow(row);
-        parts.push('<tr>');
-        for (let index = 0; index < head.length; index += 1) {
-          parts.push('<td' + alignAttr(index) + '>' + inline(cells[index] || '') + '</td>');
-        }
-        parts.push('</tr>');
-      }
-      parts.push('</tbody></table></div>');
-      html.push(parts.join(''));
-    };
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i];
-      if (code !== null) {
-        if (/^\s*```/.test(line)) closeCode();
-        else code.push(line);
-        continue;
-      }
-      const fence = line.match(/^\s*```([\w-]*)\s*$/);
-      if (fence) {
-        flushParagraph();
-        closeList();
-        code = [];
-        codeLang = fence[1] || '';
-        continue;
-      }
-      // GitHub-style table: header row, `|---|:--:|` divider, then body rows.
-      if (/\|/.test(line) && i + 1 < lines.length && isTableDivider(lines[i + 1])) {
-        flushParagraph();
-        closeList();
-        const body = [];
-        let cursor = i + 2;
-        while (cursor < lines.length && /\|/.test(lines[cursor]) && lines[cursor].trim()) {
-          body.push(lines[cursor]);
-          cursor += 1;
-        }
-        renderTable(line, lines[i + 1], body);
-        i = cursor - 1;
-        continue;
-      }
-      if (!line.trim()) { flushParagraph(); closeList(); continue; }
-      const heading = line.match(/^(#{1,6})\s+(.+)$/);
-      if (heading) {
-        flushParagraph();
-        closeList();
-        html.push('<h' + heading[1].length + '>' + inline(heading[2]) + '</h' + heading[1].length + '>');
-        continue;
-      }
-      if (/^\s*(?:---+|\*\*\*+)\s*$/.test(line)) {
-        flushParagraph();
-        closeList();
-        html.push('<hr>');
-        continue;
-      }
-      const task = line.match(/^\s*[-*+]\s+\[( |x|X)\]\s+(.+)$/);
-      if (task) {
-        flushParagraph();
-        if (list !== 'ul') { closeList(); html.push('<ul class="md-tasks">'); list = 'ul'; }
-        const checked = task[1].toLowerCase() === 'x';
-        html.push('<li class="md-task' + (checked ? ' md-task-done' : '') + '">'
-          + '<input type="checkbox" disabled' + (checked ? ' checked' : '') + '> ' + inline(task[2]) + '</li>');
-        continue;
-      }
-      const bullet = line.match(/^\s*[-*+]\s+(.+)$/);
-      if (bullet) {
-        flushParagraph();
-        if (list !== 'ul') { closeList(); html.push('<ul>'); list = 'ul'; }
-        html.push('<li>' + inline(bullet[1]) + '</li>');
-        continue;
-      }
-      const ordered = line.match(/^\s*\d+[.)]\s+(.+)$/);
-      if (ordered) {
-        flushParagraph();
-        if (list !== 'ol') { closeList(); html.push('<ol>'); list = 'ol'; }
-        html.push('<li>' + inline(ordered[1]) + '</li>');
-        continue;
-      }
-      const quote = line.match(/^\s*>\s?(.*)$/);
-      if (quote) {
-        flushParagraph();
-        closeList();
-        html.push('<blockquote>' + inline(quote[1]) + '</blockquote>');
-        continue;
-      }
-      paragraph.push(line);
-    }
-    flushParagraph();
-    closeList();
-    closeCode();
-    return html.join('');
+    try {
+      if (typeof window !== 'undefined' && typeof window.__LPS_MARKDOWN__ === 'function') return window.__LPS_MARKDOWN__(source);
+    } catch (e) { /* fall through to a safe plain-text renderer */ }
+    const value = String(source == null ? '' : source);
+    return '<p>' + value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>') + '</p>';
   }
+
+  /**
+   * Models sometimes emit placeholder timestamps such as "Infinity None" when
+   * the transcript duration is unknown.  Keep the raw answer for export but
+   * sanitize the rendered Markdown so the UI never shows those tokens.
+   */
+  function sanitizeSummaryAnswerText(value) {
+    return String(value == null ? '' : value)
+      .replace(/\b(?:Infinity|NaN)\s*(?::|：)\s*(?:NaN|None|Infinity)\b/gi, '00:00')
+      .replace(/\bInfinity\s+(?:None|NaN)\b/gi, '00:00')
+      .replace(/\b(?:Infinity|NaN)\s*(?:秒|seconds?)/gi, '00:00')
+      .replace(/\[\s*(?:Infinity|NaN|None)\s*\]/g, '[00:00]')
+      .replace(/【\s*(?:Infinity|NaN|None)\s*】/g, '【00:00】');
+  }
+
+  function renderSummaryMarkdown(value) {
+    return markdownToHtml(sanitizeSummaryAnswerText(value));
+  }
+
   function savedAIKey(providerId) {
     const id = providerId || aiConfig.provider || DEFAULT_AI_CONFIG.provider;
     return String((aiConfig.apiKeys && aiConfig.apiKeys[id])
@@ -6819,6 +7449,112 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     const cfg = aiProviderConfig(providerId);
     return Array.from(new Set([cfg.model].concat((aiConfig.models && aiConfig.models[cfg.id]) || []).filter(Boolean)));
   }
+  const SUMMARY_TEMPLATE_PROMPTS = (window.__LPS_PROMPTS__ && window.__LPS_PROMPTS__.templates) || {};
+  function summaryStylePrompt() {
+    try {
+      if (window.__LPS_PROMPTS__ && typeof window.__LPS_PROMPTS__.style === 'function') {
+        return window.__LPS_PROMPTS__.style(settings);
+      }
+    } catch (e) { /* ignore */ }
+    return '';
+  }
+
+  function aiMessageRequest(request) {
+    return new Promise(resolve => {
+      if (!EXT || !EXT.runtime || !EXT.runtime.sendMessage) { resolve(null); return; }
+      try {
+        EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:ai', request }, response => {
+          try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+          resolve(response || null);
+        });
+      } catch (e) { resolve(null); }
+    });
+  }
+
+  function splitLongText(text, maxChars) {
+    const paragraphs = String(text || '').split(/\n{2,}/);
+    const chunks = [];
+    let current = '';
+    for (const paragraph of paragraphs) {
+      if (paragraph.length > maxChars) {
+        if (current) { chunks.push(current); current = ''; }
+        for (let index = 0; index < paragraph.length; index += maxChars) chunks.push(paragraph.slice(index, index + maxChars));
+        continue;
+      }
+      if ((current + '\n\n' + paragraph).length > maxChars && current) {
+        chunks.push(current);
+        current = paragraph;
+      } else {
+        current += (current ? '\n\n' : '') + paragraph;
+      }
+    }
+    if (current) chunks.push(current);
+    return chunks.filter(Boolean).slice(0, 12);
+  }
+
+  function renderTextSummaryResult(item, answer, extraMeta) {
+    const out = item.ui.textAIOut;
+    if (!out) return;
+    item.aiAnswer = String(answer || '');
+    out.innerHTML = renderSummaryMarkdown(item.aiAnswer);
+    out.classList.add('markdown');
+    out.classList.remove('streaming');
+    out.dataset.tone = 'good';
+    ensureTextSummaryHeadings(item, out);
+    try { decorateArticleCitations(item, out); } catch (e) { /* ignore */ }
+    if (typeof decorateSummaryTimestamps === 'function') decorateSummaryTimestamps(item, out);
+    if (typeof refreshSummaryToc === 'function') refreshSummaryToc(item);
+    if (typeof hideStreamDots === 'function') hideStreamDots(item);
+    if (item.ui.textAIStatus) item.ui.textAIStatus.textContent = '已加载完成' + (extraMeta ? ' · ' + extraMeta : '');
+    if (item.ui.textAIMeta) item.ui.textAIMeta.textContent = '已加载完成 · 网页正文' + (extraMeta ? ' · ' + extraMeta : '');
+    try { saveSummaryHistory(item); } catch (e) { /* ignore */ }
+  }
+
+  async function summarizeLongDocument(item, text, out, meta, status) {
+    const chunks = splitLongText(text, 6000);
+    if (chunks.length < 2) return false;
+    const vendorId = item.aiVendor || aiConfig.provider || DEFAULT_AI_CONFIG.provider;
+    const vendorCfg = aiProviderConfig(vendorId);
+    const base = {
+      action: 'summary',
+      title: String(item.title || item.fallbackTitle || ''),
+      url: currentPageUrl(item) || item.originalUrl || item.url || '',
+      provider: vendorId,
+      endpoint: vendorCfg.endpoint,
+      model: item.aiSelectedModel || vendorCfg.model
+    };
+    const partials = [];
+    for (let index = 0; index < chunks.length; index += 1) {
+      if (item.closed || !item.aiBusy) return false;
+      const percent = Math.round(10 + (index / chunks.length) * 55);
+      if (status) status.textContent = '长文分节总结 · 第 ' + (index + 1) + '/' + chunks.length + ' 部分…';
+      if (meta) meta.textContent = '长文分节总结 · 第 ' + (index + 1) + '/' + chunks.length + ' 部分';
+      if (typeof updateSummaryLoading === 'function') updateSummaryLoading(item, percent, '长文分节总结 ' + (index + 1) + '/' + chunks.length + '…');
+      const response = await aiMessageRequest(Object.assign({}, base, {
+        text: chunks[index],
+        summaryPrompt: '这是长文第 ' + (index + 1) + '/' + chunks.length + ' 部分的正文。请只提炼这部分的关键事实、数字、观点和结论，使用 Markdown 要点，不要写开场白，不要合并其他部分。'
+      }));
+      if (!response || !response.ok || !response.text) {
+        if (status) status.textContent = '分节总结失败，改用普通总结…';
+        return false;
+      }
+      partials.push('### 第 ' + (index + 1) + ' 部分\n' + String(response.text).trim());
+    }
+    if (status) status.textContent = '正在合并长文总结…';
+    if (meta) meta.textContent = '正在合并长文总结…';
+    if (typeof updateSummaryLoading === 'function') updateSummaryLoading(item, 78, '正在合并长文总结…');
+    const merged = partials.join('\n\n');
+    const finalResponse = await aiMessageRequest(Object.assign({}, base, {
+      text: merged,
+      summaryPrompt: '下面是同一篇长文各部分的摘要。请合并成一份连贯的总结，去除重复，保留关键事实和结论，使用 Markdown 的 ## 二级标题分节。' + summaryStylePrompt()
+    }));
+    if (!finalResponse || !finalResponse.ok || !finalResponse.text) return false;
+    renderTextSummaryResult(item, finalResponse.text, '长文分 ' + chunks.length + ' 段总结');
+    if (typeof revealSummaryWindow === 'function') setTimeout(() => revealSummaryWindow(item), 120);
+    item.aiBusy = false;
+    return true;
+  }
+
   function runAIAction(item, action, question, out, meta, status) {
     if (!out || item.aiBusy) return;
     const ask = String(question || '').trim();
@@ -6850,6 +7586,17 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       }
       out.textContent = '正在请求 AI 接口…';
       if (status) status.textContent = '正文已读取，正在流式生成总结…';
+      if (action === 'summary' && !item.longDocFallback && !item.selectionText && item.textAIState && text.length > 16000) {
+        summarizeLongDocument(item, text, out, meta, status).then(done => {
+          if (!done) {
+            item.longDocFallback = true;
+            item.aiBusy = false;
+            // Fall through to the normal streaming request with a bounded text.
+            if (typeof runAIAction === 'function') runAIAction(item, action, question, out, meta, status);
+          }
+        });
+        return;
+      }
       const vendorId = item.aiVendor || aiConfig.provider || DEFAULT_AI_CONFIG.provider;
       const vendorCfg = aiProviderConfig(vendorId);
       const request = {
@@ -6862,7 +7609,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         endpoint: vendorCfg.endpoint,
         model: item.aiSelectedModel || vendorCfg.model,
         summaryPrompt: action === 'summary'
-          ? String((item.ui.panel.querySelector('.ai-summary-prompt') || {}).value || item.aiSummaryPrompt || '').trim()
+          ? ((custom => (custom ? custom + '\n\n' : '') + '请务必使用 Markdown 的 ## 二级标题把总结分成 3–6 个部分；每个部分用要点展开，标题要能概括该部分内容。' + summaryStylePrompt())(String((item.ui.panel.querySelector('.ai-summary-prompt') || {}).value || item.aiSummaryPrompt || '').trim()))
           : ''
       };
       const started = Date.now();
@@ -6893,11 +7640,16 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         if (msg.type === 'delta') {
           if (!item.aiAnswer) out.textContent = '';
           item.aiAnswer += String(msg.text || '');
-          out.innerHTML = markdownToHtml(item.aiAnswer);
-          if (typeof refreshSummaryToc === 'function') refreshSummaryToc(item);
+          const scroller = item.ui.panel && item.ui.panel.querySelector('.summary-scroll');
+          bindSummaryStreamScroll(item, scroller);
+          const prevTop = scroller ? scroller.scrollTop : 0;
+          const stick = scroller ? (prevTop + scroller.clientHeight >= scroller.scrollHeight - 16) : false;
+          out.innerHTML = renderSummaryMarkdown(item.aiAnswer);
           out.classList.add('markdown');
           if (typeof showStreamDots === 'function') showStreamDots(item, out);
-          out.scrollTop = out.scrollHeight;
+          scrollSummaryPane(item, scroller, stick ? scroller.scrollHeight : prevTop);
+          refreshStreamingSummaryToc(item, out);
+          if (typeof item._tocSync === 'function') { try { item._tocSync(); } catch (e) { /* ignore */ } }
           if (!item.aiScrolled) {
             item.aiScrolled = true;
             setTimeout(() => { try { out.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (e) { /* ignore */ } }, 20);
@@ -6912,9 +7664,12 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
           out.classList.remove('streaming');
           out.dataset.tone = 'good';
           if (!item.aiAnswer) out.textContent = 'AI 没有返回内容。';
-          else out.innerHTML = markdownToHtml(item.aiAnswer);
+          else out.innerHTML = renderSummaryMarkdown(item.aiAnswer);
+          ensureTextSummaryHeadings(item, out);
+          try { decorateArticleCitations(item, out); } catch (e) { /* ignore */ }
           if (typeof refreshSummaryToc === 'function') refreshSummaryToc(item);
           out.classList.add('markdown');
+          try { saveSummaryHistory(item); } catch (e) { /* ignore */ }
           try { out.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (e) { /* ignore */ }
           if (meta) meta.textContent = '已加载完成 · 网页正文 · 用时 ' + Number(msg.elapsed || ((Date.now() - started) / 1000)).toFixed(1) + ' 秒' + (msg.model ? ' · ' + msg.model : '');
           if (status) { status.textContent = '已加载完成'; delete status.dataset.tone; }
@@ -7369,7 +8124,11 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     shellWarmHandle = 0;
   }
   function scheduleSessionSave() {
-    if (!settings.sessionMemory || restoringSession) return;
+    if (!settings.sessionMemory || restoringSession) {
+      if (!settings.sessionMemory) stopSessionPersistTimer();
+      return;
+    }
+    ensureSessionPersistTimer();
     if (idleHandle) { try { window.cancelIdleCallback(idleHandle); } catch (e) { /* 忽略 */ } idleHandle = 0; }
     clearTimeout(sessionTimer);
     runIdle(rememberSession);
@@ -7380,6 +8139,8 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
    * 落盘，下次进这个站点又会被自动恢复弹回来。
    */
   function flushSessionNow(forceClosed) {
+    // 走到这里通常已经没有预览窗口了：停掉兜底 interval，等下次开窗再启动。
+    stopSessionPersistTimer();
     if (idleHandle) { try { window.cancelIdleCallback(idleHandle); } catch (e) { /* 忽略 */ } idleHandle = 0; }
     if (sessionTimer) { clearTimeout(sessionTimer); sessionTimer = 0; }
     if (!settings.sessionMemory || restoringSession) return;
@@ -8148,7 +8909,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
   installLinkDrag(pageInteractionAllowed,
     (link, event) => {
       markPreviewed(link.url);
-      openWindow(link.url, link.title, null, { x: event.clientX, y: event.clientY });
+      openWindow(link.url, link.title, null, { x: event.clientX, y: event.clientY }, { fromDrag: true });
     },
     () => settings.threshold, () => settings.longPressDelay, () => settings.dragHold, () => settings,
     // v20.2.3：stage === 'press' 时只建连接，绝不下载整页（详见 warmLink 的说明）
@@ -8308,11 +9069,29 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
   }, true);
   window.addEventListener('dragend', endDropSession, true);
 
-  /* ---- 兜底定时保存窗口组合（pagehide 在个别浏览器不可靠） ---- */
-  setInterval(() => {
-    if (!settings.sessionMemory || !windows.length) return;
-    rememberSession();
-  }, 20000);
+  /* ---- 兜底定时保存窗口组合（pagehide 在个别浏览器不可靠） ----
+     只在真的有预览窗口时运行；窗口全部关掉后由 closeWindow/flushSessionNow 停表，
+     不再让每个标签页永久挂着一个 20s 的 interval。 */
+  let sessionPersistTimer = 0;
+  function hasPreviewWindowsForSession() {
+    return windows.some(w => !w.closed && !w.bare && w.url);
+  }
+  function stopSessionPersistTimer() {
+    if (!sessionPersistTimer) return;
+    clearInterval(sessionPersistTimer);
+    sessionPersistTimer = 0;
+  }
+  function ensureSessionPersistTimer() {
+    if (sessionPersistTimer) return;
+    if (!settings.sessionMemory || restoringSession || !hasPreviewWindowsForSession()) return;
+    sessionPersistTimer = setInterval(() => {
+      if (!settings.sessionMemory || restoringSession || !hasPreviewWindowsForSession()) {
+        stopSessionPersistTimer();
+        return;
+      }
+      rememberSession();
+    }, 20000);
+  }
 
   /* ---- 同步滚动：主窗口滚动 → 其它窗口（rAF 合并 + 比例去重） ---- */
   let syncRAF = 0, lastSyncRatio = -1;
@@ -8384,12 +9163,6 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     }
     const raw = event.target;
     const node = raw && raw.nodeType === 1 ? raw : (raw && raw.parentElement) || null;
-    const hoveredImage = settings.imageDragPreview !== false ? imageElementAtEvent(event) : null;
-    if (hoveredImage && imageInfoFromElement(hoveredImage)) {
-      if (settings.linkButton || settings.aiQuick) launcher.handleLeave(); else launcher.hide();
-      peekLeave();
-      return;
-    }
     const anchor = node && node.closest ? node.closest('a[href]') : null;
     if (anchor && pageInteractionAllowed(event)) {
       const link = linkFromAnchor(anchor);
@@ -8624,6 +9397,60 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       } catch (e) { /* 扩展更新后旧内容脚本会失联，静默即可 */ }
     }, 140);
   }
+
+  /* ---- On-demand response-header sniffing (background) ------------------- */
+  // The worker keeps a global URL-regex sniffer, but media on CDN hosts can be
+  // served from extensionless URLs.  Only the response Content-Type reveals
+  // those, and reading response headers on every request of every tab is
+  // expensive.  The worker therefore attaches its header listener per tab
+  // only after this script asks for it: as soon as the page shows a media
+  // element, or when the user opens a summary / download dialog.
+  let backgroundSniffingRequested = false;
+  function ensureBackgroundSniffing() {
+    if (!TOP || backgroundSniffingRequested) return;
+    if (!EXT || !EXT.runtime || typeof EXT.runtime.sendMessage !== 'function') return;
+    backgroundSniffingRequested = true;
+    try {
+      EXT.runtime.sendMessage({ namespace: EXT_NS, type: 'ldp:enableSniffing' }, response => {
+        try { void EXT.runtime.lastError; } catch (e) { /* 忽略 */ }
+        if (!response || !response.ok) backgroundSniffingRequested = false;
+      });
+    } catch (e) { backgroundSniffingRequested = false; }
+  }
+  function armBackgroundSniffingForMedia() {
+    if (!TOP || backgroundSniffingRequested) return;
+    const hasMedia = () => {
+      try { return !!(document.querySelector && document.querySelector('video, audio')); } catch (e) { return false; }
+    };
+    if (hasMedia()) { ensureBackgroundSniffing(); return; }
+    let observer = null;
+    let deadline = 0;
+    const stop = () => {
+      if (observer) { try { observer.disconnect(); } catch (e) { /* 忽略 */ } observer = null; }
+      if (deadline) { clearTimeout(deadline); deadline = 0; }
+    };
+    const check = () => {
+      if (!hasMedia()) return false;
+      stop();
+      ensureBackgroundSniffing();
+      return true;
+    };
+    if (typeof MutationObserver === 'function' && document.documentElement) {
+      try {
+        observer = new MutationObserver(check);
+        observer.observe(document.documentElement, { childList: true, subtree: true });
+        // Players that appear much later are covered by user-intent calls
+        // (summary / download dialog) instead of watching every page forever.
+        deadline = setTimeout(stop, 12000);
+        return;
+      } catch (e) { observer = null; }
+    }
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', check, { once: true });
+    } else {
+      check();
+    }
+  }
   function extStatus() {
     const host = siteHostKey();
     const pausedRules = siteRuleList(settings.disabledSites);
@@ -8639,7 +9466,6 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       count: windows.filter(w => !w.closed && !w.bare).length,
       hoverPeek: !!settings.hoverPeek,
       linkButton: !!settings.linkButton,
-      imageDragPreview: settings.imageDragPreview !== false,
       contextMenu: !!settings.contextMenu,
       badgeCount: !!settings.badgeCount,
       disabledSites: settings.disabledSites || ''
@@ -8665,6 +9491,55 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     item.nestedBudget.count++;
     return true;
   }
+  /**
+   * Turn a CDN thumbnail URL into the original picture, the way
+   * github-image-preview does: drop ?w=/?h= resize params, strip `_300x300`,
+   * `@2x` and `/w_300/` path segments, and rewrite GitHub blob links to raw.
+   */
+  function upgradeImageUrl(raw) {
+    const value = String(raw || '').trim();
+    if (!value || /^data:|^blob:/i.test(value)) return value;
+    let url;
+    try { url = new window.URL(value, location.href); } catch (e) { return value; }
+    if (!/^https?:$/.test(url.protocol)) return value;
+    // GitHub: /user/repo/blob/<ref>/path → raw.githubusercontent.com/...
+    if (/^(www\.)?github\.com$/i.test(url.hostname) && /\/blob\//.test(url.pathname)) {
+      const parts = url.pathname.replace(/^\//, '').split('/');
+      const blobIndex = parts.indexOf('blob');
+      if (blobIndex > 1) {
+        const rest = parts.slice(blobIndex + 1);
+        url.hostname = 'raw.githubusercontent.com';
+        url.pathname = '/' + parts.slice(0, blobIndex).join('/') + '/' + rest.join('/');
+        url.search = '';
+        return url.href;
+      }
+    }
+    // Douyin / TikTok: `~tplv-<bucket>-medium-webp:248:332:q75.webp` is a
+    // resize template.  Dropping the whole `~tplv…` segment yields the original
+    // object; `sc=thumb` and friends only ask for a thumbnail variant.
+    let changedByTemplate = false;
+    if (/(douyinpic|douyinstatic|snssdk|byteimg|tiktokcdn)\.[a-z.]+$/i.test(url.hostname)) {
+      url.pathname = url.pathname.replace(/~tplv-[^/]+$/i, '').replace(/~[a-z0-9_-]+:[0-9]+:[0-9]+(:q\d+)?\.[a-z]+$/i, '');
+      for (const name of ['sc', 'biz_tag', 'from', 'lk3s', 'l', 'se']) url.searchParams.delete(name);
+      changedByTemplate = true;
+    }
+    const dropParams = ['w', 'width', 'h', 'height', 'q', 'quality', 'resize', 'size', 'thumbnail',
+      'thumb', 'fit', 'crop', 'maxwidth', 'maxheight', 'scale', 'format'];
+    let changed = !!changedByTemplate;
+    for (const name of dropParams) {
+      if (url.searchParams.has(name)) { url.searchParams.delete(name); changed = true; }
+    }
+    const before = url.pathname;
+    url.pathname = url.pathname
+      .replace(/[-_](\d{2,4})x(\d{2,4})(?=\.[a-z0-9]{2,5}$)/i, '')
+      .replace(/@[1-3]x(?=\.[a-z0-9]{2,5}$)/i, '')
+      .replace(/[-_](thumb|thumbnail|small|medium|preview|mini)(?=\.[a-z0-9]{2,5}$)/i, '')
+      .replace(/\/(?:w|h|width|height)_\d+(?=\/)/gi, '')
+      .replace(/\/(\d{2,4})x(\d{2,4})(?=\/)/g, '');
+    if (url.pathname !== before) changed = true;
+    return changed ? url.href : value;
+  }
+
   function normalizeImageUrl(value, base) {
     if (!isStr(value)) return '';
     const raw = value.trim().replace(/^url\(\s*['"]?/i, '').replace(/['"]?\s*\)$/, '');
@@ -8839,8 +9714,14 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     const list = [];
     const seen = Object.create(null);
     const add = value => {
-      const url = normalizeImageUrl(value, base);
+      let url = normalizeImageUrl(value, base);
       if (!url || seen[url] || list.length >= 12) return;
+      // Prefer the original picture over the thumbnail the page displays.
+      const upgraded = upgradeImageUrl(url);
+      if (upgraded && upgraded !== url && !seen[upgraded]) {
+        seen[upgraded] = 1;
+        list.push(upgraded);
+      }
       if (/^data:/i.test(url) && url.length > 3 * 1024 * 1024) return;
       seen[url] = 1;
       list.push(url);
@@ -8940,6 +9821,12 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       const url = normalizeImageUrl(value, base);
       if (!url || seen[url] || list.length >= 12) return;
       if (/^data:/i.test(url) && url.length > 3 * 1024 * 1024) return;
+      // A dragged thumbnail should open its original resolution.
+      const upgraded = upgradeImageUrl(url);
+      if (upgraded && upgraded !== url && !seen[upgraded]) {
+        seen[upgraded] = 1;
+        list.push(upgraded);
+      }
       seen[url] = 1;
       list.push(url);
     };
@@ -8989,21 +9876,6 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       if (!item || item.closed || !urls.length) return;
       mergeImageViewerCandidates(item, urls, target);
     }).catch(() => { /* thumbnail remains usable */ });
-  }
-  function openImagePreview(info, event) {
-    const image = normalizeImageInfo(info);
-    if (!image || !settings.imageDragPreview || !interactionEnabled()) return false;
-    markPreviewed(image.url);
-    if (TOP) {
-      openWindow(image.url, image.title, null,
-        { x: event && event.clientX, y: event && event.clientY }, { image: image });
-      return true;
-    }
-    const vw = Math.max(1, window.innerWidth), vh = Math.max(1, window.innerHeight);
-    const nx = event && Number.isFinite(event.clientX) ? clamp(event.clientX / vw, 0, 1) : 0.5;
-    const ny = event && Number.isFinite(event.clientY) ? clamp(event.clientY / vh, 0, 1) : 0.5;
-    send({ type: 'openImage', image: image, nx: nx, ny: ny });
-    return true;
   }
   function renderImageZoom(item) {
     if (!item || !item.imageMode || item.closed || !item.ui || !item.ui.imageEl) return;
@@ -9229,7 +10101,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       if (!isObj(message) || message.namespace !== EXT_NS) return false;
       const type = String(message.type || '');
       if (type === 'ldp:ping') {
-        extRespond(sendResponse, { ok: true, version: SCRIPT_VERSION, frame: TOP ? 'top' : 'frame', ready: extReady });
+        extRespond(sendResponse, { ok: true, version: SCRIPT_VERSION, frame: TOP ? 'top' : 'frame', ready: extReady, summaryFormat: !!window.__LPS_SF__ });
         return false;
       }
       if (type === 'ldp:get-status') {
@@ -9241,8 +10113,74 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
           extRespond(sendResponse, { ok: false, reason: interactionDisabledReason() || 'disabled' });
           return false;
         }
-        const opened = openPageOrMediaSummary();
+        // "总结当前网页" must always summarize the page text, even if the page
+        // also contains a video card/player; only "音视频总结" probes media.
+        const opened = type === 'ldp:summary-page' ? openPageSummary() : openPageOrMediaSummary();
         extRespond(sendResponse, opened ? { ok: true, id: opened.id } : { ok: false, reason: 'open-failed' });
+        return false;
+      }
+      if (type === 'ldp:captureProgress') {
+        const captureId = String(message.captureId || '');
+        if (captureId && captureId === activeCaptureId && activeShotProgress && activeShotProgress.__label) {
+          const index = Number(message.index) || 0;
+          const total = Number(message.total) || 0;
+          activeShotProgress.__label.textContent = '正在截取第 ' + index + '/' + total + ' 屏…';
+          if (activeShotProgress.__fill && total) {
+            activeShotProgress.__fill.style.width = Math.round((index / total) * 100) + '%';
+          }
+        }
+        extRespond(sendResponse, { ok: true });
+        return false;
+      }
+      if (type === 'ldp:capture-fullpage') {
+        if (!interactionEnabled()) {
+          extRespond(sendResponse, { ok: false, reason: interactionDisabledReason() || 'disabled' });
+          return false;
+        }
+        captureFullPageScreenshot().then(ok => extRespond(sendResponse, ok ? { ok: true } : { ok: false, reason: 'capture-failed', detail: String(lastCaptureFailure || '').slice(0, 300) }));
+        return true;
+      }
+      if (type === 'ldp:summary-selection') {
+        const opened = summarizeSelection();
+        extRespond(sendResponse, opened ? { ok: true, id: opened.id } : { ok: false, reason: 'no-selection' });
+        return false;
+      }
+      if (type === 'ldp:open-command-palette') {
+        try { const opened = openCommandPalette(); extRespond(sendResponse, { ok: !!opened }); }
+        catch (e) { extRespond(sendResponse, { ok: false, detail: String((e && e.stack) || e) }); }
+        return false;
+      }
+      if (type === 'ldp:open-diagnostics') {
+        try { const opened = openSiteDiagnostics(); extRespond(sendResponse, opened ? { ok: true, id: opened.id } : { ok: false, detail: 'open-failed' }); }
+        catch (e) { extRespond(sendResponse, { ok: false, detail: String((e && e.stack) || e) }); }
+        return false;
+      }
+      if (type === 'ldp:open-summary-library') {
+        try { const opened = openSummaryLibrary(); extRespond(sendResponse, opened ? { ok: true, id: opened.id } : { ok: false }); }
+        catch (e) { extRespond(sendResponse, { ok: false, detail: String((e && e.stack) || e) }); }
+        return false;
+      }
+      if (type === 'ldp:historyAutoRedownload') {
+        try { handleHistoryAutoRedownload(message.record); extRespond(sendResponse, { ok: true }); }
+        catch (e) { extRespond(sendResponse, { ok: false }); }
+        return false;
+      }
+      if (type === 'ldp:open-download-center') {
+        try { const opened = openDownloadCenter(); extRespond(sendResponse, opened ? { ok: true, id: opened.id } : { ok: false, detail: 'open-failed' }); }
+        catch (e) { extRespond(sendResponse, { ok: false, detail: String((e && e.stack) || e) }); }
+        return false;
+      }
+      if (type === 'ldp:download-dialog') {
+        if (!interactionEnabled()) {
+          extRespond(sendResponse, { ok: false, reason: interactionDisabledReason() || 'disabled' });
+          return false;
+        }
+        // The dialog resolves the media asynchronously; answer immediately so
+        // the toolbar popup can close and the dialog shows its loading state.
+        openDownloadDialog(null, isStr(message.kind) ? message.kind : '').catch(error => {
+          try { toastStandalone('下载面板打开失败：' + String((error && error.message) || error).slice(0, 120)); } catch (e) { /* ignore */ }
+        });
+        extRespond(sendResponse, { ok: true });
         return false;
       }
       if (type === 'ldp:summary-link') {
@@ -9368,41 +10306,11 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       reloadSettingsFromExternal(value);
     });
   }
-  // Remember the full candidate list (srcset / data-full / wrapping link) at
-  // context-menu time.  The background only receives info.srcUrl, so without
-  // this snapshot "right click -> view high-res image" fell back to the
-  // thumbnail.
   window.addEventListener('contextmenu', event => {
-    if (!settings.imageDragPreview || !interactionEnabled()) return;
+    if (!interactionEnabled()) return;
     if (shell && targetInHost(event, shell.host)) return;
     const info = imageInfoFromEvent(event);
     if (info) lastContextImage = { info, time: Date.now() };
-  }, true);
-
-  // Host-side image gestures.  The child-frame counterpart lives in the
-  // !TOP branch and forwards plain image data to this frame.
-  window.addEventListener('dragstart', event => {
-    if (!settings.imageDragPreview || !interactionEnabled()) return;
-    if (selectionTouchesEvent(event)) return;
-    if (event.ctrlKey || event.metaKey || event.shiftKey) return;
-    if (shell && targetInHost(event, shell.host)) return;
-    if (!pageInteractionAllowed(event)) return;
-    const info = imageInfoFromEvent(event);
-    if (!info) return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    openImagePreview(info, event);
-  }, true);
-  window.addEventListener('click', event => {
-    if (!settings.imageDragPreview || !settings.altClickOpen || !interactionEnabled()) return;
-    if (event.button !== 0 || !event.altKey || event.ctrlKey || event.shiftKey || event.metaKey) return;
-    if (shell && targetInHost(event, shell.host)) return;
-    if (!pageInteractionAllowed(event)) return;
-    const info = imageInfoFromEvent(event);
-    if (!info) return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    openImagePreview(info, event);
   }, true);
 
   // Initial badge (0) and enable state.  The store-ready hook below will run
@@ -9420,13 +10328,15 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
    *  取到字幕后交给当前默认 AI 配置生成 Markdown，不需要下载视频。
    * ================================================================================== */
   const VIDEO_AI_CSS = `[hidden]{display:none!important}
-.ldp-video-ai{position:fixed;z-index:2147483647;display:inline-flex;align-items:center;gap:5px;height:27px;padding:0 9px;border:1px solid color-mix(in srgb,var(--accent,#396bb5) 45%,#bbb);border-radius:8px;background:color-mix(in srgb,var(--surface,#f5f5f5) 96%,transparent);box-shadow:0 5px 16px -6px rgba(0,0,0,.42);color:var(--accent,#396bb5);font:600 11px/1 "Segoe UI","Microsoft YaHei",sans-serif;cursor:pointer;pointer-events:auto;white-space:nowrap;transform-origin:top right;animation:ldp-video-in .14s ease-out}
+.ldp-video-ai{position:fixed;z-index:2147483647;display:inline-flex;align-items:center;justify-content:center;gap:calc(6px * var(--ldp-btn-scale,1));height:calc(28px * var(--ldp-btn-scale,1));padding:0 calc(10px * var(--ldp-btn-scale,1));line-height:1;border:1px solid color-mix(in srgb,var(--accent,#396bb5) 45%,#bbb);border-radius:calc(8px * var(--ldp-btn-scale,1));background:color-mix(in srgb,var(--surface,#f5f5f5) 96%,transparent);box-shadow:0 5px 16px -6px rgba(0,0,0,.42);color:var(--accent,#396bb5);font:600 calc(11px * var(--ldp-btn-scale,1))/1 "Segoe UI","Microsoft YaHei",sans-serif;cursor:pointer;pointer-events:auto;white-space:nowrap;transform-origin:top right;animation:ldp-video-in .14s ease-out}
 .ldp-video-ai:hover{background:color-mix(in srgb,var(--accent,#396bb5) 14%,var(--surface,#f5f5f5))}
-.ldp-video-ai svg{width:14px;height:14px;display:block;pointer-events:none}
+.ldp-video-ai svg{width:calc(14px * var(--ldp-btn-scale,1));height:calc(14px * var(--ldp-btn-scale,1));flex:0 0 calc(14px * var(--ldp-btn-scale,1));display:block;pointer-events:none}
+.ldp-video-ai span{display:inline-flex;align-items:center;height:calc(14px * var(--ldp-btn-scale,1));line-height:calc(14px * var(--ldp-btn-scale,1));transform:translateY(-.25px)}
 @keyframes ldp-video-in{from{opacity:0;transform:scale(.88) translateY(-2px)}}`;
 
   let videoAIHost = null;
   let videoAIButton = null;
+  let videoAIDownloadButton = null;
   let videoAICurrent = null;
   let videoAIHideTimer = 0;
   let videoAIShowToken = 0;
@@ -9436,8 +10346,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
   function isVideoSummaryEligible(video) {
     if (!video || !video.isConnected || !/^(VIDEO|AUDIO)$/.test(String(video.tagName || '').toUpperCase())) return false;
     const tag = String(video.tagName).toUpperCase();
-    let rect = null;
-    try { rect = video.getBoundingClientRect(); } catch (e) { return false; }
+    const rect = videoShellRect(video);
     if (!rect) return false;
     const minWidth = tag === 'AUDIO' ? 120 : 240;
     const minHeight = tag === 'AUDIO' ? 20 : 120;
@@ -9502,7 +10411,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     button.addEventListener('dblclick', isolateButtonEvent);
     button.addEventListener('contextmenu', isolateButtonEvent);
     button.addEventListener('mouseenter', () => { clearTimeout(videoAIHideTimer); });
-    button.addEventListener('mouseleave', () => { clearTimeout(videoAIHideTimer); videoAIHideTimer = setTimeout(hideVideoAI, 1200); });
+    button.addEventListener('mouseleave', () => { clearTimeout(videoAIHideTimer); videoAIHideTimer = setTimeout(hideVideoAI, 140); });
     button.addEventListener('pointerdown', event => { event.preventDefault(); event.stopPropagation(); if (event.stopImmediatePropagation) event.stopImmediatePropagation(); });
     button.addEventListener('click', event => {
       isolateButtonEvent(event);
@@ -9515,10 +10424,46 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       if (video) openQuickVideoSummary(video);
     });
     root.appendChild(button);
+    // Download sits next to the AI button so a video can be saved without
+    // opening the summary panel first.
+    const download = document.createElement('button');
+    download.type = 'button';
+    download.tabIndex = -1;
+    download.className = 'ldp-video-ai ldp-video-dl';
+    download.style.left = '-9999px';
+    download.style.top = '-9999px';
+    download.title = '下载这个视频';
+    download.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v11"/><path d="m7.5 9.5 4.5 4.5 4.5-4.5"/><path d="M4 17.5V20h16v-2.5"/></svg><span>下载视频</span>';
+    download.hidden = true;
+    download.addEventListener('keydown', isolateButtonEvent);
+    download.addEventListener('pointerup', isolateButtonEvent);
+    download.addEventListener('dblclick', isolateButtonEvent);
+    download.addEventListener('contextmenu', isolateButtonEvent);
+    download.addEventListener('pointerdown', event => { event.preventDefault(); event.stopPropagation(); if (event.stopImmediatePropagation) event.stopImmediatePropagation(); });
+    download.addEventListener('mouseenter', () => { clearTimeout(videoAIHideTimer); });
+    download.addEventListener('mouseleave', () => { clearTimeout(videoAIHideTimer); videoAIHideTimer = setTimeout(hideVideoAI, 140); });
+    download.addEventListener('click', event => {
+      isolateButtonEvent(event);
+      hideVideoAI();
+      // A Douyin feed keeps the previous clip in the URL; pass the exact video
+      // element's aweme id so the descriptor resolves THIS clip, the same way
+      // the summary panel does.
+      const activeVideo = (videoAICurrent && videoAICurrent.isConnected) ? videoAICurrent : findActiveVideoElement();
+      let videoId = '';
+      try {
+        if (activeVideo && /douyin\.com|iesdouyin\.com/i.test(location.hostname)) videoId = currentDouyinAwemeId(activeVideo);
+      } catch (e) { videoId = ''; }
+      Promise.resolve(openDownloadDialog(null, 'video', { videoId: videoId })).catch(error => {
+        try { toastStandalone('下载面板打开失败：' + (error && error.message ? error.message : '未知错误')); } catch (e2) { /* ignore */ }
+      });
+    });
+    root.appendChild(download);
     document.documentElement.appendChild(host);
     videoAIHost = host;
     videoAIButton = button;
+    videoAIDownloadButton = download;
     refreshVideoAITheme();
+    applyVideoButtonScale();
     return true;
   }
 
@@ -9535,41 +10480,128 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     } catch (e) { /* settings may still be loading */ }
     try { return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches); } catch (e) { return false; }
   }
+  function applyVideoButtonScale() {
+    const scale = overlayButtonScale('videoButtonScale');
+    for (const button of [videoAIButton, videoAIDownloadButton]) {
+      if (!button) continue;
+      try { button.style.setProperty('--ldp-btn-scale', String(scale)); } catch (e) { /* ignore */ }
+    }
+  }
+
   function refreshVideoAITheme() {
-    if (!videoAIButton) return;
+    if (!videoAIButton && !videoAIDownloadButton) return;
     // The launcher and loading card use the same auto page+system theme as the
     // summary window, so their day/night state cannot diverge.
     const dark = overlayThemeDark();
-    videoAIButton.style.background = dark ? '#20242c' : '#ffffff';
-    videoAIButton.style.color = dark ? '#cfe0ff' : '#2459b8';
-    videoAIButton.style.borderColor = dark ? '#3a4658' : '#8fa8cc';
-    videoAIButton.style.setProperty('--surface', dark ? '#20242c' : '#ffffff');
-    videoAIButton.style.setProperty('--accent', dark ? '#cfe0ff' : '#2459b8');
-    videoAIButton.style.setProperty('--border', dark ? '#3a4658' : '#8fa8cc');
+    for (const button of [videoAIButton, videoAIDownloadButton]) {
+      if (!button) continue;
+      button.style.background = dark ? '#20242c' : '#ffffff';
+      button.style.color = dark ? '#cfe0ff' : '#2459b8';
+      button.style.borderColor = dark ? '#3a4658' : '#8fa8cc';
+      button.style.setProperty('--surface', dark ? '#20242c' : '#ffffff');
+      button.style.setProperty('--accent', dark ? '#cfe0ff' : '#2459b8');
+      button.style.setProperty('--border', dark ? '#3a4658' : '#8fa8cc');
+    }
+    applyVideoButtonScale();
+  }
+
+  /**
+   * 播放器在屏幕上的框。YouTube 等 html5 播放器在未开播时会把 <video> 整体
+   * 挪到播放器上方、改画一张封面图（实测 rect.top = 播放器 top - 高度），
+   * 这时按 <video> 自己的矩形判断只会得到「不在屏内」。向上找最多 4 层祖先，
+   * 取第一个尺寸相当（0.8–1.6 倍）且在屏内的盒子代替。
+   */
+  function videoShellRect(video) {
+    let rect = null;
+    try { rect = video.getBoundingClientRect(); } catch (e) { return null; }
+    if (!rect) return null;
+    const vw = Math.max(1, window.innerWidth);
+    const vh = Math.max(1, window.innerHeight);
+    const coverage = r => {
+      if (!r || r.width <= 0 || r.height <= 0) return 0;
+      const w = Math.min(r.right, vw) - Math.max(r.left, 0);
+      const h = Math.min(r.bottom, vh) - Math.max(r.top, 0);
+      return (w > 0 && h > 0 ? w * h : 0) / (r.width * r.height);
+    };
+    if (rect.width < 240 || rect.height < 120) return rect;
+    // 播放器会把 <video> 挪到自己的壳外面：YouTube 暂停时元素停在壳上方整整
+    // 一个播放器的高度（y = -458，只有底部 68px 还在屏幕里），画面上看到的
+    // 是封面而不是元素本身。这时按「可见比例」而不是「是否相交」判断，去
+    // 量最近的一个尺寸相近、确实在屏幕里的祖先盒（#movie_player）。
+    if (coverage(rect) >= 0.3) return rect;
+    let node = video.parentElement;
+    for (let depth = 0; node && depth < 4; depth += 1, node = node.parentElement) {
+      let box = null;
+      try { box = node.getBoundingClientRect(); } catch (e) { break; }
+      if (!box || box.width < 240 || box.height < 120) continue;
+      if (box.width < rect.width * 0.8 || box.height < rect.height * 0.8) continue;
+      if (box.width > rect.width * 1.6 || box.height > rect.height * 1.6) continue;
+      if (coverage(box) >= 0.6) return box;
+    }
+    return rect;
   }
 
   function videoAIRect(video) {
-    try { return video.getBoundingClientRect(); } catch (e) { return null; }
+    return videoShellRect(video);
   }
 
   function positionVideoAI(video) {
     if (!videoAIButton || !isVideoSummaryEligible(video)) return false;
     const rect = videoAIRect(video);
     if (!rect) return false;
-    const width = 128;
-    let left = rect.right - width - 9;
+    const aiOn = !!settings.videoAI;
+    const downloadOn = settings.videoDownload !== false;
+    // Measure the real button widths (Chinese labels differ from the fallback
+    // estimates); keep them hidden/off-screen while measuring.
+    const measured = (element, fallback) => {
+      if (!element) return fallback;
+      const wasHidden = !!element.hidden;
+      const visibility = element.style.visibility;
+      element.hidden = false;
+      element.style.visibility = 'hidden';
+      const width = element.offsetWidth || fallback;
+      element.style.visibility = visibility;
+      element.hidden = wasHidden;
+      return width;
+    };
+    const btnScale = overlayButtonScale('videoButtonScale');
+    const AI_W = measured(videoAIButton, Math.round(112 * btnScale));
+    const DL_W = measured(videoAIDownloadButton, Math.round(92 * btnScale));
+    const GAP = 6;
+    const totalW = (aiOn ? AI_W : 0) + (downloadOn ? DL_W : 0) + (aiOn && downloadOn ? GAP : 0);
+    let left = rect.right - totalW - 9;
     if (left < 6) left = rect.left + 8;
-    left = Math.max(6, Math.min(left, window.innerWidth - width - 6));
+    left = Math.max(6, Math.min(left, window.innerWidth - totalW - 6));
     let top = rect.top + 9;
     if (top < 6) top = 6;
     if (top > window.innerHeight - 34) top = window.innerHeight - 34;
-    videoAIButton.style.left = Math.round(left) + 'px';
-    videoAIButton.style.top = Math.round(top) + 'px';
+    let cursor = left;
+    if (downloadOn && videoAIDownloadButton) {
+      videoAIDownloadButton.style.left = Math.round(cursor) + 'px';
+      videoAIDownloadButton.style.top = Math.round(top) + 'px';
+      cursor += DL_W + (aiOn ? GAP : 0);
+    }
+    if (aiOn) {
+      videoAIButton.style.left = Math.round(cursor) + 'px';
+      videoAIButton.style.top = Math.round(top) + 'px';
+    }
     return true;
   }
 
+  /** 悬停热区：视频（播放器壳）右上角的一小块，两个按钮就落在里面。 */
+  function videoAICornerRect(rect) {
+    if (!rect) return null;
+    const width = Math.max(220, Math.min(380, Math.round(rect.width * 0.4)));
+    const height = Math.max(84, Math.min(140, Math.round(rect.height * 0.22)));
+    return { left: rect.right - width, top: rect.top, right: rect.right, bottom: rect.top + height, width, height };
+  }
+
+  function videoAIInCorner(rect, x, y) {
+    return videoAIInRect(videoAICornerRect(rect), x, y);
+  }
+
   function showVideoAI(video) {
-    if (!settings.videoAI) return;
+    if (!settings.videoAI && settings.videoDownload === false) return;
     if (!isVideoSummaryEligible(video)) { hideVideoAI(); return; }
     if (!ensureVideoAI()) return;
     if (videoAICurrent === video && !videoAIButton.hidden) {
@@ -9595,10 +10627,12 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       else stable = 0;
       last = rect;
       if (stable < 3) { requestAnimationFrame(check); return; }
-      if (videoAIPointer.x >= 0 && !videoAIInRect(rect, videoAIPointer.x, videoAIPointer.y)) { hideVideoAI(); return; }
+      // 指针已经离开右上角热区就不再弹出（按钮也在热区里，所以停在按钮上没事）。
+      if (videoAIPointer.x >= 0 && !videoAIInCorner(rect, videoAIPointer.x, videoAIPointer.y)) { hideVideoAI(); return; }
       if (token !== videoAIShowToken || !positionVideoAI(video)) { hideVideoAI(); return; }
       videoAICurrent = video;
-      videoAIButton.hidden = false;
+      if (videoAIDownloadButton) videoAIDownloadButton.hidden = settings.videoDownload === false;
+      videoAIButton.hidden = !settings.videoAI;
       refreshVideoAITheme();
       clearTimeout(videoAIHideTimer);
     };
@@ -9611,68 +10645,1525 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     videoAIHideTimer = 0;
     videoAICurrent = null;
     if (videoAIButton) videoAIButton.hidden = true;
+  if (videoAIDownloadButton) videoAIDownloadButton.hidden = true;
+  }
+
+  /** 指针落在哪个视频的右上角热区里（按播放器壳量，YouTube 的错位元素也适用）。 */
+  function videoAtCorner(x, y) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    let nodes = [];
+    try { nodes = Array.from(document.querySelectorAll('video')).slice(0, 12); } catch (e) { return null; }
+    let best = null, bestArea = 0;
+    for (const video of nodes) {
+      if (!video || !video.isConnected) continue;
+      if (!isVideoSummaryEligible(video)) continue;
+      const rect = videoAIRect(video);
+      if (!rect || !videoAIInCorner(rect, x, y)) continue;
+      const area = rect.width * rect.height;
+      if (area > bestArea) { bestArea = area; best = video; }
+    }
+    return best;
+  }
+
+  /* ---- 网页图片 OCR ---------------------------------------------------- */
+  let ocrButton = null;
+  let ocrTarget = null;
+  let ocrHideTimer = 0;
+  let ocrLayer = null;
+  let ocrBusy = false;
+  let ocrPointer = { x: -1, y: -1 };
+  let ocrProbeAt = 0;
+
+  function ocrConfig() {
+    return {
+      provider: settings.ocrProvider || 'siliconflow',
+      siliconflowKey: settings.ocrSiliconflowKey || '',
+      siliconflowModel: settings.ocrSiliconflowModel || 'Qwen/Qwen2.5-VL-32B-Instruct',
+      baiduKey: settings.ocrBaiduKey || '',
+      baiduSecret: settings.ocrBaiduSecret || '',
+      baiduEndpoint: settings.ocrBaiduEndpoint || 'https://aip.baidubce.com',
+      baiduVersion: settings.ocrBaiduVersion || 'general',
+      compressLevel: settings.ocrCompressLevel || 'small',
+      customEndpoint: settings.ocrCustomEndpoint || '',
+      customKey: settings.ocrCustomKey || '',
+      customModel: settings.ocrCustomModel || ''
+    };
+  }
+
+  /**
+   * True only when the point really belongs to a player: either the topmost
+   * element under the pointer is the <video> itself, or the picture is a poster
+   * inside the player shell.  The old version rejected a point whenever ANY
+   * visible video's rectangle contained it — on Douyin the feed video sits
+   * behind the comment panel, so comment pictures never got a button.
+   */
+  function videoCoversPoint(x, y) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+    let node = null;
+    try { node = document.elementFromPoint(x, y); } catch (e) { node = null; }
+    for (let depth = 0; node && depth < 6; depth += 1) {
+      const tag = String(node.tagName || '').toUpperCase();
+      if (tag === 'VIDEO' || tag === 'AUDIO') return true;
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  /** The picture is the poster / artwork of a player element. */
+  function imageBelongsToPlayer(img) {
+    try {
+      if (!img) return false;
+      if (img.closest && img.closest('video')) return true;
+      const parent = img.parentElement;
+      if (!parent) return false;
+      // A poster image usually shares its parent with the <video>.
+      if (parent.querySelector && parent.querySelector('video')) return true;
+      const grand = parent.parentElement;
+      if (grand && grand.querySelector && grand.querySelector('video')) {
+        const video = grand.querySelector('video');
+        const a = img.getBoundingClientRect();
+        const b = video.getBoundingClientRect();
+        const overlapW = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+        const overlapH = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+        const overlap = overlapW * overlapH;
+        const smaller = Math.min(a.width * a.height, b.width * b.height) || 1;
+        // Only a picture that sits ON the player is a poster.
+        if (overlap / smaller > 0.6) return true;
+      }
+    } catch (e) { /* ignore */ }
+    return false;
+  }
+
+  /**
+   * True when the picture is being shown by an image viewer / lightbox rather
+   * than sitting on the page: a near-full-viewport fixed layer with a dialog
+   * role, viewer-ish class name, or a non-transparent scrim behind it.
+   * Douyin's comment viewer is exactly this, and it IS full-screen — without
+   * this check the "full-screen picture = page background" rule hid its button.
+   */
+  function imageInLightbox(node) {
+    const vw = Math.max(1, window.innerWidth);
+    const vh = Math.max(1, window.innerHeight);
+    let current = node && node.parentElement;
+    for (let depth = 0; current && depth < 10; depth += 1) {
+      let style = null;
+      try { style = getComputedStyle(current); } catch (e) { style = null; }
+      if (style) {
+        const position = String(style.position || '');
+        if (position === 'fixed' || position === 'absolute') {
+          const r = current.getBoundingClientRect();
+          const coversMost = r.width * r.height > vw * vh * 0.55;
+          if (coversMost) {
+            const role = String((current.getAttribute && current.getAttribute('role')) || '');
+            const cls = String(current.className || '');
+            const id = String(current.id || '');
+            const looksViewer = role === 'dialog' || role === 'alertdialog'
+              || /dialog|modal|lightbox|viewer|preview|mask|overlay|swiper|gallery|zoom/i.test(cls + ' ' + id);
+            const bg = String(style.backgroundColor || '');
+            const scrim = /^rgba?\(/i.test(bg) && !/rgba\(\s*[\d.]+\s*,\s*[\d.]+\s*,\s*[\d.]+\s*,\s*0\s*\)/i.test(bg);
+            if (looksViewer || scrim) return true;
+          }
+        }
+      }
+      current = current.parentElement;
+    }
+    return false;
+  }
+
+  function ocrEligibleImage(node) {
+    if (!node || node.nodeType !== 1 || String(node.tagName || '').toUpperCase() !== 'IMG') return false;
+    if (node.closest('[data-ldp-host]')) return false;
+    const rect = node.getBoundingClientRect();
+    // Comment thumbnails on social feeds are often ~100px wide.
+    if (!rect || rect.width < 64 || rect.height < 48) return false;
+    if (rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth) return false;
+    // A near-full-screen picture is a page background… unless it is being
+    // shown by an image viewer, which is legitimately full-screen.
+    const viewportArea = Math.max(1, window.innerWidth * window.innerHeight);
+    const area = rect.width * rect.height;
+    const lightbox = imageInLightbox(node);
+    if (!lightbox && area > viewportArea * 0.92) return false;
+    // Douyin stretches a pinned image over the feed: pinned *and* large is a
+    // backdrop.  A pinned thumbnail (sticky header) stays eligible.
+    if (!lightbox && area > viewportArea * 0.35 && pinnedAncestor(node)) return false;
+    const src = String(node.currentSrc || node.src || '');
+    if (!src || /^data:image\/svg/i.test(src)) return false;
+    // A poster / artwork that belongs to a player must never offer OCR.
+    if (imageBelongsToPlayer(node)) return false;
+    if (videoCoversPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)) return false;
+    return true;
+  }
+
+  /** Descend through open shadow roots until the deepest element is reached. */
+  function deepElementFromPoint(x, y) {
+    let node = null;
+    try { node = document.elementFromPoint(x, y); } catch (e) { return null; }
+    for (let depth = 0; node && depth < 8; depth += 1) {
+      const root = node.shadowRoot;
+      if (!root) break;
+      let inner = null;
+      try { inner = root.elementFromPoint(x, y); } catch (e) { inner = null; }
+      if (!inner || inner === node) break;
+      node = inner;
+    }
+    return node;
+  }
+
+  /**
+   * Every element under the point, top-most first, including the ones a viewer
+   * paints above the picture (Douyin puts a swipe/gesture layer over the image,
+   * so elementFromPoint alone only ever returned that shell).  We also descend
+   * into open shadow roots.
+   */
+  function deepElementsFromPoint(x, y) {
+    const out = [];
+    const push = node => {
+      if (!node || node.nodeType !== 1) return;
+      if (out.indexOf(node) < 0) out.push(node);
+    };
+    let top = [];
+    try { top = Array.from(document.elementsFromPoint(x, y) || []); } catch (e) { top = []; }
+    if (!top.length) {
+      const single = deepElementFromPoint(x, y);
+      if (single) push(single);
+      return out;
+    }
+    for (const node of top) {
+      if (out.length >= 32) break;
+      push(node);
+      const root = node.shadowRoot;
+      if (root && typeof root.elementsFromPoint === 'function') {
+        try {
+          for (const inner of root.elementsFromPoint(x, y) || []) {
+            if (out.length >= 32) break;
+            push(inner);
+          }
+        } catch (e) { /* ignore */ }
+      }
+    }
+    return out;
+  }
+
+  function ocrImageAtPoint(x, y) {
+    const containsPoint = img => {
+      const rect = img.getBoundingClientRect();
+      return rect && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+    };
+    const stack = deepElementsFromPoint(x, y);
+    // 0) Any picture inside the stack wins, top-most first.  This is what makes
+    //    viewer overlays (swipe layers, masks, zoom wrappers) work.
+    for (const candidate of stack) {
+      if (String(candidate.tagName || '').toUpperCase() !== 'IMG') continue;
+      if (!containsPoint(candidate)) continue;
+      if (ocrEligibleImage(candidate)) return candidate;
+    }
+    const node = stack.length ? stack[0] : deepElementFromPoint(x, y);
+    if (!node) return null;
+    // 1) The picture itself is on top.
+    if (String(node.tagName || '').toUpperCase() === 'IMG') {
+      return ocrEligibleImage(node) ? node : null;
+    }
+    // 2) A wrapper is on top (transparent overlays, <picture>, <a> covers, or a
+    //    web component).  Accept an image inside it only when the pointer is
+    //    really over that image — never a document-wide scan.
+    const scopes = [node];
+    try {
+      if (node.closest) {
+        for (const selector of ['a', 'picture', 'figure', '[data-e2e]', 'div']) {
+          const found = node.closest(selector);
+          if (found && found !== node) scopes.push(found);
+        }
+      }
+    } catch (e) { /* ignore */ }
+    for (const scope of scopes) {
+      if (!scope || !scope.querySelector) continue;
+      const candidates = Array.from(scope.querySelectorAll('img')).slice(0, 8);
+      for (const img of candidates) {
+        if (!containsPoint(img)) continue;
+        if (ocrEligibleImage(img)) return img;
+      }
+    }
+    return null;
+  }
+
+  function ensureShellForOcr() {
+    // A page that never showed the preview shell still needs one for the OCR
+    // button and the result overlay.
+    if (!shell || !shell.root) {
+      try { if (typeof ensureShell === 'function') ensureShell(); } catch (e) { /* ignore */ }
+    }
+    return !!(shell && shell.root);
+  }
+
+  /** Shared size factor for the floating buttons (50% – 200%). */
+  function overlayButtonScale(key) {
+    const raw = Number(settings[key]);
+    const percent = Number.isFinite(raw) && raw > 0 ? raw : 100;
+    return Math.max(0.5, Math.min(2, percent / 100));
+  }
+
+  function ensureOcrButton() {
+    if (ocrButton && ocrButton.isConnected) return ocrButton;
+    if (!ensureShellForOcr()) return null;
+    const button = el('button', 'ldp-ocr-btn', 'OCR');
+    button.type = 'button';
+    button.title = '识别这张图片里的文字';
+    const ocrScale = overlayButtonScale('ocrButtonScale');
+    button.style.cssText = 'display:none;position:fixed;z-index:2147483647;align-items:center;justify-content:center;'
+      + 'height:' + Math.round(26 * ocrScale) + 'px;padding:0 ' + Math.round(10 * ocrScale) + 'px;'
+      + 'border-radius:999px;border:1px solid #8fa8cc;background:#ffffff;color:#2459b8;'
+      + 'font:700 ' + Math.round(12 * ocrScale) + 'px/1 "Segoe UI","Microsoft YaHei",sans-serif;'
+      + 'cursor:pointer;box-shadow:0 8px 20px -10px rgba(8,16,32,.6);pointer-events:auto;white-space:nowrap;';
+    button.addEventListener('click', event => {
+      if (event) { event.preventDefault(); event.stopPropagation(); }
+      if (ocrTarget) runImageOcr(ocrTarget);
+    });
+    button.addEventListener('mouseenter', () => clearTimeout(ocrHideTimer));
+    button.addEventListener('mouseleave', () => {
+      clearTimeout(ocrHideTimer);
+      ocrHideTimer = setTimeout(hideOcrButton, 160);
+    });
+    shell.root.appendChild(button);
+    ocrButton = button;
+    return button;
+  }
+
+  /** Is the tracked picture still on screen and actually visible? */
+  function ocrTargetAlive(node) {
+    if (!node) return false;
+    try {
+      if (!node.isConnected) return false;
+      const rect = node.getBoundingClientRect();
+      if (!rect || rect.width < 8 || rect.height < 8) return false;
+      const style = getComputedStyle(node);
+      if (!style || style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+      // A viewer that was closed leaves the <img> in the DOM but off-screen.
+      if (rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth) return false;
+      return true;
+    } catch (e) { return false; }
+  }
+
+  function positionOcrButton(img) {
+    const button = ensureOcrButton();
+    if (!button || !img) return false;
+    // The viewer may have been closed since the last hover: never leave a
+    // button floating over a picture that is gone.
+    if (!ocrTargetAlive(img)) { hideOcrButton(); return false; }
+    const rect = img.getBoundingClientRect();
+    if (!rect || rect.width < 60) { hideOcrButton(); return false; }
+    const width = button.offsetWidth || 54;
+    const left = Math.max(4, Math.min(window.innerWidth - width - 4, rect.right - width - 8));
+    const top = Math.max(4, Math.min(window.innerHeight - 30, rect.top + 8));
+    button.style.left = Math.round(left) + 'px';
+    button.style.top = Math.round(top) + 'px';
+    button.style.display = 'inline-flex';
+    return true;
+  }
+
+  function hideOcrButton() {
+    clearTimeout(ocrHideTimer);
+    ocrTarget = null;
+    if (ocrButton) ocrButton.style.display = 'none';
+  }
+
+  function clearOcrLayer() {
+    if (ocrLayer) { try { ocrLayer.remove(); } catch (e) { /* ignore */ } ocrLayer = null; }
+    ocrLayerData = null;
+  }
+
+  /** Read a Blob as a data: URL. */
+  function blobAsDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(reader.error || new Error('读取失败'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  /** Re-encode a decoded bitmap, downscaling very large images. */
+  function canvasDataUrl(source, width, height) {
+    if (!source || !width || !height) return '';
+    const MAX = 1600;
+    const scale = Math.min(1, MAX / Math.max(width, height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(width * scale));
+    canvas.height = Math.max(1, Math.round(height * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return '';
+    try {
+      ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+      // A cross-origin image taints the canvas; toDataURL then throws and the
+      // caller falls back to the worker fetch.
+      return canvas.toDataURL('image/png');
+    } catch (e) { return ''; }
+  }
+
+  /**
+   * Bytes of the picture the reader is looking at.  Hotlink-protected CDNs
+   * answer fetch() with an HTML error page (data:text/html…), which the OCR
+   * worker rightly rejected as "bad-image"; so the type is verified here and a
+   * canvas re-encode / worker fetch is used when it is not an image.
+   */
+  function imageAsDataUrl(img) {
+    const src = String((img && (img.currentSrc || img.src)) || '');
+    if (/^data:image\//i.test(src)) return Promise.resolve(src);
+    if (!src) return Promise.resolve('');
+    return fetch(src, { credentials: 'include' })
+      .then(res => {
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.blob();
+      })
+      .then(blob => {
+        if (!blob || !blob.size) throw new Error('图片为空');
+        if (blob.size > 12 * 1024 * 1024) throw new Error('图片过大');
+        if (!/^image\//i.test(String(blob.type || ''))) {
+          throw new Error('接口返回的不是图片（' + String(blob.type || 'unknown') + '）');
+        }
+        return blobAsDataUrl(blob);
+      })
+      .catch(() => {
+        const fromCanvas = canvasDataUrl(img, Number(img.naturalWidth) || img.width, Number(img.naturalHeight) || img.height);
+        if (fromCanvas) return fromCanvas;
+        return new Promise(resolve => {
+          if (!EXT || !EXT.runtime || !EXT.runtime.sendMessage) { resolve(''); return; }
+          try {
+            EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:fetchImage', url: src }, reply => {
+              try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+              const dataUrl = reply && reply.ok ? String(reply.dataUrl || '') : '';
+              resolve(/^data:image\//i.test(dataUrl) ? dataUrl : '');
+            });
+          } catch (e) { resolve(''); }
+        });
+      });
+  }
+
+  let ocrLayerData = null;
+
+  /** Average colour of the ring just outside a text box (the paper colour). */
+  function sampleBoxColor(img, box) {
+    try {
+      const naturalW = Number(img.naturalWidth) || 0;
+      const naturalH = Number(img.naturalHeight) || 0;
+      if (!naturalW || !naturalH) return '';
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.min(600, naturalW);
+      canvas.height = Math.max(1, Math.round(canvas.width * naturalH / naturalW));
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return '';
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const left = Math.round(box.x * canvas.width);
+      const top = Math.round(box.y * canvas.height);
+      const width = Math.max(1, Math.round(box.w * canvas.width));
+      const height = Math.max(1, Math.round(box.h * canvas.height));
+      const pad = Math.max(2, Math.round(height * 0.35));
+      const x0 = Math.max(0, left);
+      const y0 = Math.max(0, top - pad);
+      const w = Math.min(canvas.width - x0, width);
+      const h = Math.min(canvas.height - y0, height + pad * 2);
+      if (w <= 0 || h <= 0) return '';
+      const data = ctx.getImageData(x0, y0, w, h).data;
+      const samples = [];
+      for (let index = 0; index < data.length; index += 4) {
+        const r = data[index];
+        const g = data[index + 1];
+        const b = data[index + 2];
+        const lum = (r * 299 + g * 587 + b * 114) / 1000;
+        if (lum > 235) samples.push([r, g, b]);
+      }
+      if (!samples.length) return '';
+      const avg = samples.reduce((acc, item) => [acc[0] + item[0], acc[1] + item[1], acc[2] + item[2]], [0, 0, 0])
+        .map(value => Math.round(value / samples.length));
+      return 'rgb(' + avg.join(',') + ')';
+    } catch (e) { return ''; }
+  }
+
+  /** Draw the recognised lines exactly where the text sits in the picture. */
+  /**
+   * Text-line detection with horizontal/vertical projection profiles — the
+   * classic approach (row histogram → line bands, column histogram →每行左右边界).
+   * Model-provided boxes are coarse; these come from the actual pixels, so the
+   * overlay lands exactly on the printed line and the font can follow its height.
+   */
+  function detectTextLines(img) {
+    try {
+      const naturalW = Number(img && img.naturalWidth) || 0;
+      const naturalH = Number(img && img.naturalHeight) || 0;
+      if (!naturalW || !naturalH) return [];
+      const MAX = 1200;
+      const scale = Math.min(1, MAX / Math.max(naturalW, naturalH));
+      const w = Math.max(1, Math.round(naturalW * scale));
+      const h = Math.max(1, Math.round(naturalH * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return [];
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      let data;
+      try { data = ctx.getImageData(0, 0, w, h).data; } catch (e) { return []; }
+      const dark = new Uint8Array(w * h);
+      let sum = 0;
+      for (let i = 0; i < w * h; i += 1) {
+        const r = data[i * 4];
+        const g = data[i * 4 + 1];
+        const b = data[i * 4 + 2];
+        const gray = (r * 299 + g * 587 + b * 114) / 1000;
+        sum += gray;
+        dark[i] = gray;
+      }
+      const mean = sum / Math.max(1, w * h);
+      // Otsu would be better on scanned pages, but a mean-relative cut is stable
+      // for screenshots and photos alike.
+      const threshold = Math.max(40, Math.min(200, mean * 0.78));
+      const isDark = new Uint8Array(w * h);
+      for (let i = 0; i < w * h; i += 1) isDark[i] = dark[i] < threshold ? 1 : 0;
+
+      const rowCounts = new Int32Array(h);
+      for (let y = 0; y < h; y += 1) {
+        let count = 0;
+        const row = y * w;
+        for (let x = 0; x < w; x += 1) if (isDark[row + x]) count += 1;
+        rowCounts[y] = count;
+      }
+      const minRow = Math.max(2, Math.round(w * 0.012));
+      const bands = [];
+      let start = -1;
+      for (let y = 0; y < h; y += 1) {
+        const on = rowCounts[y] >= minRow;
+        if (on && start < 0) start = y;
+        if (!on && start >= 0) {
+          if (y - start >= 3) bands.push([start, y]);
+          start = -1;
+        }
+      }
+      if (start >= 0 && h - start >= 3) bands.push([start, h]);
+      // Merge bands that are only a couple of pixels apart (gaps inside a glyph).
+      const merged = [];
+      for (const band of bands) {
+        const last = merged[merged.length - 1];
+        if (last && band[0] - last[1] <= 2) last[1] = band[1];
+        else merged.push([band[0], band[1]]);
+      }
+      const lines = [];
+      for (const [top, bottom] of merged) {
+        const height = bottom - top;
+        if (height < Math.max(4, h * 0.006) || height > h * 0.35) continue;
+        let left = w;
+        let right = 0;
+        for (let x = 0; x < w; x += 1) {
+          let count = 0;
+          for (let y = top; y < bottom; y += 1) if (isDark[y * w + x]) count += 1;
+          if (count >= Math.max(1, Math.round(height * 0.08))) {
+            if (x < left) left = x;
+            if (x > right) right = x;
+          }
+        }
+        if (right <= left) continue;
+        const padX = Math.max(1, Math.round(w * 0.004));
+        lines.push({
+          x: Math.max(0, (left - padX) / w),
+          y: top / h,
+          w: Math.min(1, (right - left + padX * 2) / w),
+          h: height / h
+        });
+      }
+      return lines.slice(0, 80);
+    } catch (e) { return []; }
+  }
+
+  /**
+   * A vision model often answers one big block per paragraph while the picture
+   * has several text lines.  Spread that text over the detected lines so every
+   * rendered run sits on a real line with that line's own height.
+   */
+  /**
+   * Providers like Baidu already answer one box per printed line.  Splitting
+   * their text across detected lines scrambled the result ("皱成一团"), so the
+   * distribution pass only runs when the answer is genuinely paragraph-shaped.
+   */
+  function shouldDistributeText(blocks, lines) {
+    if (!Array.isArray(blocks) || !blocks.length) return false;
+    if (!Array.isArray(lines) || !lines.length) return false;
+    const heights = lines.map(line => line.h).sort((a, b) => a - b);
+    const median = heights[Math.floor(heights.length / 2)] || 0;
+    if (!median) return false;
+    const lineLike = blocks.filter(block => block.h >= median * 0.5 && block.h <= median * 2).length;
+    // Most blocks already match a line → keep them untouched.
+    return lineLike < blocks.length * 0.6;
+  }
+
+  function sortBlocksForReading(blocks) {
+    return blocks.slice().sort((a, b) => (a.y - b.y) || (a.x - b.x));
+  }
+
+  function distributeTextToLines(blocks, lines) {
+    if (!Array.isArray(lines) || !lines.length) return blocks || [];
+    if (!Array.isArray(blocks) || !blocks.length) return [];
+    const claimed = new Set();
+    const out = [];
+    const capacityOf = item => Math.max(1, Math.round((item.w / Math.max(0.001, item.h)) * 2));
+    // Top to bottom, so a block claims the lines inside its own span first.
+    const order = blocks.map((block, index) => index).sort((a, b) => blocks[a].y - blocks[b].y);
+    for (const index of order) {
+      const block = blocks[index];
+      const text = String(block.text || '').trim();
+      if (!text) continue;
+      const top = block.y;
+      const bottom = block.y + block.h;
+      const group = [];
+      lines.forEach((line, lineIndex) => {
+        if (claimed.has(lineIndex)) return;
+        const center = line.y + line.h / 2;
+        if (center >= top - line.h * 0.5 && center <= bottom + line.h * 0.5) group.push(lineIndex);
+      });
+      if (group.length === 1) {
+        const line = lines[group[0]];
+        claimed.add(group[0]);
+        out.push({ text, x: line.x, y: line.y, w: line.w, h: line.h });
+        continue;
+      }
+      if (!group.length) { out.push(block); continue; }
+      const total = group.reduce((sum, lineIndex) => sum + capacityOf(lines[lineIndex]), 0) || 1;
+      const chars = Array.from(text);
+      let offset = 0;
+      group.forEach((lineIndex, position) => {
+        const line = lines[lineIndex];
+        claimed.add(lineIndex);
+        const share = position === group.length - 1
+          ? chars.length - offset
+          : Math.max(1, Math.round(chars.length * capacityOf(line) / total));
+        const slice = chars.slice(offset, offset + share).join('').trim();
+        offset += share;
+        if (!slice) return;
+        out.push({ text: slice, x: line.x, y: line.y, w: line.w, h: line.h });
+      });
+    }
+    return out;
+  }
+
+  /** Snap coarse model boxes onto the detected text lines. */
+  function snapOcrBlocks(blocks, lines) {
+    if (!Array.isArray(blocks) || !blocks.length) return blocks || [];
+    if (!Array.isArray(lines) || !lines.length) return blocks;
+    const used = new Set();
+    const snapped = blocks.map(block => {
+      const center = block.y + block.h / 2;
+      let bestIndex = -1;
+      let bestDistance = Infinity;
+      lines.forEach((line, index) => {
+        if (used.has(index)) return;
+        const lineCenter = line.y + line.h / 2;
+        const distance = Math.abs(lineCenter - center);
+        if (distance < bestDistance) { bestDistance = distance; bestIndex = index; }
+      });
+      if (bestIndex < 0 || bestDistance > Math.max(block.h, lines[bestIndex] ? lines[bestIndex].h : 0) * 1.6) {
+        return block;
+      }
+      used.add(bestIndex);
+      const line = lines[bestIndex];
+      // Keep the model's horizontal reading where it is narrower than the line.
+      const left = Math.max(line.x, Math.min(block.x, line.x + line.w * 0.5));
+      const right = Math.min(line.x + line.w, Math.max(block.x + block.w, left + line.w * 0.35));
+      return {
+        text: block.text,
+        x: left,
+        y: line.y,
+        w: Math.max(0.02, right - left),
+        h: line.h
+      };
+    });
+    return snapped;
+  }
+
+  function paintOcrLayer() {
+    if (!ocrLayer || !ocrLayerData) return;
+    const { img, blocks } = ocrLayerData;
+    if (!img || !img.isConnected) { clearOcrLayer(); return; }
+    const rect = img.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    ocrLayer.style.left = Math.round(rect.left) + 'px';
+    ocrLayer.style.top = Math.round(rect.top) + 'px';
+    ocrLayer.style.width = Math.round(rect.width) + 'px';
+    ocrLayer.style.height = Math.round(rect.height) + 'px';
+
+    const measure = document.createElement('canvas').getContext('2d');
+    const fontFamily = '"Segoe UI","Microsoft YaHei",sans-serif';
+    // Overlay is a secondary view (the dialog is the default): fixed, sensible
+    // values are used instead of settings that no longer exist.
+    const style = 'cover';
+    const opacity = 0.85;
+    // shiyi divides by the 72% default, so 72 means "match the original size".
+    const scale = 1;
+    const placed = [];
+    ocrLayer.innerHTML = '';
+
+    const overlaps = (x, y, w, h) => placed.some(item => x < item.x + item.w + 2 && x + w + 2 > item.x
+      && y < item.y + item.h + 2 && y + h + 2 > item.y);
+
+    for (const block of blocks) {
+      const text = String(block.text || '');
+      const boxH = Math.max(6, block.h * rect.height);
+      const boxW = Math.max(8, block.w * rect.width);
+      // shiyi: est_single_h = min(bbox_h, 32); size = est * 0.75 * (scale/72)
+      const estH = Math.min(boxH, 32);
+      let fontSize = Math.max(9, Math.min(40, estH * 0.75 * scale));
+      if (measure) {
+        measure.font = '600 ' + fontSize + 'px ' + fontFamily;
+        let guard = 0;
+        while (measure.measureText(text).width > Math.max(20, boxW - 2) && fontSize > 8 && guard < 30) {
+          fontSize -= 1;
+          measure.font = '600 ' + fontSize + 'px ' + fontFamily;
+          guard += 1;
+        }
+      }
+      const textW = measure ? measure.measureText(text).width : boxW;
+      // shiyi: the label is at least as wide as the original box, and large
+      // enough for the text; the height adds font compensation so glyphs fit.
+      const coverW = Math.max(boxW, Math.min(rect.width - block.x * rect.width, textW + 6));
+      const coverH = Math.max(boxH, fontSize * 1.15);
+      let left = block.x * rect.width;
+      let top = block.y * rect.height - (coverH - boxH) / 2;
+      left = Math.max(0, Math.min(rect.width - coverW, left));
+      top = Math.max(0, Math.min(rect.height - coverH, top));
+
+      // shiyi's _find_non_overlapping_pos: down first, then sideways.
+      if (overlaps(left, top, coverW, coverH)) {
+        let solved = false;
+        for (let dy = 5; dy <= 100 && !solved; dy += 5) {
+          if (!overlaps(left, top + dy, coverW, coverH)) { top += dy; solved = true; }
+        }
+        for (let dx = 5; dx <= 50 && !solved; dx += 5) {
+          if (left + dx + coverW <= rect.width && !overlaps(left + dx, top, coverW, coverH)) { left += dx; solved = true; }
+          else if (left - dx >= 0 && !overlaps(left - dx, top, coverW, coverH)) { left -= dx; solved = true; }
+        }
+        for (let dy = 105; dy <= 400 && !solved; dy += 10) {
+          if (top + dy + coverH <= rect.height && !overlaps(left, top + dy, coverW, coverH)) { top += dy; solved = true; }
+        }
+      }
+      placed.push({ x: left, y: top, w: coverW, h: coverH });
+
+      const cover = style === 'cover' ? (sampleBoxColor(img, block) || '') : '';
+      const background = style === 'cover'
+        ? (cover || 'rgba(255,255,255,' + opacity.toFixed(2) + ')')
+        : style === 'panel'
+          ? 'rgba(255,255,255,' + opacity.toFixed(2) + ')'
+          : 'transparent';
+      const border = style === 'outline' ? '1px dashed rgba(76,111,232,.8)' : 'none';
+
+      const line = el('span', 'ldp-ocr-line', text);
+      line.style.cssText = 'position:absolute;display:flex;align-items:center;box-sizing:border-box;'
+        + 'border:' + border + ';background:' + background + ';'
+        + 'left:' + left.toFixed(1) + 'px;top:' + top.toFixed(1) + 'px;'
+        + 'width:' + coverW.toFixed(1) + 'px;height:' + coverH.toFixed(1) + 'px;'
+        + 'font:600 ' + fontSize.toFixed(1) + 'px/1 ' + fontFamily + ';'
+        + 'color:#0b1220;border-radius:2px;padding:0 1px;'
+        + 'white-space:nowrap;overflow:hidden;pointer-events:auto;cursor:text;'
+        + 'user-select:text;-webkit-user-select:text;';
+      ocrLayer.appendChild(line);
+    }
+  }
+
+  function renderOcrLayer(img, result) {
+    clearOcrLayer();
+    if (!ensureShellForOcr()) return;
+    const layer = el('div', 'ldp-ocr-layer');
+    layer.style.cssText = 'position:fixed;z-index:2147483646;pointer-events:none;overflow:hidden;';
+    shell.root.appendChild(layer);
+    ocrLayer = layer;
+    ocrLayerData = { img, blocks: Array.isArray(result && result.blocks) ? result.blocks : [] };
+    paintOcrLayer();
+    const closeLayer = event => {
+      if (event && event.type === 'keydown' && event.key !== 'Escape') return;
+      clearOcrLayer();
+      document.removeEventListener('pointerdown', onOutside, true);
+      document.removeEventListener('keydown', closeLayer, true);
+    };
+    const onOutside = event => {
+      if (!event) { closeLayer(event); return; }
+      const path = typeof event.composedPath === 'function' ? event.composedPath() : null;
+      if (path && ocrLayer && path.indexOf(ocrLayer) >= 0) return;
+      if (path && ocrLayer) {
+        for (const node of path) {
+          if (node && node.nodeType === 1 && ocrLayer.contains(node)) return;
+        }
+      }
+      if (ocrLayer && event.target && ocrLayer.contains(event.target)) return;
+      closeLayer(event);
+    };
+    setTimeout(() => {
+      document.addEventListener('pointerdown', onOutside, true);
+      document.addEventListener('keydown', closeLayer, true);
+    }, 60);
+  }
+
+  let lastOcrReply = null;
+  let item_ocr_last = null;
+  // Re-clicking the same picture must not pay for another model call.
+  const ocrResultCache = new Map();
+
+  /**
+   * Fit the picture into the provider's limits before uploading.  Baidu rejects
+   * anything whose base64 exceeds 4 MB ("图片尺寸错误", 216201), which is what a
+   * full-resolution photo produced.
+   */
+  /** data: URL → Blob without a round trip through the network stack. */
+  function dataUrlToBlob(dataUrl) {
+    const raw = String(dataUrl || '');
+    const match = raw.match(/^data:([^;,]+)(;base64)?,([\s\S]*)$/i);
+    if (!match) return null;
+    const mime = match[1] || 'image/png';
+    try {
+      if (match[2]) {
+        const binary = atob(match[3]);
+        const bytes = new Uint8Array(binary.length);
+        for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+        return new Blob([bytes], { type: mime });
+      }
+      return new Blob([decodeURIComponent(match[3])], { type: mime });
+    } catch (e) { return null; }
+  }
+
+  function blobAsDataUrl(blob) {
+    return new Promise(resolve => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => resolve('');
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  /**
+   * Local pre-compression, in the spirit of imgo / tiny-image: decode once with
+   * createImageBitmap (off the main thread), draw into an OffscreenCanvas and
+   * let convertToBlob encode asynchronously, walking quality first and size
+   * second until the payload fits the budget.  Everything stays on this device
+   * — the picture never goes anywhere except the OCR endpoint afterwards.
+   */
+  async function compressImageForOcr(blob, options) {
+    const opts = options || {};
+    const maxEdge = Math.max(320, Math.min(2400, Number(opts.maxEdge) || 800));
+    const budget = Math.max(120 * 1024, Number(opts.budgetBytes) || 700 * 1024);
+    const started = performance.now();
+    let bitmap = null;
+    try { bitmap = await createImageBitmap(blob); } catch (e) { bitmap = null; }
+    if (!bitmap) {
+      bitmap = await new Promise(resolve => {
+        const node = new Image();
+        node.onload = () => resolve(node);
+        node.onerror = () => resolve(null);
+        node.src = URL.createObjectURL(blob);
+      });
+      if (!bitmap) return null;
+    }
+    const sourceW = Number(bitmap.width) || 0;
+    const sourceH = Number(bitmap.height) || 0;
+    if (!sourceW || !sourceH) return null;
+    const canvasFor = (width, height) => {
+      const canvas = new OffscreenCanvas(width, height);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, width, height);
+      ctx.imageSmoothingQuality = 'high';
+      try { ctx.drawImage(bitmap, 0, 0, width, height); } catch (e) { return null; }
+      return canvas;
+    };
+    let edge = maxEdge;
+    let best = null;
+    for (let round = 0; round < 3; round += 1) {
+      const scale = Math.min(1, edge / Math.max(sourceW, sourceH));
+      const width = Math.max(32, Math.round(sourceW * scale));
+      const height = Math.max(32, Math.round(sourceH * scale));
+      const canvas = canvasFor(width, height);
+      if (!canvas) break;
+      for (const quality of [0.82, 0.68, 0.55]) {
+        let out = null;
+        try { out = await canvas.convertToBlob({ type: 'image/jpeg', quality }); } catch (e) { out = null; }
+        if (!out) break;
+        best = { blob: out, width, height };
+        if (out.size <= budget) break;
+      }
+      if (best && best.blob.size <= budget) break;
+      edge = Math.round(edge * 0.78);
+    }
+    try { if (bitmap.close) bitmap.close(); } catch (e) { /* ignore */ }
+    if (!best) return null;
+    const dataUrl = await blobAsDataUrl(best.blob);
+    return {
+      dataUrl,
+      width: best.width,
+      height: best.height,
+      bytes: best.blob.size,
+      sourceBytes: blob.size,
+      ms: Math.round(performance.now() - started)
+    };
+  }
+
+  const COMPRESS_LEVELS = {
+    small: { edge: 640, budget: 350 * 1024 },
+    medium: { edge: 800, budget: 700 * 1024 },
+    large: { edge: 1200, budget: 1228 * 1024 }
+  };
+
+  async function normalizeOcrPayload(dataUrl, provider, overrideLimit) {
+    const level = COMPRESS_LEVELS[String(settings.ocrCompressLevel || 'small')] || COMPRESS_LEVELS.small;
+    const maxEdge = Math.max(320, Math.min(1600, Number(overrideLimit) || level.edge));
+    const blob = dataUrlToBlob(dataUrl);
+    if (blob) {
+      const compressed = await compressImageForOcr(blob, {
+        maxEdge,
+        // Squeeze hard on the very first pass: quality first, then size.
+        budgetBytes: level.budget
+      });
+      if (compressed && compressed.dataUrl) return compressed;
+    }
+    // Fallback: keep the original bytes when the canvas path is unavailable.
+    return { dataUrl, width: 0, height: 0, bytes: Math.round(String(dataUrl).length * 0.75), ms: 0 };
+  }
+
+  let ocrProgressEl = null;
+
+  /** Small progress card pinned under the OCR button while a request runs. */
+  function showOcrProgress(percent, label) {
+    if (!ensureShellForOcr()) return;
+    if (!ocrProgressEl || !ocrProgressEl.isConnected) {
+      ocrProgressEl = el('div', 'ldp-ocr-progress');
+      ocrProgressEl.style.cssText = 'position:fixed;z-index:2147483647;display:flex;flex-direction:column;gap:6px;'
+        + 'min-width:190px;padding:9px 11px;border-radius:12px;border:1px solid #8fa8cc;background:#ffffff;'
+        + 'color:#172033;box-shadow:0 12px 28px -16px rgba(8,16,32,.55);'
+        + 'font:600 12px/1.2 "Segoe UI","Microsoft YaHei",sans-serif;pointer-events:none;';
+      const text = el('span', 'ldp-ocr-progress-text', '');
+      const track = el('div', 'ldp-ocr-progress-track');
+      const fill = el('i', 'ldp-ocr-progress-fill');
+      track.style.cssText = 'height:5px;border-radius:999px;background:#eef2fb;overflow:hidden;';
+      fill.style.cssText = 'display:block;height:100%;width:0;border-radius:999px;background:linear-gradient(90deg,#4c6fe8,#8fb4ff);transition:width .25s ease;';
+      track.appendChild(fill);
+      ocrProgressEl.appendChild(text);
+      ocrProgressEl.appendChild(track);
+      ocrProgressEl.__text = text;
+      ocrProgressEl.__fill = fill;
+      shell.root.appendChild(ocrProgressEl);
+    }
+    const value = Math.max(0, Math.min(100, Number(percent) || 0));
+    if (ocrProgressEl.__text) ocrProgressEl.__text.textContent = String(label || '正在识别…') + ' · ' + Math.round(value) + '%';
+    if (ocrProgressEl.__fill) ocrProgressEl.__fill.style.width = value + '%';
+    const img = ocrTarget;
+    const rect = img ? img.getBoundingClientRect() : null;
+    if (rect) {
+      // Top-centre of the picture: impossible to miss while it works.
+      const width = ocrProgressEl.offsetWidth || 210;
+      const left = Math.max(6, Math.min(window.innerWidth - width - 6, rect.left + rect.width / 2 - width / 2));
+      const top = Math.max(6, Math.min(window.innerHeight - 62, rect.top + 14));
+      ocrProgressEl.style.left = Math.round(left) + 'px';
+      ocrProgressEl.style.top = Math.round(top) + 'px';
+    }
+  }
+
+  function hideOcrProgress() {
+    if (ocrProgressEl) { try { ocrProgressEl.remove(); } catch (e) { /* ignore */ } ocrProgressEl = null; }
+  }
+
+  /**
+   * Always give the reader a window: blocks when we have them, the raw answer
+   * otherwise.  A silent failure here used to look like "OCR did nothing".
+   */
+  function showOcrResult(img, placed, meta, rawText) {
+    const blocks = Array.isArray(placed) ? placed.filter(block => String(block.text || '').trim()) : [];
+    const info = meta || {};
+    try {
+      if (blocks.length) {
+        openOcrDialog(img, blocks, info);
+        return true;
+      }
+      const raw = String(rawText || '').trim();
+      if (raw) {
+        const lines = raw.split(/\n+/).map(text => ({ text })).filter(block => block.text.trim());
+        openOcrDialog(img, lines, Object.assign({}, info, { note: '模型没有返回坐标，按原文分行显示' }));
+        toastStandalone('模型没有返回坐标，已按原文分行显示');
+        return true;
+      }
+      toastStandalone('这张图片里没有识别到文字');
+      return false;
+    } catch (e) {
+      toastStandalone('识别结果窗口打开失败：' + String((e && e.message) || e));
+      return false;
+    }
+  }
+
+  let ocrDialog = null;
+
+  /** Result dialog: picture on the left, every recognised line on the right. */
+  function openOcrDialog(img, blocks, meta) {
+    if (!ensureShellForOcr()) return null;
+    closeOcrDialog();
+    const info = meta || {};
+    const backdrop = el('div', 'ldp-ocr-backdrop');
+    backdrop.style.cssText = 'position:fixed;inset:0;z-index:2147483646;display:flex;align-items:center;'
+      + 'justify-content:center;background:rgba(8,12,20,.55);backdrop-filter:blur(3px);'
+      // The shadow host is pointer-events:none, so every interactive layer has
+      // to opt back in or clicks fall through to the page.
+      + 'pointer-events:auto!important;';
+    const card = el('div', 'ldp-ocr-card');
+    card.style.cssText = 'position:relative;display:flex;flex-direction:column;width:min(1080px,92vw);height:min(760px,88vh);'
+      + 'pointer-events:auto!important;'
+      + 'background:var(--surface,#fff);color:var(--text,#172033);border-radius:18px;overflow:hidden;'
+      + 'border:1px solid rgba(27,39,65,.14);box-shadow:0 30px 70px -30px rgba(8,16,32,.65);'
+      + 'font:14px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;';
+
+    const head = el('div', 'ldp-ocr-head');
+    head.style.cssText = 'display:flex;align-items:center;gap:12px;padding:14px 18px;border-bottom:1px solid rgba(27,39,65,.1);';
+    const title = el('strong', 'ldp-ocr-title', '图片文字识别');
+    title.style.cssText = 'font-size:15px;font-weight:700;';
+    const sub = el('span', 'ldp-ocr-sub', '');
+    sub.style.cssText = 'flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#6b7890;font-size:12.5px;';
+    sub.textContent = [info.provider ? '引擎 ' + info.provider : '', info.model || '',
+      blocks.length + ' 行', info.elapsed ? info.elapsed + ' 秒' : ''].filter(Boolean).join(' · ');
+
+    const copyBtn = el('button', 'text-button ldp-ocr-copy', '复制全部');
+    copyBtn.type = 'button';
+    const closeBtn = el('button', 'text-button ldp-ocr-close', '关闭');
+    closeBtn.type = 'button';
+    for (const button of [copyBtn, closeBtn]) button.style.cssText = 'flex:0 0 auto;';
+    // Font size for the listing (A- / A+), remembered for this dialog.
+    const sizeGroup = el('span', 'ldp-ocr-size');
+    sizeGroup.style.cssText = 'display:inline-flex;align-items:center;gap:4px;flex:0 0 auto;';
+    const fontState = { size: 14 };
+    const applyFont = () => {
+      if (right) right.style.fontSize = fontState.size + 'px';
+    };
+    const smaller = el('button', 'text-button ldp-ocr-font-down', 'A−');
+    smaller.type = 'button';
+    const bigger = el('button', 'text-button ldp-ocr-font-up', 'A+');
+    bigger.type = 'button';
+    smaller.addEventListener('click', () => { fontState.size = Math.max(11, fontState.size - 1); applyFont(); });
+    bigger.addEventListener('click', () => { fontState.size = Math.min(24, fontState.size + 1); applyFont(); });
+    sizeGroup.appendChild(smaller);
+    sizeGroup.appendChild(bigger);
+
+    head.appendChild(title);
+    head.appendChild(sub);
+    head.appendChild(sizeGroup);
+    head.appendChild(copyBtn);
+    head.appendChild(closeBtn);
+
+    const body = el('div', 'ldp-ocr-body');
+    body.style.cssText = 'flex:1 1 auto;display:flex;min-height:0;';
+    const left = el('div', 'ldp-ocr-image-pane');
+    left.style.cssText = 'flex:0 0 46%;display:flex;align-items:center;justify-content:center;'
+      + 'padding:14px;background:rgba(15,22,36,.04);overflow:auto;border-right:1px solid rgba(27,39,65,.1);'
+      + 'pointer-events:auto!important;';
+    const picture = document.createElement('img');
+    picture.className = 'ldp-ocr-picture';
+    picture.src = info.imageUrl || (img && (img.currentSrc || img.src)) || '';
+    picture.style.cssText = 'max-width:100%;max-height:100%;object-fit:contain;border-radius:8px;box-shadow:0 8px 24px -14px rgba(8,16,32,.5);';
+    left.appendChild(picture);
+
+    const right = el('div', 'ldp-ocr-text-pane');
+    right.style.cssText = 'flex:1 1 auto;min-width:0;overflow:auto;padding:14px 18px;'
+      + 'user-select:text!important;-webkit-user-select:text!important;pointer-events:auto!important;'
+      + 'font-size:' + fontState.size + 'px;';
+
+    // Every view of the text is rendered from `current`, so the smart tools can
+    // swap the content without rebuilding the dialog.
+    let current = blocks.slice();
+    const renderRows = list => {
+      right.innerHTML = '';
+      if (!list.length) {
+        const empty = el('div', 'ldp-ocr-empty', '这张图片里没有识别到文字');
+        empty.style.cssText = 'color:#6b7890;';
+        right.appendChild(empty);
+        return;
+      }
+      const ol = el('ol', 'ldp-ocr-lines');
+      ol.style.cssText = 'margin:0;padding-left:0;list-style:none;display:flex;flex-direction:column;gap:6px;';
+      list.forEach((block, index) => {
+        const row = el('li', 'ldp-ocr-line-row');
+        row.style.cssText = 'display:flex;gap:10px;padding:7px 9px;border-radius:8px;background:rgba(76,111,232,.05);cursor:text;'
+          + 'user-select:text!important;-webkit-user-select:text!important;';
+        const num = el('span', 'ldp-ocr-line-index', String(index + 1));
+        num.style.cssText = 'flex:0 0 22px;color:#8a94a8;font-size:12px;text-align:right;';
+        const text = el('span', 'ldp-ocr-line-text', String(block.text || ''));
+        text.style.cssText = 'flex:1 1 auto;min-width:0;user-select:text!important;-webkit-user-select:text!important;';
+        row.appendChild(num);
+        row.appendChild(text);
+        row.addEventListener('mouseenter', () => { row.style.background = 'rgba(76,111,232,.12)'; });
+        row.addEventListener('mouseleave', () => { row.style.background = 'rgba(76,111,232,.05)'; });
+        ol.appendChild(row);
+      });
+      right.appendChild(ol);
+    };
+    renderRows(current);
+
+    const toolbar = el('div', 'ldp-ocr-tools');
+    toolbar.style.cssText = 'display:flex;align-items:center;gap:8px;padding:8px 18px;'
+      + 'border-bottom:1px solid rgba(27,39,65,.08);flex-wrap:wrap;';
+    const toolsLabel = el('span', 'ldp-ocr-tools-label', '文字处理');
+    toolsLabel.style.cssText = 'color:#8a94a8;font-size:12px;margin-right:2px;';
+    const mkTool = (cls, text, title) => {
+      const button = el('button', 'text-button ' + cls, text);
+      button.type = 'button';
+      button.title = title || '';
+      button.style.cssText = 'flex:0 0 auto;';
+      return button;
+    };
+    const mergeBtn = mkTool('ldp-ocr-merge', '段落整理', '把被硬断开的行合并成段落');
+    const spaceBtn = mkTool('ldp-ocr-clean', '清理空格断行', '去掉多余空格、修复中英文间距');
+    const aiBtn = mkTool('ldp-ocr-ai', 'AI 润色', '在当前总结模型上整理文字');
+    const resetBtn = mkTool('ldp-ocr-reset', '还原', '回到原始识别结果');
+    resetBtn.hidden = true;
+    toolbar.appendChild(toolsLabel);
+    toolbar.appendChild(mergeBtn);
+    toolbar.appendChild(spaceBtn);
+    toolbar.appendChild(aiBtn);
+    toolbar.appendChild(resetBtn);
+
+    const applyResult = list => {
+      current = list;
+      renderRows(current);
+      resetBtn.hidden = false;
+    };
+    // Default: no processing at all — the buttons only act when clicked.
+    mergeBtn.addEventListener('click', () => {
+      const merged = [];
+      for (const block of current) {
+        const text = String(block.text || '');
+        const last = merged[merged.length - 1];
+        const endsSentence = /[。！？!?；;：:.”"』」】]$/.test(text);
+        if (last && !endsSentence && text.length < 40) last.text = last.text + text;
+        else merged.push({ text });
+      }
+      applyResult(merged);
+    });
+    spaceBtn.addEventListener('click', () => {
+      applyResult(current.map(block => {
+        let text = String(block.text || '');
+        text = text.replace(/\s+/g, ' ').replace(/([\u4e00-\u9fff])\s+([\u4e00-\u9fff])/g, '$1$2').trim();
+        return { text };
+      }));
+    });
+    aiBtn.addEventListener('click', () => {
+      const original = aiBtn.textContent;
+      aiBtn.disabled = true;
+      aiBtn.textContent = '整理中…';
+      const source = current.map((block, index) => (index + 1) + '. ' + block.text).join('\n');
+      try {
+        EXT.runtime.sendMessage({
+          namespace: 'LPS_EXT',
+          type: 'ldp:ai',
+          request: {
+            action: 'ocr-clean',
+            text: source,
+            question: '整理下面的 OCR 文本：修正错别字与断行，保持原有顺序，只输出整理后的正文，不要编号、不要解释。',
+            provider: aiConfig.provider,
+            endpoint: aiProviderConfig(aiConfig.provider).endpoint,
+            model: (aiConfig.selectedModels && aiConfig.selectedModels[aiConfig.provider]) || aiConfig.model
+          }
+        }, response => {
+          aiBtn.disabled = false;
+          aiBtn.textContent = original;
+          if (!response || !response.ok || !response.text) {
+            toastStandalone('AI 处理失败：' + String((response && (response.detail || response.reason)) || '没有返回'));
+            return;
+          }
+          const lines = String(response.text).split('\n').map(line => line.trim()).filter(Boolean);
+          applyResult(lines.map(line => ({ text: line })));
+        });
+      } catch (e) {
+        aiBtn.disabled = false;
+        aiBtn.textContent = original;
+        toastStandalone('AI 处理失败：' + String((e && e.message) || e));
+      }
+    });
+    resetBtn.addEventListener('click', () => {
+      current = blocks.slice();
+      renderRows(current);
+      resetBtn.hidden = true;
+    });
+
+    body.appendChild(left);
+    body.appendChild(left);
+    body.appendChild(right);
+    card.appendChild(head);
+    card.appendChild(toolbar);
+    card.appendChild(body);
+    const grip = el('div', 'ldp-ocr-grip');
+    grip.title = '拖动调整大小';
+    grip.style.cssText = 'position:absolute;right:2px;bottom:2px;width:16px;height:16px;cursor:nwse-resize;'
+      + 'pointer-events:auto!important;border-right:2px solid rgba(76,111,232,.75);'
+      + 'border-bottom:2px solid rgba(76,111,232,.75);border-radius:0 0 6px 0;';
+    grip.addEventListener('pointerdown', event => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const startX = event.clientX;
+      const startY = event.clientY;
+      const rect0 = card.getBoundingClientRect();
+      const startW = rect0.width;
+      const startH = rect0.height;
+      const move = moveEvent => {
+        const width = Math.max(460, Math.min(window.innerWidth * 0.96, startW + (moveEvent.clientX - startX)));
+        const height = Math.max(300, Math.min(window.innerHeight * 0.94, startH + (moveEvent.clientY - startY)));
+        card.style.width = Math.round(width) + 'px';
+        card.style.height = Math.round(height) + 'px';
+      };
+      const up = () => {
+        document.removeEventListener('pointermove', move, true);
+        document.removeEventListener('pointerup', up, true);
+        try { grip.releasePointerCapture(event.pointerId); } catch (e) { /* ignore */ }
+      };
+      try { grip.setPointerCapture(event.pointerId); } catch (e) { /* ignore */ }
+      document.addEventListener('pointermove', move, true);
+      document.addEventListener('pointerup', up, true);
+    });
+    card.appendChild(grip);
+
+    backdrop.appendChild(card);
+    shell.root.appendChild(backdrop);
+    ocrDialog = backdrop;
+
+    const close = () => closeOcrDialog();
+    closeBtn.addEventListener('click', close);
+    backdrop.addEventListener('pointerdown', event => {
+      if (event.target === backdrop) close();
+    });
+    const onKey = event => { if (event.key === 'Escape') close(); };
+    document.addEventListener('keydown', onKey, true);
+    backdrop.__onKey = onKey;
+
+    copyBtn.addEventListener('click', () => {
+      const text = blocks.map(block => String(block.text || '')).join('\n');
+      const done = () => {
+        copyBtn.textContent = '已复制';
+        setTimeout(() => { copyBtn.textContent = '复制全部'; }, 1200);
+      };
+      try {
+        navigator.clipboard.writeText(text).then(done, () => {
+          const area = document.createElement('textarea');
+          area.value = text;
+          backdrop.appendChild(area);
+          area.select();
+          try { document.execCommand('copy'); } catch (e) { /* ignore */ }
+          area.remove();
+          done();
+        });
+      } catch (e) { /* ignore */ }
+    });
+    return backdrop;
+  }
+
+  function closeOcrDialog() {
+    if (!ocrDialog) return;
+    try { if (ocrDialog.__onKey) document.removeEventListener('keydown', ocrDialog.__onKey, true); } catch (e) { /* ignore */ }
+    try { ocrDialog.remove(); } catch (e) { /* ignore */ }
+    ocrDialog = null;
+  }
+
+  async function runImageOcr(img) {
+    if (!img || ocrBusy) return;
+    if (!EXT || !EXT.runtime || !EXT.runtime.sendMessage) { toastStandalone('当前环境不支持 OCR'); return; }
+    ocrBusy = true;
+    const button = ensureOcrButton();
+    const previous = button ? button.textContent : '';
+    if (button) { button.textContent = '识别中…'; button.disabled = true; }
+    try {
+      showOcrProgress(8, '正在读取图片');
+      const config = ocrConfig();
+      const cacheKey = String(img.currentSrc || img.src || '') + '|' + (img.naturalWidth || 0) + 'x' + (img.naturalHeight || 0)
+        + '|' + config.provider + '|' + (config.siliconflowModel || config.customModel || 'baidu');
+      const cached = ocrResultCache.get(cacheKey);
+      if (cached) {
+        const placedCached = cached.lines.length
+          ? (shouldDistributeText(cached.blocks, cached.lines)
+            ? distributeTextToLines(cached.blocks, cached.lines)
+            : snapOcrBlocks(sortBlocksForReading(cached.blocks), cached.lines))
+          : sortBlocksForReading(cached.blocks);
+        item_ocr_last = { img, blocks: placedCached };
+        showOcrResult(img, placedCached, {
+          provider: cached.provider, model: cached.model, elapsed: '缓存', imageUrl: cached.imageUrl
+        }, '');
+        toastStandalone('已使用上次的识别结果');
+        return;
+      }
+      const raw = await imageAsDataUrl(img);
+      if (!raw) {
+        toastStandalone('读不到这张图片的原始数据（可能被防盗链拦截），可以右键图片「在新标签页打开」后再试');
+        return;
+      }
+      showOcrProgress(28, '正在压缩图片');
+      const payload = await normalizeOcrPayload(raw, config.provider);
+      const dataUrl = payload.dataUrl;
+      showOcrProgress(52, config.provider === 'baidu' ? '正在请求百度 OCR' : '正在请求视觉模型');
+      let tick = 0;
+      const ticker = setInterval(() => {
+        tick = Math.min(88, tick + 2);
+        const seconds = ((Date.now() - started) / 1000).toFixed(1);
+        showOcrProgress(52 + tick * 0.45, '正在识别文字 ' + seconds + ' 秒');
+      }, 700);
+      const started = Date.now();
+      const reply = await new Promise(resolve => {
+        try {
+          EXT.runtime.sendMessage({
+            namespace: 'LPS_EXT',
+            type: 'ldp:ocr',
+            imageDataUrl: dataUrl,
+            width: payload.width || Number(img.naturalWidth) || Math.round(img.getBoundingClientRect().width),
+            height: payload.height || Number(img.naturalHeight) || Math.round(img.getBoundingClientRect().height),
+            config: config
+          }, value => {
+            try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+            resolve(value || null);
+          });
+        } catch (e) { resolve(null); }
+      });
+      clearInterval(ticker);
+      clearInterval(ticker);
+      lastOcrReply = reply;
+      const elapsedSeconds = Math.max(0.1, (Date.now() - started) / 1000).toFixed(1);
+      if (!reply || !reply.ok) {
+        const reasonCode = String((reply && reply.reason) || '');
+        const reasonText = String((reply && (reply.detail || reply.reason)) || '');
+        // The detail can be a provider string ("Failed to fetch"); judge the
+        // machine-readable reason first, then fall back to the text.
+        // A timeout means the provider is slow, not that the picture is too
+        // big: retrying made the user wait twice as long and then fail anyway.
+        const tooLarge = /413|too large|payload|size|图片.*(大|尺寸)/i.test(reasonText)
+          || /413|too-large/i.test(reasonCode);
+        const dropped = !reply || /network|no-response/i.test(reasonCode)
+          || /failed to fetch|network|没有返回/i.test(reasonText);
+        const slow = tooLarge || dropped;
+        if (slow) {
+          // Big pictures make vision models crawl: retry once at 640px, but
+          // skip the retry when the payload cannot actually shrink.
+          const small = await normalizeOcrPayload(raw, config.provider, 640);
+          if (!small.dataUrl || small.dataUrl.length >= String(dataUrl).length * 0.98) {
+            const waited = Math.max(0.1, (Date.now() - started) / 1000).toFixed(1);
+            toastStandalone('OCR 失败：' + (reasonText || '没有返回结果')
+              + '（图片已是最小尺寸，等满 ' + waited + ' 秒）');
+            return;
+          }
+          showOcrProgress(60, '图像较大，正在用更小尺寸重试');
+          const retried = await new Promise(resolve => {
+            try {
+              EXT.runtime.sendMessage({
+                namespace: 'LPS_EXT',
+                type: 'ldp:ocr',
+                imageDataUrl: small.dataUrl,
+                width: small.width,
+                height: small.height,
+                config: config
+              }, value => {
+                try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+                resolve(value || null);
+              });
+            } catch (e) { resolve(null); }
+          });
+          if (retried && retried.ok && Array.isArray(retried.blocks) && retried.blocks.length) {
+            lastOcrReply = retried;
+            const lines2 = detectTextLines(img);
+            const placed2 = lines2.length
+              ? (shouldDistributeText(retried.blocks, lines2)
+                ? distributeTextToLines(retried.blocks, lines2)
+                : snapOcrBlocks(sortBlocksForReading(retried.blocks), lines2))
+              : sortBlocksForReading(retried.blocks);
+            const elapsed2 = Math.max(0.1, (Date.now() - started) / 1000).toFixed(1);
+            // The retry must land in the same dialog as a normal run — painting
+            // the overlay here is what made the window "sometimes not appear".
+            item_ocr_last = { img, blocks: placed2 };
+            if (ocrResultCache.size > 12) ocrResultCache.delete(ocrResultCache.keys().next().value);
+            ocrResultCache.set(cacheKey, {
+              blocks: retried.blocks.slice(),
+              lines: lines2,
+              provider: retried.provider || config.provider,
+              model: retried.model || '',
+              imageUrl: small.dataUrl
+            });
+            showOcrResult(img, placed2, {
+              provider: retried.provider || config.provider,
+              model: retried.model || '',
+              elapsed: elapsed2,
+              imageUrl: small.dataUrl
+            }, retried.raw);
+            toastStandalone('已识别 ' + placed2.length + ' 行（已缩小重试）');
+            return;
+          }
+        }
+        const waited = Math.max(0.1, (Date.now() - started) / 1000).toFixed(1);
+        const hint = /timeout/i.test(reasonCode) ? '（等满 ' + waited + ' 秒，可换更快的视觉模型）' : '';
+        toastStandalone('OCR 失败：' + (reasonText || '没有返回结果') + hint);
+        return;
+      }
+      let blocks = Array.isArray(reply.blocks) ? reply.blocks : [];
+      if (!blocks.length && Array.isArray(reply.linesOnly) && reply.linesOnly.length) {
+        blocks = reply.linesOnly.map((text, index) => ({
+          text,
+          x: 0.06,
+          y: Math.min(0.94, 0.06 + index * 0.075),
+          w: 0.88,
+          h: 0.06
+        }));
+      }
+      if (!blocks.length) {
+        // Still open the window: the raw answer is better than a silent exit.
+        showOcrResult(img, [], {
+          provider: reply.provider || config.provider,
+          model: reply.model || '',
+          elapsed: elapsedSeconds,
+          imageUrl: dataUrl
+        }, reply.raw);
+        return;
+      }
+      showOcrProgress(90, '正在定位文字行');
+      const lines = detectTextLines(img);
+      const placed = lines.length
+        ? (shouldDistributeText(blocks, lines)
+          ? distributeTextToLines(blocks, lines)
+          : snapOcrBlocks(sortBlocksForReading(blocks), lines))
+        : sortBlocksForReading(blocks);
+      showOcrProgress(94, '正在整理文字');
+      item_ocr_last = { img, blocks: placed };
+      if (ocrResultCache.size > 12) ocrResultCache.delete(ocrResultCache.keys().next().value);
+      ocrResultCache.set(cacheKey, {
+        // Keep the RAW blocks: the cache hit recomputes the line placement.
+        blocks: blocks.slice(),
+        lines,
+        provider: reply.provider || config.provider,
+        model: reply.model || '',
+        imageUrl: dataUrl
+      });
+      showOcrResult(img, placed, {
+        provider: reply.provider || config.provider,
+        model: reply.model || '',
+        elapsed: elapsedSeconds,
+        imageUrl: dataUrl
+      }, reply.raw);
+      showOcrProgress(100, '识别完成');
+      toastStandalone('已识别 ' + blocks.length + ' 行文字 · 本地压缩 '
+        + Math.round((payload.bytes || 0) / 1024) + ' KB/' + (payload.sourceBytes ? Math.round(payload.sourceBytes / 1024) : '?') + ' KB · '
+        + (payload.ms || 0) + ' ms');
+    } finally {
+      ocrBusy = false;
+      if (button) { button.textContent = previous || 'OCR'; button.disabled = false; }
+      setTimeout(hideOcrProgress, 900);
+    }
+  }
+
+  let ocrWatchTimer = 0;
+
+  /**
+   * Closing an in-page viewer is often a pure click: no mousemove follows, so
+   * the hover-driven hide never runs.  This watchdog re-checks the tracked
+   * picture (and the pointer) a few times per second while the button is shown.
+   */
+  function startOcrWatch() {
+    if (ocrWatchTimer) return;
+    ocrWatchTimer = setInterval(() => {
+      if (!ocrButton || ocrButton.style.display === 'none') {
+        clearInterval(ocrWatchTimer);
+        ocrWatchTimer = 0;
+        return;
+      }
+      if (ocrBusy) return;
+      if (!ocrTargetAlive(ocrTarget)) { hideOcrButton(); return; }
+      // The pointer is somewhere else now → the button has no reason to stay.
+      const rect = ocrTarget.getBoundingClientRect();
+      const buttonRect = ocrButton.getBoundingClientRect();
+      const inTarget = ocrPointer.x >= rect.left - 6 && ocrPointer.x <= rect.right + 6
+        && ocrPointer.y >= rect.top - 6 && ocrPointer.y <= rect.bottom + 6;
+      const inButton = ocrPointer.x >= buttonRect.left - 4 && ocrPointer.x <= buttonRect.right + 4
+        && ocrPointer.y >= buttonRect.top - 4 && ocrPointer.y <= buttonRect.bottom + 4;
+      if (!inTarget && !inButton) { hideOcrButton(); return; }
+      positionOcrButton(ocrTarget);
+    }, 400);
+  }
+
+  function installImageOcr() {
+    document.addEventListener('mousemove', event => {
+      ocrPointer = { x: event.clientX, y: event.clientY };
+      if (!settings.imageOcr) { if (ocrButton && ocrButton.style.display !== 'none') hideOcrButton(); return; }
+      const now = Date.now();
+      if (now - ocrProbeAt < 120) return;
+      ocrProbeAt = now;
+      if (ocrTarget) {
+        const rect = ocrTarget.getBoundingClientRect();
+        if (ocrPointer.x >= rect.left - 6 && ocrPointer.x <= rect.right + 6
+          && ocrPointer.y >= rect.top - 6 && ocrPointer.y <= rect.bottom + 6) return;
+      }
+      const found = ocrImageAtPoint(ocrPointer.x, ocrPointer.y);
+      if (found) {
+        ocrTarget = found;
+        clearTimeout(ocrHideTimer);
+        if (positionOcrButton(found)) startOcrWatch();
+      } else if (!ocrBusy) {
+        clearTimeout(ocrHideTimer);
+        ocrHideTimer = setTimeout(() => {
+          if (ocrButton && ocrButton.matches(':hover')) return;
+          hideOcrButton();
+        }, 160);
+      }
+    }, true);
+    const reflowOcr = () => {
+      if (ocrTarget && ocrButton && ocrButton.style.display !== 'none') {
+        if (positionOcrButton(ocrTarget)) startOcrWatch();
+      }
+      if (ocrLayer && ocrLayerData) paintOcrLayer();
+    };
+    // Closing a viewer usually removes or hides a subtree: watch for it.
+    try {
+      new MutationObserver(() => {
+        if (!ocrButton || ocrButton.style.display === 'none') return;
+        if (!ocrTargetAlive(ocrTarget)) hideOcrButton();
+      }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
+    } catch (e) { /* ignore */ }
+    window.addEventListener('scroll', reflowOcr, true);
+    window.addEventListener('resize', reflowOcr, true);
+    document.addEventListener('keydown', event => {
+      if (event && event.key === 'Escape' && ocrLayer) clearOcrLayer();
+    }, true);
   }
 
   function installVideoSummary() {
+    let videoAIHoverProbeAt = 0;
     document.addEventListener('mousemove', event => {
       videoAIPointer = { x: event.clientX, y: event.clientY };
-      if (!videoAIButton || videoAIButton.hidden || !videoAICurrent) return;
-      const buttonRect = videoAIButton.getBoundingClientRect();
-      const videoRect = videoAIRect(videoAICurrent);
-      if (videoAIInRect(buttonRect, event.clientX, event.clientY) || videoAIInRect(videoRect, event.clientX, event.clientY)) {
+      // 按钮已经显示：指针停在按钮或右上角热区里就续命，离开后立刻收起（仅留 120ms 跨隙时间）。
+      if (videoAICurrent && videoAIButton && !videoAIButton.hidden) {
+        const buttonRect = videoAIButton.getBoundingClientRect();
+        const videoRect = videoAIRect(videoAICurrent);
+        if (videoAIInRect(buttonRect, event.clientX, event.clientY) || videoAIInCorner(videoRect, event.clientX, event.clientY)) {
+          clearTimeout(videoAIHideTimer);
+          return;
+        }
+        // 播放器通常在 <video> 上盖一层控件，mouseout 到不了元素本身，
+        // 所以按「指针离开热区」收起，而不是按事件目标。
         clearTimeout(videoAIHideTimer);
+        // Leave-to-hide must feel instant.  120 ms only absorbs the single
+        // frame where the pointer crosses the 2 px gap between the video box
+        // and the button itself.
+        videoAIHideTimer = setTimeout(() => {
+          if (!videoAICurrent || !videoAIButton || videoAIButton.hidden) return;
+          const br = videoAIButton.getBoundingClientRect();
+          const vr = videoAIRect(videoAICurrent);
+          if (videoAIInRect(br, videoAIPointer.x, videoAIPointer.y) || videoAIInCorner(vr, videoAIPointer.x, videoAIPointer.y)) return;
+          hideVideoAI();
+        }, 120);
         return;
       }
-      // Video players often sit under a control/notification overlay, so the
-      // video never receives mouseout.  Hide based on the pointer leaving both
-      // rectangles, not on the event target.
-      clearTimeout(videoAIHideTimer);
-      videoAIHideTimer = setTimeout(() => {
-        if (!videoAICurrent || !videoAIButton || videoAIButton.hidden) return;
-        const br = videoAIButton.getBoundingClientRect();
-        const vr = videoAIRect(videoAICurrent);
-        if (videoAIInRect(br, videoAIPointer.x, videoAIPointer.y) || videoAIInRect(vr, videoAIPointer.x, videoAIPointer.y)) return;
-        hideVideoAI();
-      }, 700);
-    }, true);
-    document.addEventListener('mouseover', event => {
-      if (!settings.videoAI) return;
-      const target = event.target;
-      const video = target && target.closest ? target.closest('video') : null;
-      if (video) showVideoAI(video);
-    }, true);
-    document.addEventListener('mouseout', event => {
-      if (!videoAICurrent) return;
-      const target = event.target;
-      if (target && target.closest && target.closest('video') === videoAICurrent) {
-        clearTimeout(videoAIHideTimer);
-        videoAIHideTimer = setTimeout(() => {
-          if (!videoAICurrent) return;
-          const buttonRect = videoAIButton && videoAIButton.getBoundingClientRect();
-          const videoRect = videoAIRect(videoAICurrent);
-          if (videoAIInRect(buttonRect, videoAIPointer.x, videoAIPointer.y) || videoAIInRect(videoRect, videoAIPointer.x, videoAIPointer.y)) return;
-          hideVideoAI();
-        }, 1000);
-      }
+      if (!settings.videoAI && settings.videoDownload === false) return;
+      // 默认不显示：只有指针移到视频右上角那一小块才弹出。
+      const now = Date.now();
+      if (now - videoAIHoverProbeAt <= 120) return;
+      videoAIHoverProbeAt = now;
+      let onOwnUi = false;
+      try { onOwnUi = !!(shell && shell.host && targetInHost(event, shell.host)); } catch (e) { onOwnUi = false; }
+      if (onOwnUi) return;
+      const hovered = videoAtCorner(event.clientX, event.clientY);
+      if (hovered) showVideoAI(hovered);
     }, true);
     window.addEventListener('scroll', () => { if (videoAICurrent) positionVideoAI(videoAICurrent); }, true);
     window.addEventListener('resize', () => { if (videoAICurrent) positionVideoAI(videoAICurrent); }, true);
-    const scanVisibleVideo = () => {
-      if (!settings.videoAI) { hideVideoAI(); return; }
-      if (!videoAICurrent) return;
-      if (!videoAICurrent.isConnected || !isVideoSummaryEligible(videoAICurrent)) { hideVideoAI(); return; }
-      if (positionVideoAI(videoAICurrent)) videoAIButton.hidden = false;
-      else hideVideoAI();
-    };
-    setTimeout(scanVisibleVideo, 900);
-    window.addEventListener('load', scanVisibleVideo, { once: true });
-    document.addEventListener('loadedmetadata', scanVisibleVideo, true);
-    document.addEventListener('play', scanVisibleVideo, true);
-    // A 450 ms full-document media scan was needlessly expensive on pages with
-    // many videos.  Hover/play/metadata already cover the immediate cases;
-    // this slow safety net only runs while the tab is visible.
-    setInterval(() => { if (!document.hidden) scanVisibleVideo(); }, 1200);
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) scanVisibleVideo(); });
   }
 
   function videoFetchText(url) {
@@ -9959,22 +12450,51 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     return null;
   }
 
-  function youtubePlayerResponse() {
+  /** Video id of the page currently loaded in the address bar. */
+  function youtubePageVideoId() {
     try {
-      if (window.ytInitialPlayerResponse && (window.ytInitialPlayerResponse.captions || window.ytInitialPlayerResponse.streamingData)) return window.ytInitialPlayerResponse;
-      const player = document.querySelector('#movie_player');
-      if (player && typeof player.getPlayerResponse === 'function') {
-        const response = player.getPlayerResponse();
-        if (response && (response.captions || response.streamingData)) return response;
+      if (/youtu\.be$/i.test(String(location.hostname || ''))) {
+        const short = String(location.pathname || '').match(/^\/([\w-]{6,})/);
+        if (short) return short[1];
       }
+      const query = new URLSearchParams(location.search).get('v');
+      if (query) return query;
+      const path = String(location.pathname || '').match(/\/(?:shorts|live|embed|v)\/([\w-]{6,})/);
+      if (path) return path[1];
+    } catch (e) { /* ignore */ }
+    return '';
+  }
+
+  /**
+   * A player response belongs to the current page only when it names the same
+   * video.  After SPA navigation `window.ytInitialPlayerResponse` keeps the
+   * first video of the tab, which used to make the summary read the previous
+   * video's captions / audio / playability status.
+   */
+  function youtubeResponseMatchesPage(response) {
+    if (!response) return false;
+    const expected = youtubePageVideoId();
+    if (!expected) return true;
+    const actual = String(response.videoDetails && response.videoDetails.videoId || '');
+    return !actual || actual === expected;
+  }
+
+  function youtubePlayerResponse() {
+    const candidates = [];
+    try {
+      const player = document.querySelector('#movie_player');
+      if (player && typeof player.getPlayerResponse === 'function') candidates.push(player.getPlayerResponse());
+    } catch (e) { /* ignore */ }
+    try { if (window.ytInitialPlayerResponse) candidates.push(window.ytInitialPlayerResponse); } catch (e) { /* ignore */ }
+    try {
       const ytplayer = window.ytplayer || (window.ytcfg && window.ytcfg.get && window.ytcfg.get('PLAYER_CONFIG'));
       const args = ytplayer && ytplayer.config && ytplayer.config.args;
       const raw = args && (args.raw_player_response || args.player_response);
-      if (raw) {
-        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
-        if (parsed && (parsed.captions || parsed.streamingData)) return parsed;
-      }
+      if (raw) candidates.push(typeof raw === 'string' ? JSON.parse(raw) : raw);
     } catch (e) { /* ignore */ }
+    for (const response of candidates) {
+      if (response && (response.captions || response.streamingData) && youtubeResponseMatchesPage(response)) return response;
+    }
     const readObject = (source, start) => {
       if (start < 0) return null;
       let depth = 0;
@@ -10007,7 +12527,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       if (assignment < 0) continue;
       const start = source.indexOf('{', assignment);
       const parsed = readObject(source, start);
-      if (parsed && (parsed.captions || parsed.streamingData)) return parsed;
+      if (parsed && (parsed.captions || parsed.streamingData) && youtubeResponseMatchesPage(parsed)) return parsed;
     }
     return null;
   }
@@ -10026,9 +12546,33 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     for (let attempt = 0; attempt < 6; attempt++) {
       await sleep(350);
       const nodes = Array.from(document.querySelectorAll('ytd-transcript-segment-renderer, [class*="transcript-segment"], [class*="transcript"] [class*="segment"]'));
-      const lines = nodes.map(node => String(node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+      const lines = [];
+      const cues = [];
+      for (const node of nodes) {
+        const raw = String(node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!raw) continue;
+        const stampNode = typeof node.querySelector === 'function' ? node.querySelector('.segment-timestamp, [class*="timestamp"]') : null;
+        const stampText = String((stampNode && stampNode.textContent) || '').trim();
+        const match = stampText.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/) || raw.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s+/);
+        let line = raw;
+        if (stampNode) {
+          const bodyNode = node.querySelector('.segment-text, [class*="segment-text"]');
+          if (bodyNode && String(bodyNode.textContent || '').trim()) line = String(bodyNode.textContent).replace(/\s+/g, ' ').trim();
+        } else if (match) {
+          line = raw.slice(match[0].length).trim();
+        }
+        if (!line) continue;
+        lines.push(line);
+        if (match) {
+          const hasHours = !!match[3];
+          const start = (hasHours ? Number(match[1]) || 0 : 0) * 3600
+            + (hasHours ? Number(match[2]) || 0 : Number(match[1]) || 0) * 60
+            + (hasHours ? Number(match[3]) || 0 : Number(match[2]) || 0);
+          cues.push({ start, end: start + 4, text: line });
+        }
+      }
       const text = dedupeTranscript(lines).slice(0, 24000);
-      if (text.length >= 30) return { text, source: 'YouTube 字幕面板' };
+      if (text.length >= 30) return { text, cues, source: 'YouTube 字幕面板' };
     }
     return null;
   }
@@ -10058,12 +12602,12 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       let settled = false;
       const finish = value => { if (settled) return; settled = true; window.removeEventListener('message', onMessage); clearTimeout(timer); resolve(String(value || '')); };
       const onMessage = event => {
-        if (event.source !== window || !event.data || event.data.source !== 'LPS_YT_AUDIO_RESULT' || event.data.id !== id) return;
+        if (event.source !== window || !event.data || event.data.source !== 'LPS_YT_AUDIO_RESULT' || event.data.id !== id || event.data.token !== HOOK_TOKEN) return;
         finish(event.data.ok ? event.data.url : '');
       };
       const timer = setTimeout(() => finish(''), 4000);
       window.addEventListener('message', onMessage);
-      try { window.postMessage({ source: 'LPS_YT_AUDIO', id }, '*'); } catch (e) { finish(''); }
+      try { window.postMessage({ source: 'LPS_YT_AUDIO', id, token: HOOK_TOKEN, videoId: youtubePageVideoId() }, '*'); } catch (e) { finish(''); }
     });
   }
 
@@ -10096,13 +12640,13 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       let settled = false;
       const finish = value => { if (settled) return; settled = true; window.removeEventListener('message', onMessage); clearTimeout(timer); resolve(value); };
       const onMessage = event => {
-        if (event.source !== window || !event.data || event.data.source !== 'LPS_YT_SUBTITLE_RESULT' || event.data.id !== id) return;
+        if (event.source !== window || !event.data || event.data.source !== 'LPS_YT_SUBTITLE_RESULT' || event.data.id !== id || event.data.token !== HOOK_TOKEN) return;
         if (!event.data.ok || !String(event.data.text || '').trim()) { finish(null); return; }
-        finish({ text: dedupeTranscript(String(event.data.text).split(/\n+/)), source: 'YouTube 字幕' });
+        finish({ text: dedupeTranscript(String(event.data.text).split(/\n+/)), cues: Array.isArray(event.data.cues) ? event.data.cues : [], source: 'YouTube 字幕' });
       };
       const timer = setTimeout(() => finish(null), 6000);
       window.addEventListener('message', onMessage);
-      try { window.postMessage({ source: 'LPS_YT_SUBTITLE', id }, '*'); } catch (e) { finish(null); }
+      try { window.postMessage({ source: 'LPS_YT_SUBTITLE', id, token: HOOK_TOKEN, videoId: youtubePageVideoId() }, '*'); } catch (e) { finish(null); }
     });
   }
 
@@ -10113,13 +12657,13 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       let settled = false;
       const finish = value => { if (settled) return; settled = true; window.removeEventListener('message', onMessage); clearTimeout(timer); resolve(value); };
       const onMessage = event => {
-        if (event.source !== window || !event.data || event.data.source !== 'LPS_YT_TRANSCRIPT_RESULT' || event.data.id !== id) return;
+        if (event.source !== window || !event.data || event.data.source !== 'LPS_YT_TRANSCRIPT_RESULT' || event.data.id !== id || event.data.token !== HOOK_TOKEN) return;
         if (!event.data.ok || !String(event.data.text || '').trim()) { finish(null); return; }
-        finish({ text: dedupeTranscript(String(event.data.text).split(/\n+/)), source: 'YouTube 字幕面板' });
+        finish({ text: dedupeTranscript(String(event.data.text).split(/\n+/)), cues: Array.isArray(event.data.cues) ? event.data.cues : [], source: 'YouTube 字幕面板' });
       };
       const timer = setTimeout(() => finish(null), 4000);
       window.addEventListener('message', onMessage);
-      try { window.postMessage({ source: 'LPS_YT_TRANSCRIPT', id }, '*'); } catch (e) { finish(null); }
+      try { window.postMessage({ source: 'LPS_YT_TRANSCRIPT', id, token: HOOK_TOKEN, videoId: youtubePageVideoId() }, '*'); } catch (e) { finish(null); }
     });
   }
 
@@ -10237,7 +12781,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       let settled = false;
       const finish = value => { if (settled) return; settled = true; window.removeEventListener('message', onMessage); resolve(value || {}); };
       const onMessage = event => {
-        if (event.source !== window || !event.data || event.data.source !== 'LPS_BILI_SUBTITLE_RESULT' || event.data.id !== id) return;
+        if (event.source !== window || !event.data || event.data.source !== 'LPS_BILI_SUBTITLE_RESULT' || event.data.id !== id || event.data.token !== HOOK_TOKEN) return;
         finish({
           subtitles: Array.isArray(event.data.subtitles) ? event.data.subtitles : [],
           text: String(event.data.text || ''),
@@ -10245,7 +12789,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         });
       };
       window.addEventListener('message', onMessage);
-      try { window.postMessage({ source: 'LPS_BILI_SUBTITLE', id, bvid, cid, wbiQuery: wbiQuery || '' }, '*'); } catch (e) { finish({}); return; }
+      try { window.postMessage({ source: 'LPS_BILI_SUBTITLE', id, token: HOOK_TOKEN, bvid, cid, wbiQuery: wbiQuery || '' }, '*'); } catch (e) { finish({}); return; }
       setTimeout(() => finish({}), 3500);
     });
   }
@@ -10256,11 +12800,11 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       let settled = false;
       const finish = url => { if (settled) return; settled = true; window.removeEventListener('message', onMessage); resolve(url || ''); };
       const onMessage = event => {
-        if (event.source !== window || !event.data || event.data.source !== 'LPS_BILI_AUDIO_RESULT' || event.data.id !== id) return;
+        if (event.source !== window || !event.data || event.data.source !== 'LPS_BILI_AUDIO_RESULT' || event.data.id !== id || event.data.token !== HOOK_TOKEN) return;
         finish(event.data.url || '');
       };
       window.addEventListener('message', onMessage);
-      try { window.postMessage({ source: 'LPS_BILI_RESOLVE', id, url: location.href }, '*'); } catch (e) { finish(''); return; }
+      try { window.postMessage({ source: 'LPS_BILI_RESOLVE', id, token: HOOK_TOKEN, url: location.href }, '*'); } catch (e) { finish(''); return; }
       setTimeout(() => finish(''), 10000);
     });
   }
@@ -10356,6 +12900,133 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     return pageTranscriptFallback(video) || { text: '', source: '' };
   }
 
+  /* ---- summary cache (per page load) ---------------------------------- */
+  /**
+   * Closing the AI panel and clicking 总结 again must show the previous result
+   * instead of paying for another request.  The cache lives in memory, so a page
+   * reload starts fresh; on feeds like Douyin the key also carries the current
+   * video id, so switching clips still produces a new summary.
+   */
+  const summaryCache = new Map();
+  const SUMMARY_CACHE_LIMIT = 24;
+
+  function normalizedPageUrl() {
+    try {
+      const url = new URL(location.href);
+      ['vd_source', 'spm_id_from', 'from', 'share_source', 'share_medium', 'share_plat',
+        'share_session_id', 'share_tag', 'timestamp', 'unique_k', 'bbid', 'ts', 'is_story_h5'
+      ].forEach(name => url.searchParams.delete(name));
+      url.hash = '';
+      return url.href;
+    } catch (e) { return String(location.href || ''); }
+  }
+
+  /** Identity of the video currently on screen (feeds reuse one URL). */
+  function videoIdentityFor(video) {
+    const node = video || null;
+    try {
+      if (node && /douyin\.com|iesdouyin\.com/i.test(location.hostname) && typeof currentDouyinAwemeId === 'function') {
+        const id = currentDouyinAwemeId(node);
+        if (id) return 'aweme:' + id;
+      }
+    } catch (e) { /* ignore */ }
+    try {
+      if (/youtube\.com|youtu\.be/i.test(location.hostname)) {
+        const id = youtubePageVideoId();
+        if (id) return 'yt:' + id;
+      }
+    } catch (e) { /* ignore */ }
+    try {
+      if (/x\.com|twitter\.com/i.test(location.hostname) && typeof anchorMediaToken === 'function') {
+        const media = anchorMediaToken(node);
+        if (media) return 'x:' + media;
+      }
+    } catch (e) { /* ignore */ }
+    try {
+      const src = String(node && (node.currentSrc || node.src) || '');
+      if (src && !/^blob:/i.test(src) && !/^data:/i.test(src)) {
+        const url = new URL(src, location.href);
+        return 'src:' + url.origin + url.pathname;
+      }
+      if (/^blob:/i.test(src)) {
+        // Two MSE players on one feed can share the same rounded duration;
+        // the blob URL distinguishes them within the page lifetime.
+        const seconds = Number(node && node.duration);
+        return 'blob:' + src.slice(5) + '|' + (Number.isFinite(seconds) ? Math.round(seconds) : 0);
+      }
+    } catch (e) { /* ignore */ }
+    const duration = Number(node && node.duration);
+    return 'duration:' + (Number.isFinite(duration) ? Math.round(duration) : 0);
+  }
+
+  function summaryCacheKey(kind, video) {
+    const page = normalizedPageUrl();
+    return kind === 'text' ? 'text|' + page : kind + '|' + page + '|' + videoIdentityFor(video);
+  }
+
+  function currentVideoForSummary(item) {
+    return (item && item.anchorVideo)
+      || (item && item.videoState && item.videoState.info && item.videoState.info.video)
+      || null;
+  }
+
+  function rememberSummary(item, kind, answer) {
+    const text = String(answer || '').trim();
+    if (!item || !text) return;
+    const state = kind === 'video' ? item.videoState : item.mediaState;
+    const key = summaryCacheKey(kind, currentVideoForSummary(item));
+    item.summaryCacheKey = key;
+    summaryCache.set(key, {
+      answer: text,
+      title: String(item.title || document.title || ''),
+      cues: state && Array.isArray(state.transcriptCues) ? state.transcriptCues.slice(0, 1500) : [],
+      duration: Number(state && state.transcriptDuration) || 0,
+      at: Date.now()
+    });
+    if (summaryCache.size > SUMMARY_CACHE_LIMIT) summaryCache.delete(summaryCache.keys().next().value);
+  }
+
+  /** Paint a cached summary into the panel; returns false when there is none. */
+  function applyCachedSummary(item, kind) {
+    const state = kind === 'video' ? item && item.videoState : item && item.mediaState;
+    if (!state) return false;
+    const key = summaryCacheKey(kind, currentVideoForSummary(item));
+    const hit = summaryCache.get(key);
+    if (!hit || !hit.answer) return false;
+    item.summaryCacheKey = key;
+    state.answer = hit.answer;
+    state.busy = false;
+    state.error = '';
+    state.transcriptCues = Array.isArray(hit.cues) ? hit.cues : [];
+    state.transcriptDuration = Number(hit.duration) || 0;
+    const ui = item.ui || {};
+    const out = kind === 'video' ? ui.videoOut : ui.mediaOut;
+    const status = kind === 'video' ? ui.videoStatus : ui.mediaStatus;
+    const meta = kind === 'video' ? ui.videoMeta : ui.mediaMeta;
+    if (out) {
+      out.classList.remove('streaming');
+      out.classList.add('markdown');
+      out.innerHTML = renderSummaryMarkdown(hit.answer);
+      if (typeof decorateSummaryTimestamps === 'function') decorateSummaryTimestamps(item, out);
+      if (typeof refreshSummaryToc === 'function') refreshSummaryToc(item);
+      if (typeof hideStreamDots === 'function') hideStreamDots(item);
+      out.dataset.tone = 'good';
+    }
+    if (status) { status.textContent = '已使用上次总结 · 刷新页面后重新生成'; status.classList.remove('streaming'); }
+    if (meta) meta.textContent = '上次总结于 ' + new Date(hit.at).toLocaleString() + ' · 共 ' + hit.answer.length + ' 字';
+    if (kind === 'video') {
+      if (ui.videoProgress) ui.videoProgress.style.width = '100%';
+      if (ui.videoPercent) ui.videoPercent.textContent = '100%';
+    } else {
+      if (ui.mediaProgress) ui.mediaProgress.style.width = '100%';
+      if (ui.mediaPercent) ui.mediaPercent.textContent = '100%';
+    }
+    if (typeof syncFollowupVisibility === 'function') syncFollowupVisibility(item);
+    if (typeof updateSummaryLoading === 'function') updateSummaryLoading(item, 100, '已使用上次总结');
+    if (typeof revealSummaryWindow === 'function') setTimeout(() => revealSummaryWindow(item), 120);
+    return true;
+  }
+
   function openQuickVideoSummary(video) {
     if (!video || !video.isConnected) video = findActiveVideoElement();
     if (!video) return;
@@ -10368,6 +13039,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     const title = String(document.title || '视频总结').slice(0, 180);
     const item = openWindow('', title, null, point, { bare: true });
     if (!item) return;
+    closeOtherSummaryWindows(item);
     item.summaryProtected = true;
     item.anchorVideo = video;
     item.videoState = {
@@ -10392,6 +13064,53 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     startVideoSummary(item);
   }
 
+  function summaryTimeText(seconds) {
+    if (window.__LPS_SF__) return window.__LPS_SF__.summaryTimeText(seconds);
+    const raw = Number(seconds);
+    const total = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const sec = total % 60;
+    return (h ? String(h) + ':' : '') + String(m).padStart(2, '0') + ':' + String(sec).padStart(2, '0');
+  }
+
+  function summaryCuesOf(item) {
+    return window.__LPS_SF__ ? window.__LPS_SF__.summaryCuesOf(item) : [];
+  }
+
+  function timestampedTranscript(state, fallbackText) {
+    return window.__LPS_SF__ ? window.__LPS_SF__.timestampedTranscript(state, fallbackText) : String(fallbackText || '');
+  }
+
+  function summaryCuesFromChunks(parts, chunkSeconds, duration) {
+    return window.__LPS_SF__ ? window.__LPS_SF__.summaryCuesFromChunks(parts, chunkSeconds, duration) : [];
+  }
+
+  function summaryCueStartForHeading(text, cues) {
+    return window.__LPS_SF__ ? window.__LPS_SF__.summaryCueStartForHeading(text, cues) : null;
+  }
+
+  function makeSummaryTimeButton(item, seconds, estimated) {
+    if (window.__LPS_SF__) return window.__LPS_SF__.makeSummaryTimeButton(item, seconds, estimated);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'md-time';
+    button.textContent = summaryTimeText(seconds);
+    return button;
+  }
+
+  function seekSummaryVideo(item, seconds, button) {
+    if (window.__LPS_SF__) return window.__LPS_SF__.seekSummaryVideo(item, seconds, button);
+  }
+
+  function ensureTextSummaryHeadings(item, out) {
+    return window.__LPS_SF__ ? window.__LPS_SF__.ensureTextSummaryHeadings(item, out) : 0;
+  }
+
+  function decorateSummaryTimestamps(item, out) {
+    if (window.__LPS_SF__) window.__LPS_SF__.decorateSummaryTimestamps(item, out);
+  }
+
   function renderVideoSummaryPanel(item) {
     item.panelMode = 'video';
     const body = panelFrame(item, '视频总结', 'close');
@@ -10410,6 +13129,9 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       if (!text) { toast(item, '还没有可复制的总结'); return; }
       copySummaryText(item, text, '已复制总结');
     });
+    const longImage = el('button', 'text-button', '导出长图');
+    longImage.type = 'button';
+    longImage.addEventListener('click', () => exportSummaryLongImage(item, 'video'));
     const videoDownload = el('button', 'text-button summary-action-secondary', '下载视频');
     videoDownload.type = 'button';
     videoDownload.hidden = true;
@@ -10427,11 +13149,11 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     subtitleDownload.addEventListener('click', () => downloadSummarySubtitles(item));
     const retry = el('button', 'text-button', '重新总结');
     retry.type = 'button';
-    retry.addEventListener('click', () => startVideoSummary(item));
+    retry.addEventListener('click', () => startVideoSummary(item, { force: true }));
     actions.appendChild(videoDownload);
     actions.appendChild(audioDownload);
     actions.appendChild(subtitleDownload);
-    actions.appendChild(copy);
+    actions.appendChild(copy); actions.appendChild(longImage);
     actions.appendChild(retry);
     if (typeof addSummaryAppearance === 'function') addSummaryAppearance(item, actions);
     const scroll = el('div', 'summary-scroll');
@@ -10454,7 +13176,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     item.ui.downloadProgressBar = downloadProgress.bar;
     item.ui.downloadProgressText = downloadProgress.text;
     if (typeof applySummaryTextStyle === 'function') applySummaryTextStyle(item, out);
-    if (state.answer) { out.innerHTML = markdownToHtml(state.answer); if (typeof refreshSummaryToc === 'function') refreshSummaryToc(item); }
+    if (state.answer) { out.innerHTML = renderSummaryMarkdown(state.answer); decorateSummaryTimestamps(item, out); if (typeof refreshSummaryToc === 'function') refreshSummaryToc(item); }
     else if (state.error) { out.textContent = state.error; out.dataset.tone = 'bad'; }
     else out.textContent = '正在读取视频字幕…';
     if (state.error) status.textContent = '未能读取字幕';
@@ -10471,9 +13193,22 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     const video = info && info.video;
     if (!video) return false;
     const candidates = typeof scanMediaCandidates === 'function' ? scanMediaCandidates() : [];
-    const src = String((info && info.videoUrl) || (video.currentSrc || video.src) || '');
+    const src = String((video.currentSrc || video.src) || (info && info.videoUrl) || '');
     const srcKind = src ? (typeof mediaUrlKind === 'function' ? mediaUrlKind(src, 'video') : 'video') : 'stream';
     if (src) info.videoUrl = src;
+    if (src && !candidates.some(candidate => candidate.element === video && candidate.url === src)) {
+      // The clicked player is the anchor for selection; keep it in the list
+      // even when the viewport/size filters in scanMediaCandidates skipped it.
+      candidates.unshift({
+        element: video,
+        kind: srcKind === 'audio' ? 'audio' : 'video',
+        url: src,
+        srcKind,
+        duration: Number(video.duration) || 0,
+        title: info.title || '',
+        visible: true
+      });
+    }
     item.mediaState = {
       busy: false,
       cancelled: false,
@@ -10497,7 +13232,8 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     return true;
   }
 
-  function startVideoSummary(item) {
+  function startVideoSummary(item, options) {
+    if (!(options && options.force) && applyCachedSummary(item, 'video')) return;
     if (!item || item.closed || !item.videoState) return;
     const state = item.videoState;
     if (state.busy) return;
@@ -10625,15 +13361,17 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       if (typeof revealSummaryWindow === 'function') revealSummaryWindow(item);
       return;
     }
+    const timedText = timestampedTranscript(state, transcript);
     const request = {
       action: 'summary',
-      text: String(transcript || '').slice(0, 20000),
+      text: timedText.slice(0, 26000),
+      timestamps: summaryCuesOf(item).length > 0,
       title: state.info && state.info.title || '',
       url: state.info && state.info.url || '',
       provider: vendorId,
       endpoint: cfg.endpoint,
       model: selected,
-      summaryPrompt: '以下正文实际上是一段完整视频的字幕/语音转写，不是空内容。请直接依据它总结视频主题、要点和结论，不要回答“没有内容”或要求用户补充字幕。'
+      summaryPrompt: '以下正文实际上是一段完整视频的字幕/语音转写，不是空内容。请直接依据它总结视频主题、要点和结论，不要回答“没有内容”或要求用户补充字幕。' + SUMMARY_OVERVIEW_PROMPT
     };
     try {
       EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:ai', request }, response => {
@@ -10657,7 +13395,8 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
           return;
         }
         state.answer = String(response.text || '');
-        out.innerHTML = markdownToHtml(state.answer);
+        rememberSummary(item, 'video', state.answer);
+        out.innerHTML = renderSummaryMarkdown(state.answer); decorateSummaryTimestamps(item, out);
         out.classList.add('markdown');
         out.dataset.tone = 'good';
         const totalElapsed = state.startedAt ? Math.max(0.1, (Date.now() - state.startedAt) / 1000).toFixed(1) : '';
@@ -10744,15 +13483,18 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       watchdog = setTimeout(() => finishOnce(() => fallbackVideoSummary(item, transcript, '文本模型 90 秒没有返回新内容')), 90000);
     };
     armWatchdog();
+    const timedText = timestampedTranscript(state, transcript);
     const request = {
       action: 'video',
-      text: String(transcript || '').slice(0, 20000),
+      style: summaryStylePrompt(),
+      text: timedText.slice(0, 26000),
+      timestamps: summaryCuesOf(item).length > 0,
       title: state.info.title || '',
       url: state.info.url || '',
       provider: vendorId,
       endpoint: cfg.endpoint,
       model: selected,
-      summaryPrompt: '以下文本是完整的视频字幕/语音转写，不是空内容。请直接依据它总结视频主题、要点和结论，不要回答“没有内容”或要求用户补充字幕。'
+      summaryPrompt: '以下文本是完整的视频字幕/语音转写，不是空内容。请直接依据它总结视频主题、要点和结论，不要回答“没有内容”或要求用户补充字幕。' + SUMMARY_OVERVIEW_PROMPT
     };
     if (!EXT || !EXT.runtime || !EXT.runtime.connect) {
       if (watchdog) clearTimeout(watchdog);
@@ -10775,20 +13517,33 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       if (finished) return;
       const out = currentOut();
       if (!out) return;
-      out.innerHTML = markdownToHtml(state.answer);
+      // Streaming replaces the answer HTML; keep the reader's scroll position
+      // and do not rebuild the TOC on every tick (that caused visible flicker
+      // while the summary was still loading).
+      const scroller = item.ui && item.ui.panel && item.ui.panel.querySelector('.summary-scroll');
+      bindSummaryStreamScroll(item, scroller);
+      if (scroller && Date.now() - (item._lastSummaryScrollAt || 0) < 220) {
+        clearTimeout(item._streamDeferred);
+        item._streamDeferred = setTimeout(() => { item._streamDeferred = 0; renderPartial(); }, 260);
+        return;
+      }
+      const prevTop = scroller ? scroller.scrollTop : 0;
+      const stick = scroller ? (prevTop + scroller.clientHeight >= scroller.scrollHeight - 16) : false;
+      out.innerHTML = renderSummaryMarkdown(state.answer); decorateSummaryTimestamps(item, out);
       out.classList.add('markdown');
       if (typeof showStreamDots === 'function') showStreamDots(item, out);
+      scrollSummaryPane(item, scroller, stick ? scroller.scrollHeight : prevTop);
+      refreshStreamingSummaryToc(item, out);
+      if (typeof item._tocSync === 'function') { try { item._tocSync(); } catch (e) { /* ignore */ } }
     };
     const scheduleRender = () => {
       if (renderTimer) return;
       renderTimer = setTimeout(() => {
         renderTimer = 0;
         renderPartial();
-        // Streaming replaces the answer HTML on every tick; keep the TOC in
-        // sync so the active chapter and sticky heading stay accurate.
-        const out = currentOut();
-        if (out && typeof refreshSummaryToc === 'function' && collectSummaryHeadings(out).length >= TOC_MIN_HEADINGS) refreshSummaryToc(item);
-      }, 60);
+        // The TOC is rebuilt once when streaming finishes; doing it on every
+        // tick made the loading panel flicker while scrolling.
+      }, 120);
     };
     port.onMessage.addListener(msg => {
       if (!msg || finished) return;
@@ -10816,7 +13571,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
             out.classList.add('markdown');
             out.dataset.tone = 'good';
             if (!state.answer) out.textContent = 'AI 没有返回内容。';
-            else { out.innerHTML = markdownToHtml(state.answer); if (typeof refreshSummaryToc === 'function') refreshSummaryToc(item); }
+            else { out.innerHTML = renderSummaryMarkdown(state.answer); decorateSummaryTimestamps(item, out); if (typeof refreshSummaryToc === 'function') refreshSummaryToc(item); }
           }
           if (typeof hideStreamDots === 'function') hideStreamDots(item);
           if (meta) meta.textContent = '总结来源：' + (state.source || '字幕') + ' · 生成完成 · 用时 ' + Number(msg.elapsed || ((Date.now() - started) / 1000)).toFixed(1) + ' 秒' + (msg.model ? ' · ' + msg.model : '') + (state.startedAt ? ' · 总耗时 ' + Math.max(0.1, (Date.now() - state.startedAt) / 1000).toFixed(1) + ' 秒' : '');
@@ -10848,6 +13603,12 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
   }
 
   installVideoSummary();
+  installImageOcr();
+  installArticleHeadingLink();
+  // Arm per-tab header sniffing as soon as the page renders a media element.
+  // Pages without media only keep a short-lived observer, so idle tabs pay
+  // nothing after the initial load window.
+  armBackgroundSniffingForMedia();
 
 
   /* ==================================================================================
@@ -10855,17 +13616,18 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
    *  媒体候选 -> 直链 / Blob / HLS 提取 -> SiliconFlow ASR -> 文本模型总结。
    *  当前页没有媒体时自动降级到网页文本总结。
    * ================================================================================== */
+  // Shared output contract for every video/audio summary (ASR transcript,
+  // subtitles and the non-streaming fallback): a ~200-character overall
+  // overview paragraph comes first, then the existing timestamped sections.
+  const SUMMARY_OVERVIEW_PROMPT = `
+
+【输出顺序与结构】
+1. 总体概括（放在最前面）：先用一段约 200 字（180–220 字）的完整段落概括整个视频的核心主题、主要观点和结论。这一段不要加标题、不要用列表、不要写时间戳。
+2. 分段细则（紧接在总体概括之后）：用 Markdown 的 ## 二级标题按视频时间顺序分节，完整保留每个时间段的细则、论据、案例和数据，不要因为篇幅省略或合并后面的时间段。每个 ## 二级标题、每个独立段落和每个要点（列表项）的开头用 [mm:ss] 标注对应时间，句首标注时间戳（如 [03:12]）；时间只能放在标题或段落的最前面，不要写在句子或段落中间；时间必须直接照抄转写文本行首出现过的 [mm:ss]，不要自行换算、改写或编造；若输入文本行首没有 [mm:ss]，则不要添加时间戳。分段细则的时间戳必须覆盖视频从开头到结尾的完整时长，不能只标到前几分钟。`;
   const MEDIA_VIDEO_PROMPT = `你是专业的视频内容分析师。我会提供一段视频的字幕或语音转录文本，请总结这个视频讲了什么。
 
 【输入说明】
-文本来自自动语音识别，可能有错别字、标点缺失、口语重复，请自行理解修正；若带时间戳，请利用它定位关键内容。
-
-【请依次输出】
-1. 一句话概括：不超过 30 字，说明视频核心内容。
-2. 内容概要：200–400 字，讲清主题、讲述者的主要观点，以及支撑观点的论据、案例或数据。
-3. 关键要点：3–7 条，每条一句话，按视频出现顺序排列，句末标注时间戳（如 [03:12]）。
-4. 结论：视频给出的结论、建议或号召；若无，写“视频未给出明确结论”。
-5. 观看价值：这个视频适合谁看，看完能获得什么。
+文本来自自动语音识别，可能有错别字、标点缺失、口语重复，请自行理解修正；若带时间戳，请利用它定位关键内容。${SUMMARY_OVERVIEW_PROMPT}
 
 【要求】
 - 只依据我提供的文本，不引入外部信息，不推测未提及的画面内容。
@@ -10923,17 +13685,69 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
   const genericCapturedUrls = [];
   const douyinDetailCache = new Map();
   const douyinPageDataCache = new Map();
+  let backgroundCapturedEntries = [];
+  let backgroundCapturedAt = 0;
+
+  function isMediaSegmentUrl(url) {
+    const value = String(url || '');
+    return /\.(?:ts|m4s|key)(?:$|[?#])/i.test(value)
+      || /(?:^|\/)(?:init|seg|segment|chunk|frag|part)[-_]?\d*\.(?:mp4|m4s|ts)(?:$|[?#])/i.test(value);
+  }
+
+  function normalizeCapturedEntries(reply) {
+    const urls = reply && Array.isArray(reply.urls) ? reply.urls : [];
+    return urls.filter(entry => entry && entry.url && /^https?:\/\//i.test(String(entry.url))
+      && typeof isSafeRemoteUrl === 'function' && isSafeRemoteUrl(entry.url)
+      && !/^blob:/i.test(String(entry.url)));
+  }
+
+  /** Pull the worker's webRequest sniff list (covers frames & pre-hook loads). */
+  async function refreshBackgroundCaptured(force) {
+    if (!EXT || !EXT.runtime || typeof EXT.runtime.sendMessage !== 'function') return backgroundCapturedEntries;
+    syncCapturedMediaPage();
+    if (!force && backgroundCapturedAt && Date.now() - backgroundCapturedAt < 1200) return backgroundCapturedEntries;
+    try {
+      const reply = await new Promise(resolve => {
+        let done = false;
+        const finish = value => { if (done) return; done = true; clearTimeout(timer); resolve(value); };
+        const timer = setTimeout(() => finish(null), 1200);
+        try {
+          EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:getCapturedMedia' }, response => {
+            try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+            finish(response || null);
+          });
+        } catch (e) { finish(null); }
+      });
+      // Replace (not merge) so captures cleared by a navigation disappear too.
+      if (reply && Array.isArray(reply.urls)) {
+        backgroundCapturedEntries = normalizeCapturedEntries(reply);
+        backgroundCapturedAt = Date.now();
+      }
+      return backgroundCapturedEntries;
+    } catch (e) { return backgroundCapturedEntries; }
+  }
+
+  function capturedMediaCandidates() {
+    return backgroundCapturedEntries.filter(entry => entry && entry.url && entry.kind !== 'segment' && !isMediaSegmentUrl(entry.url));
+  }
 
   window.addEventListener('message', event => {
     if (event.source !== window || !event.data) return;
     const source = event.data.source;
+    if (source === 'LPS_MEDIA_HOOK_READY' || source === 'LPS_DOUYIN_HOOK_READY') {
+      announceHookToken();
+      return;
+    }
+    if (source !== 'LPS_DOUYIN_MEDIA' && source !== 'LPS_MEDIA_URL') return;
+    // Only a hook that received our HELLO knows the per-document token.
+    if (event.data.token !== HOOK_TOKEN) return;
     if (source === 'LPS_DOUYIN_MEDIA') {
       const url = String(event.data.url || '');
       if (isSafeRemoteUrl(url) && !douyinCapturedUrls.includes(url)) {
         douyinCapturedUrls.unshift(url);
         if (douyinCapturedUrls.length > 30) douyinCapturedUrls.length = 30;
       }
-    } else if (source === 'LPS_MEDIA_URL') {
+    } else {
       const url = String(event.data.url || '');
       if (isSafeRemoteUrl(url) && !genericCapturedUrls.includes(url)) {
         genericCapturedUrls.unshift(url);
@@ -10942,9 +13756,18 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     }
   });
 
+  // Share the document token with hooks injected at document_start.  Whichever
+  // of content script / hook runs first, the READY message or this call closes
+  // the handshake.
+  announceHookToken();
+
   function ensureGenericMediaHook() {
     if (!EXT || !EXT.runtime || !EXT.runtime.sendMessage) return;
+    ensureBackgroundSniffing();
     try { EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:installMediaHook' }, () => { try { void EXT.runtime.lastError; } catch (e) { /* ignore */ } }); } catch (e) { /* ignore */ }
+    // The hook may already be loaded (or guarded against double injection);
+    // hand it the document token so its captured-media pushes are accepted.
+    announceHookToken();
   }
 
   function ensureSummaryLoading() {
@@ -11317,13 +14140,37 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     return out;
   }
 
+  let capturedMediaPageKey = '';
+  /**
+   * SPA sites keep the same content-script instance across navigations.  Drop
+   * URLs captured for the previous page so they cannot become candidates for
+   * the newly opened video.
+   */
+  function syncCapturedMediaPage() {
+    let key = '';
+    try { key = String(location.pathname || '') + String(location.search || ''); } catch (e) { key = ''; }
+    if (!capturedMediaPageKey) { capturedMediaPageKey = key; return false; }
+    if (key === capturedMediaPageKey) return false;
+    capturedMediaPageKey = key;
+    genericCapturedUrls.length = 0;
+    douyinCapturedUrls.length = 0;
+    backgroundCapturedEntries = [];
+    backgroundCapturedAt = 0;
+    try { window.postMessage({ source: 'LPS_MEDIA_URL_CLEAR' }, '*'); } catch (e) { /* ignore */ }
+    try { window.postMessage({ source: 'LPS_DOUYIN_MEDIA_CLEAR' }, '*'); } catch (e) { /* ignore */ }
+    return true;
+  }
+
   function scanMediaCandidates() {
+    syncCapturedMediaPage();
     const list = [];
     const douyinHost = /douyin\.com|iesdouyin\.com/i.test(location.hostname);
     if (/x\.com|twitter\.com/i.test(location.hostname)) {
       const directTwitter = twitterDirectMediaUrls();
       for (const url of directTwitter) {
-        list.push({ element: null, kind: 'video', url, srcKind: mediaUrlKind(url, 'video'), duration: 0, title: document.title || '', visible: true });
+        // Page-wide regex hits can belong to any tweet on the timeline; they
+        // are only usable after anchor affinity (media id) proves ownership.
+        list.push({ element: null, kind: 'video', url, srcKind: mediaUrlKind(url, 'video'), duration: 0, title: document.title || '', visible: true, unbound: true });
       }
     }
     const nodes = Array.from(document.querySelectorAll('video,audio'));
@@ -11363,60 +14210,75 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     for (const declared of pageDeclaredMediaUrls()) {
       if (list.some(candidate => candidate.url === declared.url)) continue;
       const kind = mediaUrlKind(declared.url, 'video');
-      list.push({ element: null, kind: kind === 'audio' ? 'audio' : 'video', url: declared.url, srcKind: kind === 'audio' ? 'audio' : 'direct', duration: 0, title: declared.title || document.title || '', visible: true, unbound: douyinHost });
+      list.push({ element: null, kind: kind === 'audio' ? 'audio' : 'video', url: declared.url, srcKind: kind === 'audio' ? 'audio' : 'direct', duration: 0, title: declared.title || document.title || '', visible: true, unbound: true });
     }
     list.sort((a, b) => (a.kind === 'audio' && b.kind !== 'audio' ? -1 : a.kind !== 'audio' && b.kind === 'audio' ? 1 : 0));
-    if (!list.some(candidate => candidate.url && !/^blob:/i.test(candidate.url))) {
-      const baseElement = list.find(candidate => candidate.element)?.element || null;
+    {
       const youtubeAudio = typeof youtubeAudioUrl === 'function' ? youtubeAudioUrl() : '';
-      if (youtubeAudio) list.push({ element: baseElement, kind: 'audio', url: youtubeAudio, srcKind: 'direct', duration: 0, title: document.title || '', visible: true });
-      const capturedList = genericCapturedUrls.filter(url => isSafeRemoteUrl(url) && !/\.(png|jpe?g|webp|gif|avif)(?:$|\?)/i.test(url)).slice(0, 8);
+      if (youtubeAudio && !list.some(candidate => candidate.url === youtubeAudio)) {
+        list.push({ element: null, kind: 'audio', url: youtubeAudio, srcKind: 'direct', duration: 0, title: document.title || '', visible: true, unbound: true, siteVerified: true });
+      }
       const douyinList = /douyin\.com|iesdouyin\.com/i.test(location.hostname)
         ? douyinCapturedUrls.filter(url => isSafeRemoteUrl(url) && !/\.(png|jpe?g|webp|gif|avif)(?:$|\?)/i.test(url)).slice(0, 8)
         : [];
-      for (const captured of capturedList.concat(douyinList)) {
-        const capturedKind = mediaUrlKind(captured, 'video');
-        const existing = list.find(candidate => candidate.url === captured);
+      // Always merge network-sniffed media, even when a <video> source exists:
+      // the DOM source is often a preview/ad clip or a blob while the real
+      // full stream is an HLS manifest loaded by the page itself.  Background
+      // webRequest captures also cover manifests whose URL has no `.m3u8`
+      // suffix, where `mediaUrlKind` alone would mislabel them as plain video.
+      const sniffed = capturedMediaCandidates().map(entry => {
+        const rawKind = String(entry.kind || '').toLowerCase();
+        const contentType = String(entry.contentType || '').toLowerCase();
+        let hint = (rawKind === 'hls' || rawKind === 'dash' || rawKind === 'audio') ? rawKind : '';
+        if (!hint && /mpegurl/i.test(contentType)) hint = 'hls';
+        if (!hint && /dash\+xml/i.test(contentType)) hint = 'dash';
+        if (!hint && /^audio\//i.test(contentType)) hint = 'audio';
+        return { url: String(entry.url || ''), hint };
+      }).concat(genericCapturedUrls
+        .filter(url => isSafeRemoteUrl(url) && !/\.(png|jpe?g|webp|gif|avif)(?:$|\?)/i.test(url))
+        .map(url => ({ url, hint: '' })))
+        .concat(douyinList.map(url => ({ url, hint: '' })))
+        .slice(0, 16);
+      for (const captured of sniffed) {
+        if (!captured.url || isMediaSegmentUrl(captured.url)) continue;
+        const hintKind = captured.hint || mediaUrlKind(captured.url, 'video');
+        const isAudio = hintKind === 'audio';
+        const existing = list.find(candidate => candidate.url === captured.url);
         if (existing) {
-          if (capturedKind === 'audio' && existing.kind !== 'audio') {
-            existing.kind = 'audio';
-            existing.srcKind = 'audio';
-          }
+          if (isAudio && existing.kind !== 'audio') { existing.kind = 'audio'; existing.srcKind = 'audio'; }
+          else if (!isAudio && existing.srcKind !== 'hls' && existing.srcKind !== 'dash' && (hintKind === 'hls' || hintKind === 'dash')) existing.srcKind = hintKind;
           continue;
         }
         list.push({
-          element: douyinHost ? null : baseElement,
-          kind: capturedKind === 'audio' ? 'audio' : 'video',
-          url: captured,
-          srcKind: capturedKind === 'audio' ? 'audio' : 'direct',
+          element: null,
+          kind: isAudio ? 'audio' : 'video',
+          url: captured.url,
+          srcKind: isAudio ? 'audio' : (hintKind === 'hls' || hintKind === 'dash' ? hintKind : 'direct'),
           duration: 0,
           title: document.title || '',
           visible: true,
-          unbound: douyinHost
+          unbound: true
         });
       }
       try {
         const perfList = performance.getEntriesByType('resource')
           .slice().sort((a, b) => (Number(b.startTime) || 0) - (Number(a.startTime) || 0))
           .map(entry => String(entry.name || '')).filter(name =>
-            /\.(mp3|m4a|aac|wav|ogg|opus|mp4|webm|mov|m4s)(?:$|\?)/i.test(name) ||
-            /(douyinvod|video\/tos|mime_type=video|audio\/tos|mime_type=audio|kwimgs|kwaicdn|sns-video|xhscdn|bilivideo|hdslb|googlevideo|videoplayback|tiktokcdn|tiktokv|v16-webapp|cdninstagram|fbcdn|video\.twimg\.com)/i.test(name));
+            !isMediaSegmentUrl(name) && (
+              /\.(mp3|m4a|aac|wav|ogg|opus|mp4|webm|mov|m3u8|mpd)(?:$|\?)/i.test(name) ||
+              /(douyinvod|video\/tos|mime_type=video|audio\/tos|mime_type=audio|kwimgs|kwaicdn|sns-video|xhscdn|bilivideo|hdslb|googlevideo|videoplayback|tiktokcdn|tiktokv|v16-webapp|cdninstagram|fbcdn|video\.twimg\.com|mpegurl|m3u8)/i.test(name)));
         for (const perf of perfList.slice(0, 8)) {
           const perfKind = mediaUrlKind(perf, 'video');
-          const existing = list.find(candidate => candidate.url === perf);
-          if (existing) {
-            if (perfKind === 'audio') { existing.kind = 'audio'; existing.srcKind = 'audio'; }
-            continue;
-          }
+          if (list.some(candidate => candidate.url === perf)) continue;
           list.push({
-            element: douyinHost ? null : baseElement,
+            element: null,
             kind: perfKind === 'audio' ? 'audio' : 'video',
             url: perf,
-            srcKind: perfKind === 'audio' ? 'audio' : 'direct',
+            srcKind: perfKind === 'audio' ? 'audio' : (perfKind === 'hls' || perfKind === 'dash' ? perfKind : 'direct'),
             duration: 0,
             title: document.title || '',
             visible: true,
-            unbound: douyinHost
+            unbound: true
           });
         }
       } catch (e) { /* ignore */ }
@@ -11578,7 +14440,8 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     // the same request-log token (`l`).  If the player only exposes blob:, the
     // latest audio requests are still candidates; callers must verify their
     // decoded duration against the clicked player before using them.
-    const logId = /^https?:\/\//i.test(current) ? douyinUrlParam(current, 'l') : '';
+    const directSource = /^https?:\/\//i.test(current);
+    const logId = directSource ? douyinUrlParam(current, 'l') : '';
     const isAudio = url => isSafeRemoteUrl(url)
       && !/\.(png|jpe?g|webp|gif|avif)(?:$|\?)/i.test(String(url || ''))
       && (/media-audio/i.test(url)
@@ -11604,6 +14467,12 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       if (out.length >= 8) break;
     }
     if (matched.length) return matched;
+    // A blob/MediaSource player exposes no `l` token at all, so there is no
+    // way to attribute a recent audio request to it — returning the newest
+    // audio URLs here attached another clip's track to the clicked player and
+    // made the summary sit on 180-second remote attempts for unrelated media.
+    // Its real audio comes from the MAIN-world SourceBuffer capture instead.
+    if (!directSource) return [];
     // A signed direct URL is not always accompanied by a visible audio
     // resource entry.  Keep the recent candidates as duration-checked
     // fallbacks instead of losing the only usable audio path.
@@ -11803,11 +14672,28 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     });
   }
 
-  function requestRemoteTranscript(candidate) {
+  function requestRemoteTranscript(candidate, onSlow, timeoutMs) {
     return new Promise(resolve => {
       let settled = false;
-      const finish = value => { if (settled) return; settled = true; clearTimeout(timer); resolve(value); };
-      const timer = setTimeout(() => finish({ ok: false, reason: 'timeout', detail: '远程转写超过 900 秒没有返回' }), 900000);
+      const startedAt = Date.now();
+      let slowTimer = 0;
+      const finish = value => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (slowTimer) clearInterval(slowTimer);
+        resolve(value);
+      };
+      // A remote chunked ASR can legitimately take minutes for a long video,
+      // but it must never look like an infinite spinner.  The hard cap is five
+      // minutes and the status is refreshed every 15 seconds.  Callers that
+      // only have an unverified fallback source can shorten the wait.
+      const limitMs = Math.max(5000, Number(timeoutMs) || 180000);
+      const timer = setTimeout(() => finish({ ok: false, reason: 'timeout', detail: '远程转写超过 ' + Math.round(limitMs / 1000) + ' 秒没有返回' }), limitMs);
+      slowTimer = setInterval(() => {
+        if (settled) return;
+        try { if (typeof onSlow === 'function') onSlow(Math.round((Date.now() - startedAt) / 1000)); } catch (e) { /* ignore */ }
+      }, 15000);
       if (!EXT || !EXT.runtime || !EXT.runtime.sendMessage) { finish(null); return; }
       const endpoint = aiConfig.mediaEndpoint || '';
       const key = aiConfig.mediaApiKey || (aiConfig.apiKeys && aiConfig.apiKeys.siliconflow) || '';
@@ -11817,7 +14703,8 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
           namespace: 'LPS_EXT',
           type: 'ldp:transcribeRemote',
           url: candidate.url,
-          referer: location.href,
+          referer: candidate.referer || location.href,
+          maxBytes: Number(candidate.maxBytes) || 0,
           title: document.title || '',
           endpoint,
           key,
@@ -11829,6 +14716,20 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         });
       } catch (e) { finish(null); }
     });
+  }
+
+  /**
+   * Remote ASR returns one text per fixed-length chunk (`parts`).  Turn those
+   * into timed cues; otherwise an ASR-only summary has no transcript timing at
+   * all and every timestamp in the result is a positional guess.
+   */
+  function remoteTranscriptCues(remote) {
+    if (!remote || !remote.ok) return [];
+    if (Array.isArray(remote.cues) && remote.cues.length) return remote.cues;
+    if (Array.isArray(remote.parts) && remote.parts.length) {
+      return summaryCuesFromChunks(remote.parts, remote.chunkSeconds, remote.duration);
+    }
+    return [];
   }
 
   function reactAwemeIdFromNode(root) {
@@ -11898,8 +14799,32 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         if (match) return match[1];
       } catch (e) { /* ignore */ }
     }
+    // Search-result cards wrap the player in an <a href="/video/<id>">.
+    // Walk up only while the container still holds a single player so a list
+    // container holding every result's link can never lend another card's id.
+    let card = video;
+    for (let depth = 0; card && depth < 8; depth++, card = card.parentElement) {
+      try {
+        if (String(card.tagName || '').toUpperCase() === 'A') {
+          const ownHref = String((card.getAttribute && card.getAttribute('href')) || card.href || '');
+          const ownMatch = ownHref.match(/\/(?:video|note)\/(\d{10,})/i);
+          if (ownMatch) return ownMatch[1];
+        }
+        if (typeof card.querySelectorAll !== 'function') continue;
+        const cardVideos = card.querySelectorAll('video');
+        if (cardVideos && cardVideos.length > 1) break;
+        const ids = new Set();
+        for (const link of Array.from(card.querySelectorAll('a[href]'))) {
+          const href = String((link && link.getAttribute && link.getAttribute('href')) || (link && link.href) || '');
+          const match = href.match(/\/(?:video|note)\/(\d{10,})/i);
+          if (match) ids.add(match[1]);
+        }
+        if (ids.size === 1) return Array.from(ids)[0];
+        if (ids.size > 1) break;
+      } catch (e) { /* ignore */ }
+    }
     node = video;
-    for (let depth = 0; node && depth < 4; depth++, node = node.parentElement) {
+    for (let depth = 0; node && depth < 6; depth++, node = node.parentElement) {
       const reactId = reactAwemeIdFromNode(node);
       if (reactId) return reactId;
     }
@@ -11922,6 +14847,12 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         const detailMatch = location.pathname.match(/\/video\/(\d+)/);
         const detailPlayer = anchorVideo.closest && anchorVideo.closest('.video-detail-container,[data-e2e="video-detail"]');
         if (detailMatch && detailPlayer) return detailMatch[1];
+        // Search pages open the clicked card in an in-page modal and record
+        // that clip in ?modal_id=.  Trust it only for a modal/detail player,
+        // never for the recommendation feed that keeps a stale URL.
+        const modalMatch = location.search.match(/[?&](?:modal_id|aweme_id)=(\d+)/);
+        const modalPlayer = anchorVideo.closest && anchorVideo.closest('.video-detail-container,[data-e2e="video-detail"],[role="dialog"]');
+        if (modalMatch && modalPlayer) return modalMatch[1];
       } catch (e) { /* ignore */ }
       return '';
     }
@@ -11941,6 +14872,18 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       if (id) return id;
     }
     return '';
+  }
+
+  /**
+   * SPA overlays opened from a list (search, profile, /jingxuan feed) keep the
+   * list pathname and record the opened clip only in ?modal_id= / ?aweme_id=.
+   * Unlike a stale /video/{id} pathname, this parameter is written when the
+   * overlay opens, so it is a safe fallback when the player DOM exposes no id.
+   */
+  function douyinModalClipId() {
+    try {
+      return (location.search.match(/[?&](?:modal_id|aweme_id)=(\d{10,})/) || [])[1] || '';
+    } catch (e) { return ''; }
   }
 
   function requestDouyinDetail(preferredAwemeId, anchorVideo) {
@@ -11980,7 +14923,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         resolve(value || null);
       };
       const onMessage = event => {
-        if (event.source !== window || !event.data || event.data.source !== 'LPS_DOUYIN_DETAIL_RESULT' || event.data.id !== id) return;
+        if (event.source !== window || !event.data || event.data.source !== 'LPS_DOUYIN_DETAIL_RESULT' || event.data.id !== id || event.data.token !== HOOK_TOKEN) return;
         finish(event.data.ok ? { audio: event.data.audio || [], video: event.data.video || [], title: event.data.title || '', awemeId: event.data.awemeId || '', duration: Number(event.data.duration) || 0 } : null);
       };
       const timer = setTimeout(() => finish(null), 9000);
@@ -11990,7 +14933,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
           anchorVideo.setAttribute('data-lps-current-video', '1');
           markedAnchor = true;
         }
-        window.postMessage({ source: 'LPS_DOUYIN_DETAIL', id, awemeId: explicitId || '' }, '*');
+        window.postMessage({ source: 'LPS_DOUYIN_DETAIL', id, token: HOOK_TOKEN, awemeId: explicitId || '' }, '*');
       } catch (e) { finish(null); }
     });
   }
@@ -12222,7 +15165,79 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     }
   }
 
-  function requestDouyinMseChunks(blobUrl) {
+  /**
+ * Use the site descriptor's direct MP4 URL to get the audio track without
+ * screen-recording the player.  Try the SMALLEST height first: every rendition
+ * carries the same audio, and a 540p file downloads many times faster than
+ * 1080p (the reported "4x background capture hangs" case).
+ */
+async function requestDescriptorTranscript(item, expectedDuration, maxAttempts, options) {
+  if (typeof requestSiteDescriptor !== 'function') return null;
+  const opts = options || {};
+  // The summary already bound the clicked player to an aweme id (detail
+  // response or DOM).  Passing it along is essential: requestSiteDescriptor
+  // otherwise derives the id from the address bar without the anchor, which is
+  // empty on recommendation feeds like /jingxuan — the hook then returned the
+  // SSR/feed data of another clip and its fallback list was transcribed for up
+  // to 9 minutes.
+  const mediaState = item && item.mediaState;
+  let boundId = String(mediaState && mediaState.boundAwemeId || '').trim();
+  if (!/^\d{10,}$/.test(boundId) && mediaState && mediaState.anchorVideo && typeof currentDouyinAwemeId === 'function') {
+    try { boundId = String(currentDouyinAwemeId(mediaState.anchorVideo) || ''); } catch (e) { boundId = ''; }
+  }
+  if (!/^\d{10,}$/.test(boundId) && typeof douyinModalClipId === 'function') {
+    try { boundId = String(douyinModalClipId() || ''); } catch (e) { boundId = ''; }
+  }
+  let descriptor = null;
+  try {
+    descriptor = await requestSiteDescriptor(item, Object.assign({ force: true }, /^\d{10,}$/.test(boundId) ? { videoId: boundId } : {}));
+  } catch (e) { return null; }
+  if (!descriptor || !descriptor.ok) return null;
+  // Prefer the independent audio stream: a 30-minute video MP4 can exceed the
+  // offscreen download cap, while its audio track is a few megabytes.
+  const sources = [];
+  for (const option of (descriptor.options || [])) {
+    if (!option) continue;
+    // Douyin/TikTok descriptors also list the post's background music.  It is
+    // not the video's audio track: transcribing it yields lyrics or nothing,
+    // and it used to win over every video rendition because audio sources are
+    // tried first.
+    if (option.role === 'music' || /背景音乐/.test(String(option.label || ''))) continue;
+    if (option.kind === 'audio' && option.audio && option.audio.url) {
+      sources.push({ url: option.audio.url, referer: option.audio.referer, priority: 0, height: 0 });
+    } else if (option.kind === 'video' && option.video && option.video.url) {
+      sources.push({ url: option.video.url, referer: option.video.referer, priority: 1, height: Number(option.height) || 0 });
+    }
+  }
+  sources.sort((a, b) => a.priority - b.priority || a.height - b.height);
+  if (!sources.length) return null;
+  const referer = descriptor.pageUrl || location.href;
+  // A descriptor that came from the in-page sniffer fallback (`site:
+  // 'sniffed'`) is not tied to the clicked clip: its URLs can belong to
+  // preloaded neighbours, ads or expired requests.  Try at most one of them
+  // with a short cap so a failure surfaces quickly instead of stalling on
+  // three consecutive 180-second timeouts.
+  const verified = String(descriptor.site || '') !== 'sniffed';
+  let limit = Math.max(1, Math.min(3, Number(maxAttempts) || 3));
+  if (!verified) limit = 1;
+  const timeoutMs = Number(opts.timeoutMs) || (verified ? 180000 : 60000);
+  for (const source of sources.slice(0, limit)) {
+    if (typeof opts.cancelled === 'function' && opts.cancelled()) return null;
+    const remote = await requestRemoteTranscript({
+      url: source.url,
+      referer: source.referer || referer,
+      maxBytes: 110 * 1024 * 1024,
+      duration: expectedDuration
+    }, seconds => {
+      if (typeof opts.onSlow === 'function') { try { opts.onSlow(seconds, source); } catch (e) { /* ignore */ } }
+    }, timeoutMs);
+    if (remote && remote.ok && remote.text) return remote;
+    if (remote && (remote.reason === 'missing-config' || remote.reason === 'invalid-url')) return remote;
+  }
+  return null;
+}
+
+function requestDouyinMseChunks(blobUrl) {
     return new Promise(resolve => {
       if (!/douyin\.com|iesdouyin\.com/i.test(location.hostname)) { resolve([]); return; }
       const id = 'dy-mse-' + Date.now() + '-' + Math.random().toString(36).slice(2);
@@ -12235,12 +15250,12 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         resolve(Array.isArray(chunks) ? chunks.filter(chunk => chunk && chunk.data instanceof ArrayBuffer && chunk.data.byteLength) : []);
       };
       const onMessage = event => {
-        if (event.source !== window || !event.data || event.data.source !== 'LPS_DOUYIN_MSE_RESULT' || event.data.id !== id) return;
+        if (event.source !== window || !event.data || event.data.source !== 'LPS_DOUYIN_MSE_RESULT' || event.data.id !== id || event.data.token !== HOOK_TOKEN) return;
         finish(event.data.chunks || []);
       };
       const timer = setTimeout(() => finish([]), 10000);
       window.addEventListener('message', onMessage);
-      try { window.postMessage({ source: 'LPS_DOUYIN_MSE_REQUEST', id, blobUrl: String(blobUrl || '') }, '*'); }
+      try { window.postMessage({ source: 'LPS_DOUYIN_MSE_REQUEST', id, token: HOOK_TOKEN, blobUrl: String(blobUrl || '') }, '*'); }
       catch (e) { finish([]); }
     });
   }
@@ -12421,11 +15436,28 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       const rawDuration = Number(video.duration);
       const duration = Number.isFinite(rawDuration) && rawDuration > 0
         ? rawDuration : (Number(opts && opts.duration) || 0);
-      const waitMs = duration ? Math.min(35 * 60 * 1000, Math.max(3000, duration * 1000 / rate + 2000)) : 5 * 60 * 1000;
+      const waitMs = duration ? Math.min(180000, Math.max(3000, duration * 1000 / rate + 2000)) : 180000;
       await new Promise(resolve => {
         let done = false;
-        const finish = () => { if (done) return; done = true; clearTimeout(timer); video.removeEventListener('ended', finish); resolve(); };
+        let lastTime = Number(video.currentTime) || 0;
+        let lastWall = Date.now();
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          clearInterval(watch);
+          video.removeEventListener('ended', finish);
+          resolve();
+        };
         const timer = setTimeout(finish, waitMs);
+        // A blocked autoplay or stalled clone used to sit here for the whole
+        // waitMs (minutes for a long video), then start yet another capture.
+        // Bail out once playback stops advancing for a few seconds.
+        const watch = setInterval(() => {
+          const now = Number(video.currentTime) || 0;
+          if (now > lastTime + 0.05) { lastTime = now; lastWall = Date.now(); }
+          else if (Date.now() - lastWall > 6000) finish();
+        }, 1000);
         video.addEventListener('ended', finish, { once: true });
       });
       if (!samples.length) return null;
@@ -12534,7 +15566,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       const rawDuration = Number(video.duration);
       const duration = Number.isFinite(rawDuration) && rawDuration > 0
         ? rawDuration : (Number(opts && opts.duration) || 0);
-      const waitMs = duration ? Math.min(35 * 60 * 1000, Math.max(3000, duration * 1000 / rate + 2000)) : 5 * 60 * 1000;
+      const waitMs = duration ? Math.min(180000, Math.max(3000, duration * 1000 / rate + 2000)) : 180000;
       await new Promise(resolve => {
         let done = false;
         let lastTime = video.currentTime;
@@ -12682,11 +15714,27 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       try { await video.play(); } catch (e) { /* autoplay may still work after gesture */ }
       const rawDuration = Number(video.duration);
       const duration = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : (Number(candidate.duration) || 0);
-      const waitMs = duration ? Math.min(35 * 60 * 1000, Math.max(3000, duration * 1000 / rate + 2000)) : 5 * 60 * 1000;
+      const waitMs = duration ? Math.min(180000, Math.max(3000, duration * 1000 / rate + 2000)) : 180000;
       await new Promise(resolve => {
         let done = false;
-        const finish = () => { if (done) return; done = true; clearTimeout(timer); video.removeEventListener('ended', finish); resolve(); };
+        let lastTime = Number(video.currentTime) || 0;
+        let lastWall = Date.now();
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          clearInterval(watch);
+          video.removeEventListener('ended', finish);
+          resolve();
+        };
         const timer = setTimeout(finish, waitMs);
+        // Same stall guard as the Web Audio path: never wait the full video
+        // length when the clone is paused by autoplay policy or stops loading.
+        const watch = setInterval(() => {
+          const now = Number(video.currentTime) || 0;
+          if (now > lastTime + 0.05) { lastTime = now; lastWall = Date.now(); }
+          else if (Date.now() - lastWall > 6000) finish();
+        }, 1000);
         video.addEventListener('ended', finish, { once: true });
       });
       try { recorder.stop(); } catch (e) { /* ignore */ }
@@ -12866,9 +15914,9 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       tab.type = 'button';
       tab.title = '展开 AI 总结';
       tab.setAttribute('aria-label', '展开 AI 总结');
-      tab.innerHTML = '<span class="summary-edge-spark">✦</span><span class="summary-edge-label">AI</span><span class="summary-edge-arrow">展开 ›</span>';
+      tab.innerHTML = '<span class="summary-edge-spark">' + BRAND_ICON + '</span><span class="summary-edge-label">AI</span><span class="summary-edge-arrow">展开 ›</span>';
       tab.style.cssText = 'display:none!important;position:fixed!important;left:auto!important;right:0!important;top:44%!important;transform:translateY(-50%)!important;z-index:2147483647!important;width:48px!important;height:92px!important;padding:8px 3px!important;border:1px solid #8fa8cc!important;border-right:0!important;border-left:1px solid #8fa8cc!important;border-radius:12px 0 0 12px!important;background:#ffffff!important;color:#2459b8!important;box-shadow:-5px 5px 20px -8px rgba(0,0,0,.45)!important;cursor:pointer!important;font:700 11px/1.1 sans-serif!important;flex-direction:column!important;align-items:center!important;justify-content:center!important;gap:4px!important;pointer-events:auto!important;visibility:visible!important;opacity:1!important;';
-      tab.querySelector('.summary-edge-spark').style.cssText = 'font-size:18px;line-height:1';
+      tab.querySelector('.summary-edge-spark').style.cssText = 'display:grid;place-items:center;width:24px;height:24px;border-radius:7px;overflow:hidden'
       tab.querySelector('.summary-edge-label').style.cssText = 'font-size:10px;letter-spacing:.05em';
       tab.querySelector('.summary-edge-arrow').style.cssText = 'font-size:9px;line-height:1;margin-top:2px;white-space:nowrap';
       document.documentElement.appendChild(tab);
@@ -12891,6 +15939,14 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       const side = tabSide();
       const top = Number(item.summaryTabTop == null ? summaryLayoutMemory.tabTop : item.summaryTabTop);
       tab.dataset.side = side;
+      // The tab must point at the edge it is glued to: a window docked on the
+      // right gets a right-pointing tab (and a matching collapse glyph).
+      const arrow = tab.querySelector('.summary-edge-arrow');
+      if (arrow) arrow.textContent = side === 'right' ? '展开 ›' : '‹ 展开';
+      if (item.ui && item.ui.summaryCollapseBtn) {
+        item.ui.summaryCollapseBtn.textContent = side === 'right' ? '›' : '‹';
+        item.ui.summaryCollapseBtn.title = side === 'right' ? '贴边收到右侧' : '贴边收到左侧';
+      }
       tab.style.setProperty('left', side === 'left' ? '0' : 'auto', 'important');
       tab.style.setProperty('right', side === 'right' ? '0' : 'auto', 'important');
       tab.style.setProperty('top', Math.max(6, Math.min(94, Number.isFinite(top) ? top : 42)) + '%', 'important');
@@ -12900,6 +15956,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       tab.style.setProperty('box-shadow', side === 'right' ? '-5px 5px 20px -8px rgba(0,0,0,.45)' : '5px 5px 20px -8px rgba(0,0,0,.45)', 'important');
       applySummaryTabTheme(item);
     };
+    item.refreshSummaryTab = placeTab;
     placeTab();
     let tabPressTimer = 0;
     let tabDragging = false;
@@ -12960,7 +16017,11 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       win.style.display = '';
       if (typeof applySummaryWindow === 'function') applySummaryWindow(item, false);
       const v = viewport();
-      const rect = item.rect || { x: 0, w: 400 };
+      const live = win.getBoundingClientRect();
+      const rect = {
+        x: Number.isFinite(live.left) && live.width ? live.left : (item.rect ? item.rect.x : 0),
+        w: live.width || (item.rect ? item.rect.w : 400)
+      };
       const side = tabSide();
       const dx = side === 'right' ? (v.w - rect.x + 24) : -(rect.x + rect.w + 24);
       win.style.transition = 'none';
@@ -12982,8 +16043,16 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       if (!item || item.closed || item.summaryCollapsed) return;
       item.summaryCollapsed = true;
       const v = viewport();
-      const rect = item.rect || { x: 0, w: 400 };
-      const dx = rect.x < v.w / 2 ? -(rect.x + rect.w + 24) : (v.w - rect.x + 24);
+      // Use the box that is on screen right now.  `item.rect` can lag behind
+      // (a dock change, a resize), which made a right-docked window animate
+      // leftwards first and only then snap to the right edge.
+      const live = win.getBoundingClientRect();
+      const liveLeft = Number.isFinite(live.left) && live.width ? live.left : (item.rect ? item.rect.x : 0);
+      const liveWidth = live.width || (item.rect ? item.rect.w : 400);
+      item.rect = Object.assign({}, item.rect || {}, { x: Math.round(liveLeft), w: Math.round(liveWidth) });
+      const dx = (liveLeft + liveWidth / 2) < v.w / 2
+        ? -(liveLeft + liveWidth + 24)
+        : (v.w - liveLeft + 24);
       win.style.transition = 'transform .24s cubic-bezier(.2,.8,.2,1), opacity .2s ease';
       win.style.transform = 'translateX(' + Math.round(dx) + 'px)';
       win.style.opacity = '0';
@@ -13087,6 +16156,9 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
           summaryLayoutMemory.width = Number(item.rect.w) || 0;
           summaryLayoutMemory.height = Number(item.rect.h) || 0;
           saveSummaryLayout();
+          if (typeof item.refreshSummaryTab === 'function') {
+            try { item.refreshSummaryTab(); } catch (e) { /* ignore */ }
+          }
         };
         handle.addEventListener('pointermove', move);
         handle.addEventListener('pointerup', up);
@@ -13118,6 +16190,10 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       item.summaryFree = false;
       win.dataset.summaryDock = dock;
       renderGeometry(item, true);
+    }
+    // Dock or position just changed: keep the edge tab on the same side.
+    if (typeof item.refreshSummaryTab === 'function') {
+      try { item.refreshSummaryTab(); } catch (e) { /* ignore */ }
     }
     const storedOpacity = item.summaryOpacity == null ? (settings.summaryOpacity == null ? 100 : settings.summaryOpacity) : item.summaryOpacity;
     const opacityValue = Number(storedOpacity) === 92 ? 100 : storedOpacity;
@@ -13194,6 +16270,38 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     bindSummaryResize(item);
     installSummaryEdgeCollapse(item);
     syncSummaryBackdrop();
+    // Dock/resize/theme changes re-apply the summary window.  Re-check the
+    // chapter list here so a panel rebuilt after streaming still gets its
+    // header button (the answer render also calls this, but re-renders can
+    // replace the whole panel head afterwards).
+    if (typeof refreshSummaryToc === 'function') {
+      try { refreshSummaryToc(item); } catch (e) { /* ignore */ }
+    }
+    ensureSummaryBackdropTimer();
+  }
+
+  /* Summary backdrop was previously re-synced by a permanent 700ms interval on
+     every page.  Only summary windows need that polling, so the timer starts
+     when one is applied and stops once the last summary window closes. */
+  let summaryBackdropTimer = 0;
+  function hasSummaryWindows() {
+    return windows.some(w => !w.closed && w.ui && w.ui.win && w.ui.win.classList.contains('summary-window'));
+  }
+  function stopSummaryBackdropTimer() {
+    if (!summaryBackdropTimer) return;
+    clearInterval(summaryBackdropTimer);
+    summaryBackdropTimer = 0;
+  }
+  function ensureSummaryBackdropTimer() {
+    if (summaryBackdropTimer || !hasSummaryWindows()) return;
+    summaryBackdropTimer = setInterval(() => {
+      if (!hasSummaryWindows()) {
+        stopSummaryBackdropTimer();
+        syncSummaryBackdrop();
+        return;
+      }
+      syncSummaryBackdrop();
+    }, 700);
   }
 
   let summaryAppearanceStyle = null;
@@ -13239,45 +16347,62 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
 
   function requestMediaDownload(item, candidate, kindOverride, filenameOverride) {
     const url = String(candidate && candidate.url || '');
-    if (!url) { toast(item, '没有可下载的媒体地址'); return; }
+    if (!url) { toast(item, '没有可下载的媒体地址'); return Promise.resolve({ ok: false, reason: 'no-url' }); }
     const filename = filenameOverride || cleanDownloadName(item, candidate, kindOverride);
     if (/^blob:/i.test(url)) {
-      fetch(url).then(response => response.blob()).then(blob => {
+      return fetch(url).then(response => response.blob()).then(blob => {
         downloadBlob(blob, filename);
-      }).catch(() => toast(item, 'Blob 媒体无法下载'));
-      return;
+        return { ok: true };
+      }).catch(() => { toast(item, 'Blob 媒体无法下载'); return { ok: false, reason: 'blob' }; });
     }
-    if (!EXT || !EXT.runtime || !EXT.runtime.sendMessage) { toast(item, '扩展后台不可用'); return; }
-    const fallback = () => {
-      EXT.runtime.sendMessage({
-        namespace: 'LPS_EXT',
-        type: 'ldp:downloadMedia',
-        url,
-        filename
-      }, response => {
-        try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
-        if (!response || !response.ok) toast(item, '下载启动失败：' + String(response && (response.detail || response.reason) || '未知原因'));
-      });
-    };
-    // Fetch in the page first.  Douyin's CDN requires a first-party Referer;
-    // fetching here preserves the page referrer and lets <a download> save the
-    // file without the downloads API's Save-As cancellation path.  If CORS or
-    // a site policy blocks it, fall back to the background downloader.
-    if (typeof fetch === 'function') {
-      toast(item, '正在下载媒体…');
-      fetch(url, { credentials: 'same-origin' }).then(response => {
-        if (!response.ok) throw new Error('HTTP ' + response.status);
-        return response.blob();
-      }).then(blob => {
-        if (!blob || !blob.size) throw new Error('媒体为空');
-        if (downloadBlob(blob, filename)) toast(item, '下载已开始');
-      }).catch(() => {
-        toast(item, '页面下载受限，正在交给后台下载…');
+    if (!EXT || !EXT.runtime || !EXT.runtime.sendMessage) { toast(item, '扩展后台不可用'); return Promise.resolve({ ok: false, reason: 'no-runtime' }); }
+    const kind = kindOverride === 'audio' ? 'audio' : 'video';
+    const extMatch = /\.([a-z0-9]{2,5})$/i.exec(filename);
+    const base = filename.replace(/\.[^.]+$/, '');
+    const container = extMatch ? extMatch[1].toLowerCase() : (kind === 'audio' ? 'm4a' : 'mp4');
+    // Fallback kept for the rare case where the engine cannot fetch the file:
+    // fetch in the page first (keeps a first-party Referer, which Douyin's CDN
+    // requires), then hand the URL to the browser's own downloader.
+    const legacyDownload = () => {
+      const fallback = () => {
+        EXT.runtime.sendMessage({
+          namespace: 'LPS_EXT',
+          type: 'ldp:downloadMedia',
+          url,
+          filename
+        }, response => {
+          try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+          if (!response || !response.ok) toast(item, '下载启动失败：' + String(response && (response.detail || response.reason) || '未知原因'));
+        });
+      };
+      if (typeof fetch === 'function') {
+        toast(item, '正在下载媒体…');
+        fetch(url, { credentials: 'same-origin' }).then(response => {
+          if (!response.ok) throw new Error('HTTP ' + response.status);
+          return response.blob();
+        }).then(blob => {
+          if (!blob || !blob.size) throw new Error('媒体为空');
+          if (downloadBlob(blob, filename)) toast(item, '下载已开始');
+        }).catch(() => {
+          toast(item, '页面下载受限，正在交给后台下载…');
+          fallback();
+        });
+      } else {
         fallback();
+      }
+    };
+    return runEngineSourceJob(item, { url, srcKind: (candidate && candidate.srcKind) || '' }, { kind, base, container })
+      .then(result => {
+        toast(item, '下载已开始');
+        return result;
+      })
+      .catch(error => {
+        const detail = String(error && error.message || error || '');
+        if (/cancelled|已取消/i.test(detail)) return { ok: false, reason: 'cancelled' };
+        toast(item, '后台下载受限，改用页面下载…');
+        legacyDownload();
+        return { ok: false, reason: 'fallback', detail };
       });
-      return;
-    }
-    fallback();
   }
 
   function downloadBlob(blob, filename) {
@@ -13301,6 +16426,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     if (audioCandidate) {
       await prepareAndSave(item, {
         url: audioCandidate.url,
+        srcKind: audioCandidate.srcKind || '',
         kind: 'audio',
         label: '音频',
         filename: cleanDownloadName(item, audioCandidate, 'audio')
@@ -13376,6 +16502,24 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
 
   async function downloadVideoFromSummary(item) {
     if (!item || item.closed) return;
+    // Preferred path: the site hook resolves real qualities (4K/HDR/Dolby for
+    // Bilibili, itag list for YouTube, bitrate list for Douyin, …) and the
+    // dialog lets the user pick one.  The legacy single-URL path below is only
+    // used when the hook cannot resolve anything.
+    let summaryVideoId = '';
+    try {
+      if (/douyin\.com|iesdouyin\.com/i.test(location.hostname) && item.anchorVideo) {
+        summaryVideoId = currentDouyinAwemeId(item.anchorVideo);
+      }
+    } catch (e) { summaryVideoId = ''; }
+    try {
+      const descriptor = await requestSiteDescriptor(item, { videoId: summaryVideoId });
+      const options = descriptor && descriptor.ok && Array.isArray(descriptor.options) ? descriptor.options : [];
+      if (options.some(option => option.kind === 'video')) {
+        await openDownloadDialog(item, 'video', { videoId: summaryVideoId });
+        return;
+      }
+    } catch (e) { /* fall back to the legacy pipeline */ }
     if (item.downloadVideoCandidate && /\.mpd(?:$|\?)/i.test(String(item.downloadVideoCandidate.url || ''))) {
       item.downloadVideoCandidate.srcKind = 'dash';
     }
@@ -13395,11 +16539,10 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         return;
       }
       if (verified && verified.srcKind === 'hls') {
-        const base = String((item.videoState && item.videoState.info && item.videoState.info.title) || document.title || 'video')
-          .replace(/[\\/:*?"<>|\r\n\t]+/g, '_').trim().slice(0, 80) || 'video';
-        const name = base + '.ts';
-        const result = await downloadHlsStream(item, verified.url, { label: '视频', filename: name });
-        downloadBlob(result.blob, result.filename);
+        // Same cleaned title as the dialog path: the raw page title used to be
+        // passed straight through, leaving "… - Jable.TV" in the file name.
+        const base = cleanBaseDownloadName(item || {});
+        await downloadHlsStream(item, verified.url, { label: '视频', base: base });
         updateDownloadProgress(item, 100, '视频已保存');
         return;
       }
@@ -13410,7 +16553,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
           try { return new URL(verified.url).origin === location.origin; } catch (e) { return false; }
         })();
         if (sameOrigin) {
-          await prepareAndSave(item, { url: verified.url, label: '视频', kind: 'video', filename: name });
+          await prepareAndSave(item, { url: verified.url, srcKind: verified.srcKind || '', label: '视频', kind: 'video', filename: name });
           return;
         }
         // downloadMediaVideo() reads item.mediaState, which does not exist on a
@@ -13429,6 +16572,14 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
 
   async function downloadAudioFromSummary(item) {
     if (!item || item.closed) return;
+    try {
+      const descriptor = await requestSiteDescriptor(item, {});
+      const options = descriptor && descriptor.ok && Array.isArray(descriptor.options) ? descriptor.options : [];
+      if (options.some(option => option.kind === 'audio')) {
+        await openDownloadDialog(item, 'audio');
+        return;
+      }
+    } catch (e) { /* fall back to the legacy pipeline */ }
     if (/bilibili\.com/i.test(location.hostname)) { await downloadBilibiliAudio(item); return; }
     updateDownloadProgress(item, 2, '正在解析音频下载地址…');
     try {
@@ -13484,8 +16635,8 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
   }
 
   function bilibiliDownloadName(item, media, kind) {
-    const title = String((media && media.title) || (item && (item.title || (item.videoState && item.videoState.info && item.videoState.info.title))) || document.title || 'bilibili')
-      .replace(/[\\/:*?"<>|]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 90) || 'bilibili';
+    const rawTitle = String((media && media.title) || (item && (item.title || (item.videoState && item.videoState.info && item.videoState.info.title))) || document.title || 'bilibili');
+    const title = clampDownloadName(mediaTitleForName(rawTitle) || rawTitle, 'bilibili').slice(0, 90).trim() || 'bilibili';
     const pageNo = (() => {
       try { return Math.max(1, Number(new URLSearchParams(location.search).get('p')) || 1); } catch (e) { return 1; }
     })();
@@ -13639,6 +16790,13 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     if (state.candidate && state.candidate.kind === 'video' && !candidates.includes(state.candidate)) candidates.push(state.candidate);
     if (!candidates.length) { toast(item, '当前没有可下载的视频文件'); return; }
     for (const candidate of candidates.slice(0, 4)) {
+      // A DASH manifest is a playlist, not a media stream: hand it to the
+      // offscreen engine (which downloads and merges the tracks) instead of
+      // trying to record it from a <video> element.
+      if (/^dash$/i.test(String(candidate.srcKind || '')) && /^https?:\/\//i.test(String(candidate.url || ''))) {
+        requestMediaDownload(item, candidate, 'video');
+        return;
+      }
       const mustCapture = !candidate.url || /^blob:/i.test(candidate.url) || /^(stream|dash)$/i.test(String(candidate.srcKind || ''));
       if (mustCapture) {
         // A normal Blob URL (not a MediaSource handle) can be read directly.
@@ -13686,8 +16844,8 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     return raw + '.' + ext;
   }
   function cleanBaseDownloadName(item) {
-    return String((item && ((item.videoState && item.videoState.info && item.videoState.info.title) || item.title)) || document.title || 'media')
-      .replace(/[\\/:*?"<>|]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 90) || 'media';
+    const raw = pickMediaTitle(item || null, null, null) || 'media';
+    return clampDownloadName(raw, 'media').slice(0, 90).trim() || 'media';
   }
   function srtTimestamp(value) {
     let seconds = Math.max(0, Number(value) || 0);
@@ -13824,8 +16982,27 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
 
   async function detectDownloadCapability(item) {
     if (!item || item.closed) return item && item.downloadCaps;
+    ensureBackgroundSniffing();
     const host = String(location.hostname || '');
     const caps = { video: false, audio: false, pending: true };
+    try {
+      // The site hook knows the real capabilities (including 4K/HDR tracks that
+      // the DOM never exposes).  Ask it first; the host-specific code below is
+      // only a fallback for pages where the hook cannot run.
+      const descriptor = await requestSiteDescriptor(item, {});
+      const descriptorOptions = descriptor && descriptor.ok && Array.isArray(descriptor.options) ? descriptor.options : [];
+      const hasVideo = descriptorOptions.some(option => option.kind === 'video');
+      const hasAudio = descriptorOptions.some(option => option.kind === 'audio');
+      if (hasVideo || hasAudio) {
+        caps.video = hasVideo;
+        caps.audio = hasAudio;
+        if (hasVideo) caps.videoHint = '选择画质并下载完整视频';
+        if (hasAudio) caps.audioHint = '下载独立音轨（' + (descriptorOptions.filter(option => option.kind === 'audio').length) + ' 条音轨）';
+        caps.pending = false;
+        setDownloadCapability(item, caps);
+        return caps;
+      }
+    } catch (e) { /* fall through to the legacy probes */ }
     try {
       if (/bilibili\.com/i.test(host)) {
         const [media, audio] = await Promise.all([
@@ -13863,11 +17040,18 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         // mediaState may not exist yet.
         const state = item.mediaState;
         let list = Array.isArray(state && state.list) ? state.list.slice() : [];
+        await refreshBackgroundCaptured();
         if (!list.length && typeof scanMediaCandidates === 'function') {
           try { list = scanMediaCandidates() || []; } catch (e) { list = []; }
         }
-        const directOf = kind => list.find(entry => entry && entry.kind === kind && entry.url
-          && /^https?:\/\//i.test(entry.url) && !/^blob:/i.test(entry.url) && !entry.downloadOnly) || null;
+        const directOf = kind => {
+          const matches = list.filter(entry => entry && entry.kind === kind && entry.url
+            && /^https?:\/\//i.test(entry.url) && !/^blob:/i.test(entry.url) && !entry.downloadOnly
+            && entry.kind !== 'segment' && !isMediaSegmentUrl(entry.url));
+          // Prefer a complete HLS/DASH stream over a plain MP4 the page exposed
+          // (often a short preview/ad clip).
+          return matches.find(entry => entry.srcKind === 'hls' || entry.srcKind === 'dash') || matches[0] || null;
+        };
         const video = directOf('video');
         const audio = directOf('audio');
         caps.video = !!video;
@@ -13902,18 +17086,19 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
           try {
             const sniffed = await EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:getCapturedMedia' });
             const entries = (sniffed && Array.isArray(sniffed.urls) ? sniffed.urls : [])
+              .filter(entry => entry && /^https?:\/\//i.test(String(entry.url || ''))
+                && entry.kind !== 'segment' && !isMediaSegmentUrl(entry.url))
               .slice()
               .sort((a, b) => Number(b.at || 0) - Number(a.at || 0));
-            const pick = kind => entries.find(entry => entry && entry.kind === kind && /^https?:\/\//i.test(String(entry.url || ''))) || null;
+            const pick = kind => entries.find(entry => entry && entry.kind === kind) || null;
             const hls = pick('hls');
             const dash = pick('dash');
             const video = pick('video');
             const audio = pick('audio');
-            if (video) {
-              caps.video = true;
-              item.downloadVideoCandidate = { url: video.url, kind: 'video', srcKind: 'sniffed', duration: 0 };
-              if (video.contentType) caps.videoHint = '下载视频 · ' + video.contentType;
-            } else if (hls) {
+            // A complete HLS/DASH manifest always beats a single progressive
+            // file: `.ts`/`.m4s` segments are already filtered out above, and a
+            // stray preview MP4 must not hide the real stream.
+            if (hls) {
               caps.video = true;
               caps.hls = true;
               item.downloadVideoCandidate = { url: hls.url, kind: 'video', srcKind: 'hls', duration: 0 };
@@ -13922,6 +17107,10 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
               caps.video = true;
               item.downloadVideoCandidate = { url: dash.url, kind: 'video', srcKind: 'dash', duration: 0 };
               caps.videoHint = '下载视频 · DASH 流（音视频分别保存）';
+            } else if (video) {
+              caps.video = true;
+              item.downloadVideoCandidate = { url: video.url, kind: 'video', srcKind: 'sniffed', duration: 0 };
+              if (video.contentType) caps.videoHint = '下载视频 · ' + video.contentType;
             }
             if (audio) {
               caps.audio = true;
@@ -13977,33 +17166,40 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
    * most live/VOD streams can be saved without a server-side muxer.
    */
   /**
-   * Download through the extension origin (offscreen document).
-   * A content script's fetch() obeys the site's CORS policy, which is why most
-   * CDN downloads ended in "Failed to fetch"; this path has host permissions,
-   * sends cookies and saves through the downloads API.
+   * Download a single HTTP(S) file through the offscreen engine.
+   *
+   * This used to call a separate `ldp:proxyDownload` background RPC that
+   * buffered the whole response in the offscreen document and handed a blob
+   * URL to chrome.downloads.  It now runs as an ordinary engine job so the
+   * file shares the queue, progress bar, task center and completion-time
+   * object-URL cleanup with every other download.
    */
   async function proxyDownload(item, options) {
     const opts = options || {};
     const label = opts.label || '视频';
+    const filename = String(opts.filename || '');
+    const kind = opts.kind === 'audio' ? 'audio' : 'video';
+    const extMatch = /\.([a-z0-9]{2,5})$/i.exec(filename);
+    const base = opts.base || (filename ? filename.replace(/\.[^.]+$/, '') : cleanBaseDownloadName(item));
+    const container = opts.container || (extMatch ? extMatch[1].toLowerCase() : (kind === 'audio' ? 'm4a' : 'mp4'));
     updateDownloadProgress(item, 3, '正在连接' + label + '源…');
-    let response = null;
     try {
-      response = await EXT.runtime.sendMessage({
-        namespace: 'LPS_EXT',
-        type: 'ldp:proxyDownload',
-        url: opts.url,
-        filename: opts.filename,
-        referer: location.href
+      const result = await runEngineSourceJob(item, { url: opts.url, srcKind: opts.srcKind || opts.type || '' }, {
+        kind, base, container, maxHeight: opts.maxHeight
       });
+      updateDownloadProgress(item, 100, label + '已保存');
+      setTimeout(() => hideDownloadProgress(item), 3000);
+      return result;
     } catch (e) {
-      throw new Error(String(e && e.message || e || '下载通道不可用'));
-    }
-    if (!response || !response.ok) {
-      // Fallback: let the browser fetch the URL directly.  It carries the
-      // browser's own cookies and the DNR Referer rules, which is the most
-      // compatible option for hot-link protected CDNs.
-      const reason = String((response && (response.detail || response.reason)) || '未知原因');
-      updateDownloadProgress(item, 6, '后台通道受限（' + reason + '），改用浏览器直接下载…');
+      const reason = String(e && e.message || e || '未知原因');
+      if (/cancelled|已取消/i.test(reason)) {
+        updateDownloadProgress(item, 0, '已取消');
+        return { ok: false, reason: 'cancelled' };
+      }
+      // Last resort: let the browser download the URL directly.  It carries
+      // the user's own cookies and obeys the DNR Referer rules, which is the
+      // most compatible fallback for hot-link protected CDNs.
+      updateDownloadProgress(item, 6, '下载通道受限（' + reason + '），改用浏览器直接下载…');
       let direct = null;
       try {
         direct = await EXT.runtime.sendMessage({
@@ -14012,7 +17208,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
           url: opts.url,
           filename: opts.filename
         });
-      } catch (e) { direct = null; }
+      } catch (e2) { direct = null; }
       if (direct && direct.ok) {
         updateDownloadProgress(item, 100, label + '已交给浏览器下载');
         setTimeout(() => hideDownloadProgress(item), 3000);
@@ -14021,163 +17217,107 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       throw new Error(reason
         + (direct && (direct.detail || direct.reason) ? ' / ' + String(direct.detail || direct.reason) : ''));
     }
-    const size = Number(response.size || 0);
-    const sizeText = size ? ' · ' + Math.round(size / 1024 / 1024 * 10) / 10 + 'MB' : '';
-    updateDownloadProgress(item, 100, label + '已交给浏览器下载' + sizeText);
-    setTimeout(() => hideDownloadProgress(item), 3000);
-    return response;
   }
 
   /**
-   * Download an MPEG-DASH stream.  Video and audio are separate files; the
-   * browser cannot mux them, so both are saved with clear names (this is the
-   * same split ffmpeg-based downloaders show their users).
+   * Download an MPEG-DASH stream through the offscreen engine.  The engine
+   * parses the manifest, downloads the video and audio representations and
+   * merges them into one MP4 (or keeps them as separate files when the
+   * container cannot be muxed in the browser).
    */
   async function downloadDashStream(item, manifestUrl, options) {
     const opts = options || {};
     const label = opts.label || '视频';
-    const base = opts.base || 'dash';
+    const base = opts.base || cleanBaseDownloadName(item);
     updateDownloadProgress(item, 2, '正在解析' + label + '清单…');
-    let manifest = null;
-    try {
-      manifest = await EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:dashManifest', url: manifestUrl });
-    } catch (e) {
-      throw new Error('无法读取清单：' + String(e && e.message || e || ''));
-    }
-    if (!manifest || !manifest.ok) throw new Error((manifest && manifest.detail) || '清单解析失败');
-    const video = manifest.video;
-    const audio = manifest.audio;
-    if (!video && !audio) throw new Error('清单里没有可下载的流');
-    let savedVideo = false;
-    if (video && video.url) {
-      const quality = video.height ? ' · ' + video.height + 'p' : '';
-      const name = base + quality.replace(/[^0-9p.]/g, '') + '.mp4';
-      await proxyDownload(item, { url: video.url, filename: base + '.mp4', label: label + '画面' + quality });
-      savedVideo = true;
-    }
-    if (audio && audio.url) {
-      await proxyDownload(item, { url: audio.url, filename: base + '.m4a', label: label + '音轨' });
-    }
-    updateDownloadProgress(item, 100, savedVideo && audio
-      ? '音视频已分别保存（浏览器无法合并，可用 ffmpeg 合流）'
-      : '已交给浏览器下载');
-    setTimeout(() => hideDownloadProgress(item), 4000);
-    return { ok: true, video: !!video, audio: !!audio };
-  }
-
-  async function downloadHlsStream(item, playlistUrl, options) {
-    const opts = options || {};
-    const label = opts.label || '视频';
-    const filename = opts.filename || 'hls-stream.ts';
-    updateDownloadProgress(item, 2, '正在解析' + label + '播放列表…');
-    let playlist = null;
-    try {
-      playlist = await EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:hlsPlaylist', url: playlistUrl });
-    } catch (e) {
-      throw new Error('无法读取播放列表：' + String(e && e.message || e || ''));
-    }
-    if (!playlist || !playlist.ok) {
-      throw new Error((playlist && playlist.detail) || '播放列表解析失败');
-    }
-    if (playlist.encrypted) {
-      throw new Error('该 HLS 流使用 ' + (playlist.keyMethod || 'AES') + ' 加密，浏览器内无法解密');
-    }
-    const segments = playlist.segments || [];
-    if (!segments.length) throw new Error('播放列表里没有分片');
-    const parts = [];
-    let received = 0;
-    for (let i = 0; i < segments.length; i += 1) {
-      if (item.closed) throw new Error('已关闭');
-      const index = i + 1;
-      const basePercent = (i / segments.length) * 100;
-      updateDownloadProgress(item, Math.min(99, basePercent), '正在下载' + label + '分片 ' + index + '/' + segments.length);
-      let chunk = null;
-      try {
-        // Direct fetch keeps the page's cookies; most segment CDNs allow CORS.
-        const response = await fetch(segments[i], { credentials: 'include' });
-        if (!response.ok) throw new Error('HTTP ' + response.status);
-        chunk = await response.arrayBuffer();
-      } catch (e) {
-        // Fall back to the service worker, which bypasses CORS.
-        const viaBg = await EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:hlsSegment', url: segments[i] });
-        if (!viaBg || !viaBg.ok || !viaBg.base64) {
-          throw new Error('分片 ' + index + ' 下载失败：' + String((viaBg && viaBg.detail) || e && e.message || e || ''));
-        }
-        const binary = atob(viaBg.base64);
-        const bytes = new Uint8Array(binary.length);
-        for (let k = 0; k < binary.length; k += 1) bytes[k] = binary.charCodeAt(k);
-        chunk = bytes.buffer;
-      }
-      parts.push(chunk);
-      received += chunk.byteLength;
-      const sizeText = Math.round(received / 1024 / 1024 * 10) / 10 + 'MB';
-      updateDownloadProgress(item, Math.min(99, ((i + 1) / segments.length) * 100),
-        '已下载' + label + ' ' + sizeText + ' · 分片 ' + index + '/' + segments.length);
-    }
-    updateDownloadProgress(item, 99, '正在合并' + label + '…');
-    const blob = new Blob(parts, { type: 'video/mp2t' });
-    updateDownloadProgress(item, 100, '已准备完成，开始保存');
-    return { blob, filename, size: blob.size };
-  }
-
-  async function fetchBlobWithProgress(url, onProgress, options) {
-    const init = Object.assign({ credentials: 'include' }, options || {});
-    const response = await fetch(url, init);
-    if (!response.ok) throw new Error('HTTP ' + response.status);
-    const total = Number(response.headers.get('content-length') || 0);
-    const type = response.headers.get('content-type') || 'application/octet-stream';
-    if (!response.body || typeof response.body.getReader !== 'function' || !total) {
-      const blob = await response.blob();
-      if (onProgress) onProgress(blob.size || 1, blob.size || 1, true);
-      return blob;
-    }
-    const reader = response.body.getReader();
-    const chunks = [];
-    let received = 0;
-    for (;;) {
-      const step = await reader.read();
-      if (step.done) break;
-      chunks.push(step.value);
-      received += step.value.length;
-      if (onProgress) onProgress(received, total);
-    }
-    if (onProgress) onProgress(total, total, true);
-    return new Blob(chunks, { type });
+    const result = await runEngineSourceJob(item, { url: manifestUrl, srcKind: 'dash' }, {
+      kind: opts.kind === 'audio' ? 'audio' : 'video',
+      base,
+      container: 'mp4',
+      maxHeight: opts.maxHeight
+    });
+    updateDownloadProgress(item, 100, label + '已保存');
+    setTimeout(() => hideDownloadProgress(item), 3000);
+    return result;
   }
 
   /**
-   * 先把整份文件在后台下载完，再触发"保存"。
-   * 这样用户点下载后看到的是真实进度，而不是浏览器下载条突然出现又失败。
+   * Download an HLS (m3u8) stream through the offscreen engine: the engine
+   * resolves master/media playlists, fetches segments (decrypting AES-128 when
+   * needed), remuxes MPEG-TS to MP4 and reports per-segment progress.
+   */
+  async function downloadHlsStream(item, playlistUrl, options) {
+    const opts = options || {};
+    const label = opts.label || '视频';
+    const filename = String(opts.filename || '');
+    const base = opts.base || (filename ? filename.replace(/\.[^.]+$/, '') : cleanBaseDownloadName(item));
+    updateDownloadProgress(item, 2, '正在解析' + label + '播放列表…');
+    const result = await runEngineSourceJob(item, { url: playlistUrl, srcKind: opts.srcKind || 'hls' }, {
+      kind: opts.kind === 'audio' ? 'audio' : 'video',
+      base,
+      container: 'mp4',
+      maxHeight: opts.maxHeight
+    });
+    updateDownloadProgress(item, 100, label + '已保存');
+    setTimeout(() => hideDownloadProgress(item), 3000);
+    return result;
+  }
+
+  /**
+   * Download a media file through the extension's offscreen engine.
+   *
+   * Historically this fetched the whole file in the page (CORS-bound, failed
+   * on most CDNs) and fell back to the background downloader.  It now shares
+   * the engine pipeline with every other path; only blob: URLs — which exist
+   * solely inside this page and cannot be read by the engine — are still read
+   * here directly.
    */
   async function prepareAndSave(item, options) {
     const opts = options || {};
     const label = opts.label || '媒体';
+    const url = String(opts.url || '');
+    const filename = String(opts.filename || '');
+    const kind = opts.kind === 'audio' ? 'audio' : 'video';
     updateDownloadProgress(item, 1, '正在准备' + label + '…');
-    let blob = null;
+    if (/^blob:/i.test(url)) {
+      try {
+        const response = await fetch(url, { credentials: 'include' });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        const blob = await response.blob();
+        if (!blob || !blob.size) throw new Error('下载到的文件为空');
+        updateDownloadProgress(item, 100, '下载完成，正在保存…');
+        const saved = downloadBlob(blob, opts.filename);
+        setTimeout(() => hideDownloadProgress(item), saved ? 2500 : 0);
+        if (!saved) updateDownloadProgress(item, 0, '保存失败，请重试', 'bad');
+        return saved;
+      } catch (e) {
+        updateDownloadProgress(item, 0, '页面内读取失败：' + String(e && e.message || e), 'bad');
+        return false;
+      }
+    }
+    const extMatch = /\.([a-z0-9]{2,5})$/i.exec(filename);
+    const base = opts.base || (filename ? filename.replace(/\.[^.]+$/, '') : cleanBaseDownloadName(item));
+    const container = opts.container || (extMatch ? extMatch[1].toLowerCase() : (kind === 'audio' ? 'm4a' : 'mp4'));
     try {
-      blob = await fetchBlobWithProgress(opts.url, (received, total, finished) => {
-        if (finished) return;
-        const percent = total ? Math.min(99, (received / total) * 100) : 30;
-        const size = total ? Math.round(total / 1024 / 1024) + 'MB' : '';
-        updateDownloadProgress(item, percent, '正在下载' + label + (size ? ' · ' + size : '') + ' · ' + Math.round(percent) + '%');
-      }, opts.init);
+      await runEngineSourceJob(item, { url, srcKind: opts.srcKind || opts.type || '' }, {
+        kind, base, container, maxHeight: opts.maxHeight
+      });
+      updateDownloadProgress(item, 100, '下载完成');
+      return true;
     } catch (e) {
-      // 页面侧被 CORS/防盗链挡住时交给后台下载（后台带 Referer，但会走浏览器下载条）。
       const detail = String(e && e.message || e);
-      updateDownloadProgress(item, 0, '页面侧受限（' + detail + '），改用后台下载…');
-      requestMediaDownload(item, { url: opts.url, kind: opts.kind }, opts.kind, opts.filename);
+      if (/cancelled|已取消/i.test(detail)) {
+        updateDownloadProgress(item, 0, '已取消');
+        return false;
+      }
+      // The engine could not fetch the file (rare: blocked CDN, offline).
+      // Hand the URL to the browser's own downloader as a last resort.
+      updateDownloadProgress(item, 6, '下载通道受限（' + detail + '），改用浏览器直接下载…');
+      const fallback = requestMediaDownload(item, { url, kind }, kind, opts.filename);
+      if (fallback && typeof fallback.catch === 'function') fallback.catch(() => {});
       setTimeout(() => hideDownloadProgress(item), 2000);
       return false;
     }
-    if (!blob || !blob.size) {
-      updateDownloadProgress(item, 0, '下载到的文件为空', 'bad');
-      return false;
-    }
-    updateDownloadProgress(item, 100, '下载完成，正在保存 ' + Math.round(blob.size / 1024 / 1024) + 'MB…');
-    const ok = downloadBlob(blob, opts.filename);
-    setTimeout(() => hideDownloadProgress(item), ok ? 2500 : 0);
-    if (!ok) updateDownloadProgress(item, 0, '保存失败，请重试', 'bad');
-    return ok;
   }
   /* ---------------------------------------------------------------------------
    * 总结目录（TOC）
@@ -14202,6 +17342,165 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
    * adding offsetTop (which is relative to the positioned answer card, not the
    * scroller) — that mismatch is why TOC clicks appeared to do nothing.
    */
+  function summaryIsCurrentPage(item) {
+    try {
+      const pageUrl = currentPageUrl(item) || (item && item.originalUrl);
+      if (!pageUrl) return false;
+      const target = new URL(pageUrl, location.href);
+      const here = new URL(location.href);
+      return target.origin === here.origin && target.pathname === here.pathname && target.search === here.search;
+    } catch (e) { return false; }
+  }
+
+  function jumpArticleToHeading(summaryHeading) {
+    if (!summaryHeading) return false;
+    const label = String(summaryHeading.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!label) return false;
+    const normalize = value => String(value || '').replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase();
+    const target = normalize(label);
+    if (!target) return false;
+    const grams = new Set();
+    for (let i = 0; i < target.length - 1; i += 1) grams.add(target.slice(i, i + 2));
+    const candidates = Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6'))
+      .filter(node => node.isConnected && node.offsetParent !== null);
+    let best = null;
+    let bestScore = 0;
+    for (const node of candidates) {
+      const text = normalize(node.textContent);
+      if (!text) continue;
+      let score = 0;
+      if (text === target) score = 1000;
+      else if (text.includes(target) || target.includes(text)) score = 120;
+      else for (const gram of grams) if (text.includes(gram)) score += 1;
+      if (score > bestScore) { bestScore = score; best = node; }
+    }
+    if (!best || bestScore < 3) return false;
+    try { best.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
+    catch (e) { try { best.scrollIntoView(true); } catch (e2) { /* ignore */ } }
+    return true;
+  }
+
+  function summaryRootOf(item) {
+    return item && item.ui && item.ui.panel && item.ui.panel.querySelector('.summary-scroll');
+  }
+
+  function summaryHeadingsOf(item) {
+    const root = summaryRootOf(item);
+    return root ? Array.from(root.querySelectorAll('h1,h2,h3,h4')) : [];
+  }
+
+  function openPageSummaryWindows() {
+    return windows.filter(item => !item.closed && item.summaryProtected
+      && !item.videoState && !item.mediaState && summaryIsCurrentPage(item));
+  }
+
+  /** Article heading clicked -> scroll the matching summary section. */
+  function focusSummaryOnArticleHeading(articleHeading) {
+    if (!articleHeading) return false;
+    const label = String(articleHeading.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!label) return false;
+    const normalize = value => String(value || '').replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase();
+    const target = normalize(label);
+    const grams = new Set();
+    for (let i = 0; i < target.length - 1; i += 1) grams.add(target.slice(i, i + 2));
+    let matched = false;
+    for (const item of openPageSummaryWindows()) {
+      const root = summaryRootOf(item);
+      const headings = summaryHeadingsOf(item);
+      if (!root || !headings.length) continue;
+      let best = null;
+      let bestScore = 0;
+      for (const heading of headings) {
+        const text = normalize(heading.textContent);
+        if (!text) continue;
+        let score = 0;
+        if (text === target) score = 1000;
+        else if (text.includes(target) || target.includes(text)) score = 120;
+        else for (const gram of grams) if (text.includes(gram)) score += 1;
+        if (score > bestScore) { bestScore = score; best = heading; }
+      }
+      if (!best || bestScore < 3) continue;
+      jumpToHeading(root, best);
+      try {
+        best.classList.add('ldp-article-linked');
+        setTimeout(() => best.classList.remove('ldp-article-linked'), 1400);
+      } catch (e) { /* ignore */ }
+      matched = true;
+    }
+    return matched;
+  }
+
+  var articleHeadingLinkBound = false;
+  function installArticleHeadingLink() {
+    if (articleHeadingLinkBound) return;
+    articleHeadingLinkBound = true;
+    document.addEventListener('click', event => {
+      try {
+        if (event.defaultPrevented) return;
+        const target = event.target;
+        if (!target || !target.closest) return;
+        const heading = target.closest('h1,h2,h3,h4,h5,h6');
+        if (!heading || heading.closest('[data-ldp-host]')) return;
+        // Do not hijack a heading link: the link's own navigation wins.
+        if (target.closest('a')) return;
+        focusSummaryOnArticleHeading(heading);
+      } catch (e) { /* ignore */ }
+    }, true);
+  }
+
+  function articleSourceBlocks() {
+    try {
+      const root = readerExtract(document.body) || document.querySelector('article,main') || document.body;
+      if (!root) return [];
+      const nodes = Array.from(root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li'));
+      return nodes.filter(node => node.isConnected && String(node.textContent || '').trim().length >= 12).slice(0, 800);
+    } catch (e) { return []; }
+  }
+
+  function decorateArticleCitations(item, out) {
+    if (!item || !out || item.videoState || item.mediaState || item.selectionText) return;
+    if (!summaryIsCurrentPage(item)) return;
+    const sourceBlocks = articleSourceBlocks();
+    if (!sourceBlocks.length) return;
+    const normalize = value => String(value || '').replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase();
+    const gramsOf = text => {
+      const set = new Set();
+      for (let i = 0; i < text.length - 1; i += 1) set.add(text.slice(i, i + 2));
+      return set;
+    };
+    const sourceInfo = sourceBlocks.map(node => ({ node, text: normalize(node.textContent), grams: gramsOf(normalize(node.textContent)) }));
+    for (const block of out.querySelectorAll('h2,h3,h4,p,li')) {
+      if (block.querySelector('.md-cite') || block.closest('a,code,pre,button')) continue;
+      const text = normalize(block.textContent);
+      if (text.length < 12) continue;
+      const grams = gramsOf(text);
+      if (!grams.size) continue;
+      let best = null;
+      let bestScore = 0;
+      for (const info of sourceInfo) {
+        let score = 0;
+        for (const gram of grams) if (info.text.includes(gram)) score += 1;
+        if (score > bestScore) { bestScore = score; best = info.node; }
+      }
+      if (!best || bestScore < 4) continue;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'md-cite';
+      button.textContent = '原文';
+      button.title = '在原文中定位这段话';
+      button.addEventListener('click', event => {
+        event.preventDefault();
+        event.stopPropagation();
+        try {
+          best.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          best.classList.add('ldp-cite-flash');
+          setTimeout(() => best.classList.remove('ldp-cite-flash'), 1600);
+        } catch (e) { /* ignore */ }
+      });
+      block.appendChild(button);
+    }
+  }
+
   function jumpToHeading(scroller, heading) {
     if (!scroller || !heading || !scroller.isConnected || !heading.isConnected) return false;
     const applyActive = () => {
@@ -14249,13 +17548,24 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     return true;
   }
 
+  /**
+   * Summary chapter navigation — the outline icon sits inside the pinned
+   * "current chapter" bar, in front of the title (as requested).  The floating
+   * top-left button from older builds stays removed; this is the only outline
+   * entry point.
+   */
   function bindSummaryToc(item, root) {
     if (!item || !root) return;
     const headings = collectSummaryHeadings(root);
     const panel = item.ui && item.ui.panel;
-    const existing = panel && panel.querySelector('.summary-toc');
+    const shellEl = panel || root;
     if (headings.length < TOC_MIN_HEADINGS) {
-      if (existing) existing.remove();
+      const stale = shellEl.querySelector('.summary-toc');
+      if (stale) stale.remove();
+      shellEl.querySelectorAll('.toc-inline-trigger').forEach(node => node.remove());
+      item._tocTrigger = null;
+      item._tocSync = null;
+      item._streamTocCount = 0;
       if (item._tocScroll) {
         try { (item._tocScrollTarget || root).removeEventListener('scroll', item._tocScroll); } catch (e) { /* ignore */ }
         item._tocScroll = null;
@@ -14269,64 +17579,74 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       node.dataset.tocIndex = String(index);
     });
 
-    const shellEl = panel || root;
     let nav = shellEl.querySelector('.summary-toc');
     if (!nav) {
       const wrap = document.createElement('div');
       wrap.className = 'summary-toc';
-      const toggle = document.createElement('button');
-      toggle.type = 'button';
-      toggle.className = 'summary-toc-toggle';
-      toggle.title = '目录';
-      toggle.setAttribute('aria-label', '目录');
-      toggle.innerHTML = '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M2 3.5h12a.75.75 0 0 1 0 1.5H2a.75.75 0 0 1 0-1.5Zm0 4h12a.75.75 0 0 1 0 1.5H2a.75.75 0 0 1 0-1.5Zm0 4h8a.75.75 0 0 1 0 1.5H2a.75.75 0 0 1 0-1.5Z"/></svg>';
       const list = document.createElement('div');
       list.className = 'summary-toc-list';
       list.hidden = true;
-      wrap.appendChild(toggle);
       wrap.appendChild(list);
       shellEl.appendChild(wrap);
       nav = wrap;
-      toggle.addEventListener('click', event => {
-        event.preventDefault();
-        event.stopPropagation();
-        const open = list.hidden;
-        list.hidden = !open;
-        toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-        wrap.classList.toggle('open', open);
-      });
-      // 点外面收起，避免挡住总结正文。
-      // ⚠ 不能只挂在 document 上：总结 UI 在 closed shadow root 里，
-      // document 层拿到的是被重定向过的 composedPath（只剩 host），
-      // 于是「点目录项自己」会被误判成「点外面」——列表在 pointerdown
-      // 瞬间就被隐藏，元素随之消失，mouseup/click 都收不到，
-      // 表现就是「点目录没有任何反应」。
-      // 正确做法：在 shadow root 内部再挂一个监听，用真实的内部路径判断。
+      item._tocNav = nav;
+      // Close when clicking outside the outline.  The document-level path sees
+      // retargeted events for the closed shadow root, so events whose target is
+      // the shadow host are ignored; the in-root listener decides those.
       const closeIfOutside = event => {
-        if (!wrap.isConnected || list.hidden) return;
+        const activeNav = item._tocNav;
+        if (!activeNav || !activeNav.isConnected) return;
+        const activeList = activeNav.querySelector('.summary-toc-list');
+        if (!activeList || activeList.hidden) return;
         const path = event.composedPath ? event.composedPath() : [];
-        if (path.includes(wrap)) return;
-        list.hidden = true;
-        wrap.classList.remove('open');
-        toggle.setAttribute('aria-expanded', 'false');
-        if (trigger) trigger.setAttribute('aria-expanded', 'false');
+        if (path.includes(activeNav) || path.includes(item._tocTrigger)) return;
+        activeList.hidden = true;
+        activeNav.classList.remove('open');
+        if (item._tocTrigger) item._tocTrigger.setAttribute('aria-expanded', 'false');
       };
       const rootNode = (() => { try { return wrap.getRootNode(); } catch (e) { return document; } })();
       if (rootNode && rootNode !== document && rootNode.addEventListener) {
-        // Inside the same shadow tree events are not retargeted, so this sees
-        // the real target and can tell "inside the outline" from "outside".
         rootNode.addEventListener('pointerdown', closeIfOutside, true);
       }
-      document.addEventListener('pointerdown', event => {
-        // Events originating inside our closed shadow root are retargeted to the
-        // host; treat those as "inside" so the root-level listener decides.
-        const target = event.target;
-        const host = rootNode && rootNode.host ? rootNode.host : null;
-        if (host && (target === host || (host.contains && host.contains(target)))) return;
-        closeIfOutside(event);
-      }, true);
+      if (!item._tocDocBound) {
+        item._tocDocBound = true;
+        document.addEventListener('pointerdown', event => {
+          const host = rootNode && rootNode.host ? rootNode.host : null;
+          if (host && (event.target === host || (host.contains && host.contains(event.target)))) return;
+          closeIfOutside(event);
+        }, true);
+      }
     }
-    let trigger = nav.querySelector('.toc-inline-trigger');
+    item._tocNav = nav;
+    const list = nav.querySelector('.summary-toc-list');
+
+    function positionList() {
+      const panelEl = (item.ui && item.ui.panel) || nav.parentElement;
+      const heading = root.querySelector('h1.toc-sticky, h2.toc-sticky, h3.toc-sticky, h4.toc-sticky');
+      const pr = panelEl.getBoundingClientRect();
+      const hr = heading ? heading.getBoundingClientRect() : root.getBoundingClientRect();
+      const width = Math.min(240, Math.max(190, hr.width || 220));
+      const left = Math.max(6, Math.min(hr.left - pr.left + 2, pr.width - width - 6));
+      list.style.left = Math.round(left) + 'px';
+      list.style.top = Math.round(hr.bottom - pr.top + 6) + 'px';
+      list.style.width = Math.round(width) + 'px';
+    }
+
+    function toggleList(next) {
+      const open = typeof next === 'boolean' ? next : list.hidden;
+      list.hidden = !open;
+      nav.classList.toggle('open', open);
+      if (item._tocTrigger) item._tocTrigger.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (open) positionList();
+    }
+
+    // The icon lives inside the pinned heading (outside `nav`), so looking only
+    // inside nav created a brand-new icon on every re-bind: two icons ended up
+    // on the same bar and the stale one kept occupying space after it stopped
+    // being visible.  Reuse the connected icon and delete any duplicates.
+    const existingTriggers = Array.from(shellEl.querySelectorAll('.toc-inline-trigger'));
+    let trigger = existingTriggers.find(node => node.isConnected) || null;
+    existingTriggers.forEach(node => { if (node !== trigger) node.remove(); });
     if (!trigger) {
       trigger = document.createElement('button');
       trigger.type = 'button';
@@ -14340,27 +17660,14 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       trigger.addEventListener('click', event => {
         event.preventDefault();
         event.stopPropagation();
-        const open = list.hidden;
-        list.hidden = !open;
-        trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
-        nav.classList.toggle('open', open);
-        if (open) positionList();
+        // Re-measure first: the bar may have moved since the last scroll tick.
+        try { sync(); } catch (e) { /* ignore */ }
+        toggleList();
       });
     }
-    // Anchor the dropdown directly under the pinned bar, inside panel coords.
-    function positionList() {
-      const panelEl = (item.ui && item.ui.panel) || nav.parentElement;
-      const heading = root.querySelector('h1.toc-sticky, h2.toc-sticky, h3.toc-sticky, h4.toc-sticky');
-      const pr = panelEl.getBoundingClientRect();
-      const hr = heading ? heading.getBoundingClientRect() : root.getBoundingClientRect();
-      const width = Math.min(240, Math.max(190, hr.width || 220));
-      const left = Math.max(6, Math.min(hr.left - pr.left + 2, pr.width - width - 6));
-      list.style.left = Math.round(left) + 'px';
-      list.style.top = Math.round(hr.bottom - pr.top + 6) + 'px';
-      list.style.width = Math.round(width) + 'px';
-    }
-    const list = nav.querySelector('.summary-toc-list');
-    list.innerHTML = '';
+    item._tocTrigger = trigger;
+
+    list.textContent = '';
     headings.forEach((node, index) => {
       const button = document.createElement('button');
       button.type = 'button';
@@ -14368,18 +17675,28 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       button.dataset.target = node.id;
       const level = Math.min(4, Math.max(1, Number(node.tagName.slice(1)) || 1));
       button.dataset.level = String(level);
-      button.textContent = String(node.textContent || '').trim();
+      const labelNode = node.cloneNode(true);
+      labelNode.querySelectorAll('.md-time,.md-cite').forEach(time => time.remove());
+      button.textContent = String(labelNode.textContent || '').trim();
       button.addEventListener('click', event => {
         event.preventDefault();
         event.stopPropagation();
-        list.hidden = true;
-        nav.classList.remove('open');
-        jumpToHeading(root, node);
+        toggleList(false);
+        // Streaming replaces the heading nodes; resolve by position so a click
+        // always jumps to the section that is on screen now.
+        jumpToHeading(root, collectSummaryHeadings(root)[index] || node);
+        // For article summaries, also scroll the original article to the
+        // matching heading; video/media summaries are left alone here.
+        if (!item.videoState && !item.mediaState && summaryIsCurrentPage(item)) {
+          try { jumpArticleToHeading(node); } catch (e) { /* ignore */ }
+        }
+        sync();
+        requestAnimationFrame(() => { sync(); requestAnimationFrame(sync); });
       });
       list.appendChild(button);
     });
 
-    // 当前章节高亮 + 吸顶标题
+    // 当前章节高亮 + 吸顶标题 + 目录图标跟随
     if (item._tocScroll) {
       try { (item._tocScrollTarget || root).removeEventListener('scroll', item._tocScroll); } catch (e) { /* ignore */ }
       item._tocScrollTarget = null;
@@ -14388,43 +17705,101 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     const sync = () => {
       raf = 0;
       if (!root.isConnected) return;
-      const items = Array.from(list.querySelectorAll('.summary-toc-item'));
-      // Compare positions in the scroller's coordinate space; offsetTop refers
-      // to the positioned answer card, which is not the scroll container.
+      const entries = Array.from(list.querySelectorAll('.summary-toc-item'));
+      // Re-collect the headings on every pass: a streaming render replaces the
+      // answer HTML wholesale, so the nodes captured at bind time are detached
+      // and measuring them would pin the wrong chapter (and hide the icon).
+      const live = collectSummaryHeadings(root);
       const scrollerRect = root.getBoundingClientRect();
       let active = 0;
-      headings.forEach((node, index) => {
+      live.forEach((node, index) => {
         const nodeRect = node.getBoundingClientRect();
         if (nodeRect.top - scrollerRect.top <= 56) active = index;
       });
-      items.forEach((button, index) => button.classList.toggle('active', index === active));
-      headings.forEach((node, index) => {
+      if (entries.length) active = Math.min(active, entries.length - 1);
+      entries.forEach((button, index) => button.classList.toggle('active', index === active));
+      live.forEach((node, index) => {
         const isActive = index === active;
         node.classList.toggle('toc-sticky', isActive);
         node.classList.toggle('toc-passed', index < active);
         if (isActive) node.dataset.tocBadge = '当前'; else delete node.dataset.tocBadge;
       });
-      // Park the outline icon in the pinned bar's left inset: same row, in front
-      // of the chapter title.  Pure positioning -- the answer DOM is untouched,
-      // so a streaming re-render is never disturbed.
-      const activeHeading = headings[active];
+      // A re-render detaches the icon together with the heading that held it;
+      // put the same node back rather than losing the outline mid-stream.
+      if (trigger && !trigger.isConnected && nav.isConnected) nav.appendChild(trigger);
+      // Put the outline icon INSIDE the pinned chapter heading, as its first
+      // child: it then sits in front of the title in normal flow, moves with
+      // the bar and needs no coordinate math (which was fragile while the
+      // panel was still laying out).  Streaming re-renders replace the heading
+      // HTML; the next refresh re-inserts the icon here.
+      const activeHeading = live[active];
       if (activeHeading && activeHeading.isConnected) {
-        const panelEl = (item.ui && item.ui.panel) || nav.parentElement;
-        const r = activeHeading.getBoundingClientRect();
-        const pr = panelEl.getBoundingClientRect();
         trigger.hidden = false;
-        trigger.style.left = Math.round(r.left - pr.left + 9) + 'px';
-        trigger.style.top = Math.round(r.top - pr.top + (r.height - 21) / 2) + 'px';
+        if (trigger.parentElement !== activeHeading) {
+          activeHeading.insertBefore(trigger, activeHeading.firstChild);
+        }
       } else {
         trigger.hidden = true;
-        if (!list.hidden) { list.hidden = true; trigger.setAttribute('aria-expanded', 'false'); }
+        if (trigger.parentElement) trigger.remove();
+        if (!list.hidden) toggleList(false);
       }
       if (!list.hidden) positionList();
     };
     item._tocScroll = () => { if (!raf) raf = requestAnimationFrame(sync); };
     item._tocScrollTarget = root;
+    item._tocSync = sync;
     root.addEventListener('scroll', item._tocScroll, { passive: true });
     sync();
+    // The panel is often rebuilt while it is still hidden/laying out, so the
+    // first measurement can be stale.  Re-run after the next two frames (layout
+    // committed) so the outline icon really sits on the pinned bar.
+    requestAnimationFrame(() => requestAnimationFrame(() => { if (!item.closed) sync(); }));
+  }
+
+  /** Scroll a summary pane without the follow-the-text scroll looking like the
+   *  reader scrolling: the TOC refresh backs off right after real input, and the
+   *  renderer's own auto-scroll was tripping that guard for the whole stream
+   *  (which is why the outline only appeared once the answer had finished). */
+  function scrollSummaryPane(item, scroller, top) {
+    if (!scroller) return;
+    item._tocAutoScrollAt = Date.now();
+    scroller.scrollTop = top;
+  }
+
+  function bindSummaryStreamScroll(item, scroller) {
+    if (!scroller || item._streamScrollEl === scroller) return scroller;
+    item._streamScrollEl = scroller;
+    scroller.addEventListener('scroll', () => {
+      if (Date.now() - (item._tocAutoScrollAt || 0) < 150) return;
+      item._lastSummaryScrollAt = Date.now();
+    }, { passive: true });
+    return scroller;
+  }
+
+  /**
+   * Streaming TOC: expose headings as soon as the model emits them, but only
+   * rebuild when the heading count changes and never while the user is
+   * actively scrolling (that was the original flicker source).
+   */
+  function refreshStreamingSummaryToc(item, out) {
+    try {
+      if (!item || !out || !collectSummaryHeadings) return;
+      const count = collectSummaryHeadings(out).length;
+      // Two headings are what the outline needs; below that there is nothing to
+      // navigate and bindSummaryToc would just tear the outline down again.
+      if (count < TOC_MIN_HEADINGS) return;
+      const nav = item._tocNav && item._tocNav.isConnected ? item._tocNav : null;
+      // Rebuild when a new heading appears, and also when the panel was rebuilt
+      // mid-stream (fresh answer node, same heading count).
+      if (nav && count === item._streamTocCount) return;
+      if (Date.now() - (item._lastSummaryScrollAt || 0) < 300) return;
+      const scroller = item.ui && item.ui.panel && item.ui.panel.querySelector('.summary-scroll');
+      const top = scroller ? scroller.scrollTop : 0;
+      item._streamTocCount = count;
+      item._streamTocAt = Date.now();
+      if (typeof refreshSummaryToc === 'function') refreshSummaryToc(item);
+      if (scroller && Math.abs(scroller.scrollTop - top) > 2) scrollSummaryPane(item, scroller, top);
+    } catch (e) { /* TOC is an enhancement; never break streaming */ }
   }
 
   function refreshSummaryToc(item) {
@@ -14447,6 +17822,2445 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     return ok;
   }
 
+  /* ===========================================================================
+   *  站点媒体解析 + 下载面板
+   * ---------------------------------------------------------------------------
+   *  site_hook.js 在页面 MAIN world 里读取站点自己的播放器数据 / 接口（带登录
+   *  Cookie），返回一份纯 JSON 描述：可选画质、独立音轨、字幕、弹幕、封面。
+   *  这里负责 UI 与任务编排，真正的下载/合流/保存由后台下载引擎完成。
+   * ========================================================================= */
+
+  const siteExtractPending = new Map();
+  const siteDescriptorCache = new Map();
+  const siteDiagnosticStats = { at: 0, duration: 0, candidates: 0, ok: false, options: [], error: '', url: '', partIndex: 0 };
+  let siteHookRequested = false;
+  let siteHookListenerInstalled = false;
+
+  function installSiteHookListener() {
+    if (siteHookListenerInstalled) return;
+    siteHookListenerInstalled = true;
+    window.addEventListener('message', event => {
+      const data = event.data;
+      if (event.source !== window || !data || typeof data !== 'object') return;
+      if (data.source === 'LPS_SITE_HOOK_READY') { announceHookToken(); return; }
+      if (data.source !== 'LPS_SITE_RESULT') return;
+      const id = String(data.id || '');
+      const pending = siteExtractPending.get(id);
+      if (!pending) return;
+      // The reply must echo the one-time token of this exact request.
+      if (data.token !== pending.token) return;
+      siteExtractPending.delete(id);
+      clearTimeout(pending.timer);
+      pending.resolve(data.descriptor || null);
+    });
+  }
+
+  function ensureSiteHookInjected() {
+    if (siteHookRequested) return;
+    siteHookRequested = true;
+    installSiteHookListener();
+    try {
+      EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:installSiteHook' }, () => {
+        try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+      });
+    } catch (e) { /* ignore */ }
+    announceHookToken();
+  }
+
+  /**
+   * Ask the MAIN-world hook for a media descriptor.  Requests are retried a
+   * couple of times because the hook may still be evaluating when the user
+   * clicks, and because some sites fill their player data a moment later.
+   */
+  /* ---- X / Twitter public metadata --------------------------------------- */
+
+  /**
+   * X's page hook can only see the player (often a blob/MSE URL) and its
+   * syndication lookup is blocked by CORS.  The worker can read
+   * `tweet-result`, which lists every MP4 rendition of the tweet plus its
+   * text — that is both the reliable download source and the file name.
+   */
+  function twitterStatusId(url) {
+    try {
+      const parsed = new URL(String(url || location.href), location.href);
+      return (parsed.pathname.match(/\/status(?:es)?\/(\d{6,})/) || [])[1] || '';
+    } catch (e) { return ''; }
+  }
+
+  function twitterTitleFromText(value) {
+    let title = String(value || '').replace(/\s+/g, ' ').trim();
+    if (!title) return '';
+    title = title.replace(/https?:\/\/t\.co\/\w+/gi, ' ').replace(/\s+/g, ' ').trim();
+    const onX = /^.+?\s+on\s+(?:X|Twitter)\s*:\s*["“]?([\s\S]+?)["”]?$/i.exec(title);
+    if (onX && onX[1]) title = onX[1];
+    return title.replace(/\s*[-–—|/]\s*(?:X|Twitter)\s*$/i, '').trim();
+  }
+
+  function twitterResolutionOf(url) {
+    const match = /\/vid\/(?:avc1|h264|hevc|h265)\/(\d+)x(\d+)\//i.exec(String(url || ''));
+    if (!match) return { width: 0, height: 0 };
+    return { width: Number(match[1]) || 0, height: Number(match[2]) || 0 };
+  }
+
+  function twitterQualityLabel(height, bitrate) {
+    const base = height >= 4320 ? '8K' : height >= 2160 ? '4K' : height >= 1440 ? '2K'
+      : height >= 1080 ? '1080P' : height >= 720 ? '720P' : height >= 480 ? '480P'
+        : height >= 360 ? '360P' : height ? height + 'P' : '视频';
+    return bitrate ? base + ' · ' + Math.round(bitrate / 1000) + 'K' : base;
+  }
+
+  /** Build a descriptor from the worker's `tweet-result` reply. */
+  function twitterDescriptorFromResult(result) {
+    if (!result || !result.ok) return null;
+    const variants = Array.isArray(result.variants) ? result.variants : [];
+    const options = [];
+    const seen = new Set();
+    for (const variant of variants) {
+      const url = String((variant && variant.url) || '');
+      if (!url || seen.has(url)) continue;
+      const isMp4 = /^video\/mp4/i.test(String(variant.type || '')) || /\.mp4(?:$|[?#])/i.test(url);
+      if (!isMp4) continue;
+      seen.add(url);
+      const size = twitterResolutionOf(url);
+      options.push({
+        id: 'x-mp4-' + options.length,
+        label: twitterQualityLabel(size.height, Number(variant.bitrate) || 0),
+        kind: 'video',
+        height: size.height,
+        width: size.width,
+        bandwidth: Number(variant.bitrate) || 0,
+        codec: 'MP4',
+        ext: 'mp4',
+        video: { type: 'file', url, urls: [url], referer: 'https://x.com/' }
+      });
+    }
+    options.sort((a, b) => (b.height - a.height) || (b.bandwidth - a.bandwidth));
+    for (const variant of variants) {
+      const url = String((variant && variant.url) || '');
+      if (!/mpegurl/i.test(String(variant.type || '')) && !/\.m3u8(?:$|[?#])/i.test(url)) continue;
+      options.push({
+        id: 'x-hls',
+        label: 'HLS 视频流（最高画质）',
+        kind: 'video',
+        height: 0,
+        codec: 'HLS',
+        ext: 'mp4',
+        video: { type: 'hls', url, referer: 'https://x.com/' }
+      });
+      break;
+    }
+    if (!options.length) return null;
+    const mp4Count = options.filter(option => !/^x-hls/.test(String(option.id))).length;
+    options.forEach((option, index) => { option.id = index < mp4Count ? 'x-mp4-' + index : 'x-hls'; });
+    return {
+      ok: true,
+      site: 'twitter',
+      title: twitterTitleFromText(result.title) || (result.author ? result.author + ' 的推文' : document.title),
+      author: String(result.author || ''),
+      duration: Number(result.duration) || 0,
+      cover: String(result.cover || ''),
+      pageUrl: location.href,
+      options,
+      defaultOption: options[0].id,
+      subtitles: [],
+      danmaku: null
+    };
+  }
+
+  function normalizeTwitterPageDescriptor(descriptor) {
+    if (!descriptor || !descriptor.ok || !Array.isArray(descriptor.options) || !descriptor.options.length) return descriptor;
+    const options = descriptor.options.slice();
+    for (const option of options) {
+      if (!option || !option.video) continue;
+      const url = String(option.video.url || '');
+      const hls = option.video.type === 'hls' || /\.m3u8(?:$|[?#])/i.test(url);
+      const size = twitterResolutionOf(url);
+      if (size.height) {
+        option.height = size.height;
+        option.width = size.width;
+        if (!option.bandwidth) option.bandwidth = 0;
+      }
+      if (hls && (!option.label || /^(?:HLS|MP4 undefined)/i.test(String(option.label)))) {
+        option.label = 'HLS 视频流（最高画质）';
+      } else if (!hls && (!option.label || /MP4 undefined/i.test(String(option.label)))) {
+        option.label = twitterQualityLabel(size.height, Number(option.bandwidth) || 0) + ' · MP4';
+      }
+    }
+    options.sort((a, b) => {
+      const ah = a && a.video && (a.video.type === 'hls' || /\.m3u8(?:$|[?#])/i.test(String(a.video.url || ''))) ? 1 : 0;
+      const bh = b && b.video && (b.video.type === 'hls' || /\.m3u8(?:$|[?#])/i.test(String(b.video.url || ''))) ? 1 : 0;
+      return (ah - bh) || ((Number(b && b.height) || 0) - (Number(a && a.height) || 0)) || ((Number(b && b.bandwidth) || 0) - (Number(a && a.bandwidth) || 0));
+    });
+    descriptor.options = options;
+    if (!descriptor.defaultOption || !options.some(option => option && option.id === descriptor.defaultOption)) {
+      descriptor.defaultOption = options[0] && options[0].id ? options[0].id : descriptor.defaultOption;
+    }
+    return descriptor;
+  }
+
+  async function withTwitterSyndication(descriptor) {
+    if (!/(^|\.)(?:x|twitter)\.com$/i.test(String(location.hostname || ''))) return descriptor;
+    const statusId = twitterStatusId(location.href);
+    if (!statusId || !EXT || !EXT.runtime || typeof EXT.runtime.sendMessage !== 'function') return descriptor;
+    const reply = await new Promise(resolve => {
+      let settled = false;
+      const finish = value => { if (settled) return; settled = true; clearTimeout(timer); resolve(value); };
+      // The worker retries transient 429/5xx/empty answers with backoff; leave
+      // enough room for every attempt instead of timing out mid-retry.
+      const timer = setTimeout(() => finish(null), 16000);
+      try {
+        EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:resolveTwitter', url: location.href, statusId }, response => {
+          try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+          finish(response || null);
+        });
+      } catch (e) {
+        finish(null);
+      }
+    });
+    const built = twitterDescriptorFromResult(reply);
+    if (!built) return normalizeTwitterPageDescriptor(descriptor);
+    // Keep whatever the page hook found as extra fallbacks (og:video etc.).
+    const own = new Set(built.options.map(option => (option.video && option.video.url) || ''));
+    for (const option of (descriptor && Array.isArray(descriptor.options) ? descriptor.options : [])) {
+      const url = option && option.video && option.video.url;
+      if (!url || own.has(url)) continue;
+      own.add(url);
+      built.options.push(Object.assign({}, option, { id: 'x-page-' + built.options.length }));
+    }
+    if (!built.cover && descriptor && descriptor.cover) built.cover = descriptor.cover;
+    return built;
+  }
+
+  const hlsVariantCache = new Map();
+
+  /** Ask the worker/offscreen document what renditions an HLS playlist lists. */
+  function probeHlsVariantsForOptions(url, referer) {
+    return new Promise(resolve => {
+      const target = String(url || '');
+      if (!/^https?:\/\//i.test(target) || !EXT || !EXT.runtime || typeof EXT.runtime.sendMessage !== 'function') {
+        resolve(null);
+        return;
+      }
+      const cached = hlsVariantCache.get(target);
+      if (cached && Date.now() - cached.at < 5 * 60 * 1000) { resolve(cached.result); return; }
+      let settled = false;
+      const finish = value => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (value && value.ok) hlsVariantCache.set(target, { at: Date.now(), result: value });
+        resolve(value);
+      };
+      const timer = setTimeout(() => finish(null), 8000);
+      try {
+        EXT.runtime.sendMessage({
+          namespace: 'LPS_EXT',
+          type: 'ldp:hlsVariants',
+          url: target,
+          referer: String(referer || location.href)
+        }, response => {
+          try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+          finish(response && response.ok ? response : null);
+        });
+      } catch (e) { finish(null); }
+    });
+  }
+
+  function hlsVariantLabel(height, bitrate) {
+    if (!height) return bitrate > 0 ? 'HLS · ' + Math.round(bitrate / 1000) + 'K' : 'HLS 视频流';
+    return twitterQualityLabel(height, bitrate);
+  }
+
+  /**
+   * A master HLS playlist hides several renditions behind one URL.  Expand it
+   * into one selectable option per rendition (carrying the exact variant URL)
+   * so the quality can be chosen both before and after downloading.  Playlists
+   * that are already a single media stream stay untouched.
+   */
+  async function expandHlsOptions(descriptor) {
+    if (!descriptor || !descriptor.ok || !Array.isArray(descriptor.options)) return descriptor;
+    const targets = descriptor.options.filter(option => option && option.kind === 'video' && option.video
+      && !option.video.variantUrl
+      && (option.video.type === 'hls' || /\.m3u8(?:$|[?#])/i.test(String(option.video.url || ''))));
+    if (!targets.length) return descriptor;
+    let changed = false;
+    const result = [];
+    let probed = 0;
+    for (const option of descriptor.options) {
+      const isHls = option && option.kind === 'video' && option.video && !option.video.variantUrl
+        && (option.video.type === 'hls' || /\.m3u8(?:$|[?#])/i.test(String(option.video.url || '')));
+      if (!isHls || probed >= 2) { result.push(option); continue; }
+      const url = String(option.video.url || '');
+      probed += 1;
+      const reply = await probeHlsVariantsForOptions(url, option.video.referer || descriptor.pageUrl || location.href);
+      const variants = reply && reply.ok && reply.kind === 'master' && Array.isArray(reply.variants) ? reply.variants : [];
+      const usable = variants.filter(item => item && item.url && ((Number(item.height) || 0) > 0 || (Number(item.bandwidth) || 0) > 0));
+      const unique = [];
+      const seenVariant = new Set();
+      for (const item of usable) {
+        const variantUrl = String(item.url);
+        if (seenVariant.has(variantUrl)) continue;
+        seenVariant.add(variantUrl);
+        unique.push(item);
+      }
+      if (unique.length < 2) { result.push(option); continue; }
+      // A site that already lists direct MP4 renditions (X/Twitter) does not
+      // need an HLS card repeating the same resolution: keep only renditions
+      // the direct list does not offer.
+      const directHeights = new Set(descriptor.options
+        .filter(entry => entry && entry !== option && entry.kind === 'video' && entry.video && !entry.video.variantUrl && Number(entry.height) > 0)
+        .map(entry => Number(entry.height)));
+      const fresh = unique.filter(item => {
+        const height = Number(item.height) || 0;
+        return !height || !directHeights.has(height);
+      });
+      if (!fresh.length) { result.push(option); continue; }
+      changed = true;
+      unique.length = 0;
+      for (const item of fresh) unique.push(item);
+      unique.sort((a, b) => ((Number(b.height) || 0) - (Number(a.height) || 0))
+        || ((Number(b.bandwidth) || 0) - (Number(a.bandwidth) || 0)));
+      const baseId = String(option.id || 'hls');
+      unique.forEach((variant, index) => {
+        const height = Number(variant.height) || 0;
+        const width = Number(variant.width) || 0;
+        const bitrate = Number(variant.bandwidth) || Number(variant.averageBandwidth) || 0;
+        result.push(Object.assign({}, option, {
+          id: baseId + '-v' + index,
+          label: hlsVariantLabel(height, bitrate),
+          height: height,
+          width: width,
+          bandwidth: bitrate,
+          codec: /hevc|hvc1|hev1/i.test(String(variant.codecs || '')) ? 'HLS · HEVC' : 'HLS',
+          ext: option.ext || 'mp4',
+          video: Object.assign({}, option.video, {
+            type: 'hls',
+            url: url,
+            urls: [url],
+            variantUrl: String(variant.url),
+            referer: option.video.referer || location.href
+          })
+        }));
+      });
+    }
+    if (!changed) return descriptor;
+    const audio = result.filter(option => option && option.kind === 'audio');
+    const video = result.filter(option => option && option.kind !== 'audio')
+      .sort((a, b) => ((Number(b.height) || 0) - (Number(a.height) || 0))
+        || ((Number(b.bandwidth) || 0) - (Number(a.bandwidth) || 0)));
+    descriptor.options = video.concat(audio);
+    return descriptor;
+  }
+
+  async function requestSiteDescriptor(item, options) {
+    const opts = options || {};
+    const partIndex = Number(opts.partIndex) || 0;
+    const videoId = String(opts.videoId || '').trim();
+    let targetVideoId = videoId;
+    if (!targetVideoId && /(^|\.)(?:douyin|iesdouyin)\.com$/i.test(String(location.hostname || ''))) {
+      try { targetVideoId = currentDouyinAwemeId(); } catch (e) { targetVideoId = ''; }
+    }
+    const startedAt = Date.now();
+    ensureBackgroundSniffing();
+    // Make the worker's webRequest captures available to scanMediaCandidates
+    // before the candidate list is built (and sent to the site hook).
+    await refreshBackgroundCaptured();
+    const cacheKey = location.href + '|' + partIndex + '|' + targetVideoId;
+    const cached = siteDescriptorCache.get(cacheKey);
+    if (!opts.force && cached && Date.now() - cached.at < 45000) {
+      siteDiagnosticStats.at = Date.now();
+      siteDiagnosticStats.duration = 0;
+      siteDiagnosticStats.url = location.href;
+      siteDiagnosticStats.partIndex = partIndex;
+      siteDiagnosticStats.ok = !!(cached.descriptor && cached.descriptor.ok);
+      siteDiagnosticStats.options = (cached.descriptor && Array.isArray(cached.descriptor.options) ? cached.descriptor.options : []).map(option => ({ kind: option.kind, label: option.label, height: option.height, ext: option.ext, merge: option.merge }));
+      siteDiagnosticStats.error = String((cached.descriptor && cached.descriptor.error) || '');
+      siteDiagnosticStats.candidates = typeof scanMediaCandidates === 'function' ? (scanMediaCandidates() || []).length : 0;
+      return Promise.resolve(cached.descriptor);
+    }
+    ensureSiteHookInjected();
+    const attempt = index => new Promise(resolve => {
+      const id = 'ldp-site-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+      const timer = setTimeout(() => {
+        siteExtractPending.delete(id);
+        resolve(null);
+      }, targetVideoId ? 6000 : 2600);
+      siteExtractPending.set(id, { resolve, timer, token: HOOK_TOKEN });
+      const candidates = typeof scanMediaCandidates === 'function'
+        ? (scanMediaCandidates() || []).slice(0, 30).map(entry => ({ url: entry.url, kind: entry.kind, srcKind: entry.srcKind }))
+        : [];
+      try {
+        window.postMessage({
+          source: 'LPS_SITE_EXTRACT',
+          id,
+          token: HOOK_TOKEN,
+          url: location.href,
+          partIndex,
+          videoId: targetVideoId,
+          candidates
+        }, '*');
+      } catch (e) {
+        clearTimeout(timer);
+        siteExtractPending.delete(id);
+        resolve(null);
+      }
+    }).then(descriptor => {
+      if (descriptor) return descriptor;
+      if (index >= 2) return null;
+      return new Promise(resolve => setTimeout(resolve, 420)).then(() => attempt(index + 1));
+    });
+    return attempt(0).then(async descriptor => {
+      // A site hook can return {ok:false} (YouTube's urls are often ciphered;
+      // X/Twitter's player can expose only blob URLs).  The in-page sniffer is
+      // a useful last resort, so use it whenever the descriptor has no usable
+      // download options instead of only when the hook was silent.
+      let finalDescriptor = descriptor;
+      const hasOptions = !!(descriptor && descriptor.ok && Array.isArray(descriptor.options) && descriptor.options.length);
+      if (!hasOptions) {
+        const fallback = buildFallbackDescriptor();
+        if (fallback) finalDescriptor = fallback;
+      }
+      // X's own metadata is only reachable from the worker (CORS), and it is
+      // the only source with every rendition plus the tweet text.
+      if (/(^|\.)(?:x|twitter)\.com$/i.test(String(location.hostname || ''))) {
+        try { finalDescriptor = await withTwitterSyndication(finalDescriptor); } catch (e) { /* keep page descriptor */ }
+      }
+      if (finalDescriptor && finalDescriptor.ok) {
+        try { finalDescriptor = await expandHlsOptions(finalDescriptor); } catch (e) { /* keep original options */ }
+      }
+      siteDiagnosticStats.at = Date.now();
+      siteDiagnosticStats.duration = Math.max(0, Date.now() - startedAt);
+      siteDiagnosticStats.url = location.href;
+      siteDiagnosticStats.partIndex = partIndex;
+      siteDiagnosticStats.ok = !!(finalDescriptor && finalDescriptor.ok);
+      siteDiagnosticStats.options = (finalDescriptor && Array.isArray(finalDescriptor.options) ? finalDescriptor.options : []).map(option => ({
+        kind: option.kind, label: option.label, height: option.height, ext: option.ext, merge: option.merge
+      }));
+      siteDiagnosticStats.error = String((finalDescriptor && finalDescriptor.error) || '');
+      siteDiagnosticStats.candidates = typeof scanMediaCandidates === 'function' ? (scanMediaCandidates() || []).length : 0;
+      if (finalDescriptor && finalDescriptor.ok) siteDescriptorCache.set(cacheKey, { at: Date.now(), descriptor: finalDescriptor });
+      return finalDescriptor;
+    });
+  }
+
+  /** Last-resort descriptor built from the in-page sniffer when no hook runs. */
+  function buildFallbackDescriptor() {
+    const list = typeof scanMediaCandidates === 'function' ? (scanMediaCandidates() || []) : [];
+    const usable = list.filter(entry => entry && entry.url && /^https?:\/\//i.test(entry.url)
+      && !/^blob:/i.test(entry.url) && !isMediaSegmentUrl(entry.url));
+    const streamKindOf = entry => {
+      const src = String(entry.srcKind || '').toLowerCase();
+      const url = String(entry.url || '');
+      if (entry.kind === 'audio') return 'audio';
+      if (src === 'hls' || /\.m3u8(?:$|[?#])/i.test(url)) return 'hls';
+      if (src === 'dash' || /\.mpd(?:$|[?#])/i.test(url)) return 'dash';
+      return 'file';
+    };
+    const rank = kind => kind === 'hls' ? 0 : (kind === 'dash' ? 1 : (kind === 'file' ? 2 : 3));
+    const ordered = usable.map((entry, index) => ({ entry, index, kind: streamKindOf(entry) }))
+      .sort((a, b) => (rank(a.kind) - rank(b.kind)) || (a.index - b.index));
+    const options = [];
+    const seen = new Set();
+    ordered.forEach((item, index) => {
+      const entry = item.entry;
+      if (seen.has(entry.url)) return;
+      seen.add(entry.url);
+      const hls = item.kind === 'hls';
+      const dash = item.kind === 'dash';
+      const audio = item.kind === 'audio';
+      if (audio) {
+        options.push({
+          id: 'sniff-audio-' + index,
+          label: '音频文件',
+          kind: 'audio',
+          ext: 'm4a',
+          audio: { type: 'file', url: entry.url, urls: [entry.url], referer: location.href }
+        });
+        return;
+      }
+      options.push({
+        id: 'sniff-video-' + index,
+        label: hls ? 'HLS 视频流' : (dash ? 'DASH 视频流' : '检测到的视频文件'),
+        kind: 'video',
+        height: 0,
+        codec: hls ? 'HLS' : (dash ? 'DASH' : 'MP4'),
+        ext: 'mp4',
+        video: { type: hls ? 'hls' : (dash ? 'dash' : 'file'), url: entry.url, urls: [entry.url], referer: location.href }
+      });
+    });
+    if (!options.length) return null;
+    return {
+      ok: true,
+      site: 'sniffed',
+      title: document.title,
+      pageUrl: location.href,
+      options,
+      defaultOption: options[0].id,
+      subtitles: [],
+      danmaku: null
+    };
+  }
+
+  /* ---- job runner ------------------------------------------------------- */
+
+  const downloadJobEntries = new Map();
+  const downloadCenterRecords = [];
+  let downloadCenterItem = null;
+  let downloadEventListenerInstalled = false;
+
+  function findDownloadRecord(jobId) {
+    return downloadCenterRecords.find(record => record.jobId === String(jobId || '')) || null;
+  }
+
+  let downloadCenterRefreshTimer = 0;
+  function refreshDownloadCenter() {
+    if (!downloadCenterItem || downloadCenterItem.closed) return;
+    if (downloadCenterRefreshTimer) return;
+    downloadCenterRefreshTimer = setTimeout(() => {
+      downloadCenterRefreshTimer = 0;
+      if (downloadCenterItem && !downloadCenterItem.closed) renderDownloadCenter(downloadCenterItem);
+    }, 180);
+  }
+
+  function revealDownloadFile(name, folder, extra) {
+    try {
+      const payload = { namespace: 'LPS_EXT', type: 'ldp:downloadReveal', action: folder ? 'folder' : 'file', name: String(name || '') };
+      if (extra && typeof extra === 'object') {
+        if (extra.folderName) payload.folderName = String(extra.folderName);
+        if (extra.folderKind) payload.folderKind = String(extra.folderKind);
+      }
+      EXT.runtime.sendMessage(payload, reply => {
+        try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+        if (reply && reply.ok) return;
+        toastStandalone(folder ? '无法打开下载文件夹' : '找不到已下载的文件');
+      });
+    } catch (e) { toastStandalone('无法打开下载位置'); }
+  }
+
+  /* ---- download history ------------------------------------------------- */
+
+  let downloadHistoryCache = [];
+  let downloadHistoryLoaded = false;
+  let downloadHistoryLoading = null;
+
+  function sendExtMessage(payload) {
+    return new Promise(resolve => {
+      try {
+        EXT.runtime.sendMessage(Object.assign({ namespace: 'LPS_EXT' }, payload), reply => {
+          try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+          resolve(reply || { ok: false });
+        });
+      } catch (e) { resolve({ ok: false }); }
+    });
+  }
+
+  function loadDownloadHistory(force) {
+    if (downloadHistoryLoading) return downloadHistoryLoading;
+    if (downloadHistoryLoaded && !force) return Promise.resolve(downloadHistoryCache);
+    downloadHistoryLoading = sendExtMessage({ type: 'ldp:historyList' }).then(reply => {
+      downloadHistoryLoading = null;
+      if (reply && reply.ok && Array.isArray(reply.history)) {
+        downloadHistoryCache = reply.history;
+        downloadHistoryLoaded = true;
+        refreshDownloadCenter();
+      }
+      return downloadHistoryCache;
+    }, () => { downloadHistoryLoading = null; return downloadHistoryCache; });
+    return downloadHistoryLoading;
+  }
+
+  function applyDownloadHistoryReply(reply) {
+    if (reply && reply.ok && Array.isArray(reply.history)) {
+      downloadHistoryCache = reply.history;
+      downloadHistoryLoaded = true;
+      refreshDownloadCenter();
+      return downloadHistoryCache;
+    }
+    return null;
+  }
+
+  function removeHistoryRecord(id) {
+    const key = String(id || '');
+    if (!key) return Promise.resolve(null);
+    return sendExtMessage({ type: 'ldp:historyRemove', id: key }).then(reply => applyDownloadHistoryReply(reply));
+  }
+
+  function clearDownloadHistory() {
+    return sendExtMessage({ type: 'ldp:historyClear' }).then(reply => {
+      downloadHistoryCache = [];
+      downloadHistoryLoaded = true;
+      refreshDownloadCenter();
+      return reply;
+    });
+  }
+
+  function revealHistoryFolder(record) {
+    if (!record || typeof record !== 'object') return;
+    const files = Array.isArray(record.files) ? record.files : [];
+    const first = files[0] || {};
+    const folder = record.folder && typeof record.folder === 'object' ? record.folder : {};
+    const folderName = String(folder.name || '');
+    if (String(folder.kind || '') === 'custom') {
+      // The File System Access API never reveals the absolute path of a
+      // directory the page was granted, so Explorer cannot be pointed at it.
+      toastStandalone('文件保存在「' + (folderName || '所选文件夹') + '」文件夹。浏览器不提供自定义文件夹的完整路径，请在资源管理器中打开该文件夹查看。');
+      return;
+    }
+    revealDownloadFile(first.name || '', false, { folderName: folderName, folderKind: 'downloads' });
+  }
+
+  async function requestHistoryReopen(record) {
+    const reply = await sendExtMessage({ type: 'ldp:historyRedownload', url: String((record && record.pageUrl) || ''), record: record });
+    if (!reply || !reply.ok) toastStandalone('无法打开原视频页面，请手动返回原页面后重新下载');
+    return reply;
+  }
+
+  async function redownloadFromHistory(record) {
+    if (!record || typeof record !== 'object') return { ok: false, reason: 'no-record' };
+    const job = record.job && typeof record.job === 'object' ? record.job : null;
+    if (!job) {
+      // Only the source page can rebuild the job; reopen it and let the page
+      // script open its download dialog with the recorded quality preselected.
+      await requestHistoryReopen(record);
+      return { ok: false, reason: 'reopened' };
+    }
+    // Ask for the destination folder inside the click handler while the user
+    // activation is still fresh: the browser only shows the system folder
+    // dialog for a real gesture.
+    const picked = await pickNativeSaveFolder();
+    if (picked.reason === 'cancelled') return { ok: false, reason: 'cancelled' };
+    const folderHandle = picked.ok ? picked.handle : null;
+    const meta = {
+      title: String(record.title || job.base || '视频').slice(0, 200),
+      qualityId: String(record.qualityId || ''),
+      qualityLabel: String(record.qualityLabel || ''),
+      pageUrl: String(record.pageUrl || location.href).slice(0, 2000),
+      qualities: []
+    };
+    const pageUrl = String(record.pageUrl || '');
+    const result = await startDownloadJob(downloadStandaloneItem(), job, null, meta, {
+      folderHandle: folderHandle,
+      pageUrl: /^https?:\/\//i.test(pageUrl) ? pageUrl : ''
+    });
+    if (result && result.ok) return result;
+    if (result && result.reason === 'cancelled') return result;
+    toastStandalone('直接重新下载失败（链接可能已过期），正在打开原视频页面…');
+    await requestHistoryReopen(record);
+    return { ok: false, reason: 'reopened', cause: result && result.reason };
+  }
+
+  function handleHistoryAutoRedownload(record) {
+    if (!record || typeof record !== 'object') return;
+    const wantedQuality = String(record.qualityId || '');
+    const wantedLabel = String(record.qualityLabel || '');
+    const item = downloadStandaloneItem();
+    openDownloadDialog(item, undefined, {}).then(() => {
+      try {
+        const root = shell && shell.root;
+        const backdrop = root ? root.querySelector('.ldp-dl-backdrop') : null;
+        if (!backdrop) return;
+        const buttons = Array.prototype.slice.call(backdrop.querySelectorAll('.ldp-dl-option'));
+        let match = wantedQuality ? buttons.find(btn => String(btn.dataset.id || '').split('#')[0] === wantedQuality) : null;
+        if (!match && wantedLabel) match = buttons.find(btn => String(btn.textContent || '').indexOf(wantedLabel) >= 0);
+        if (match) match.click();
+        const sub = backdrop.querySelector('.ldp-dl-sub');
+        if (sub) sub.textContent = String(sub.textContent || '') + ' · 从下载历史重新下载';
+        toastStandalone('已打开原页面下载窗，确认画质后点击下载即可（会弹出系统文件夹选择框）');
+      } catch (e) { /* ignore */ }
+    }).catch(() => {});
+  }
+
+  /* ---- system folder picker save (File System Access API) ---------------- */
+
+  const pickerSaveHandles = new Map();
+  const PICKER_CHUNK_SIZE = 4 * 1024 * 1024;
+  const DOWNLOAD_FILE_NAME_LIMIT = 110;
+  const NATIVE_DOWNLOADS_FOLDER_NAME = /^(downloads|下载)$/i;
+
+  function nativeFolderPickerAvailable() {
+    try {
+      return typeof window.showDirectoryPicker === 'function'
+        && window.top === window.self
+        && window.isSecureContext !== false;
+    } catch (e) { return false; }
+  }
+
+  async function pickNativeSaveFolder() {
+    if (!nativeFolderPickerAvailable()) return { ok: false, reason: 'unavailable' };
+    try {
+      const handle = await window.showDirectoryPicker({ id: 'linkdrag-save-folder', mode: 'readwrite', startIn: 'downloads' });
+      if (!handle || typeof handle.getFileHandle !== 'function') return { ok: false, reason: 'unavailable' };
+      return { ok: true, handle: handle };
+    } catch (error) {
+      const name = String((error && error.name) || '');
+      if (name === 'AbortError') return { ok: false, reason: 'cancelled' };
+      return { ok: false, reason: 'unavailable', detail: String((error && error.message) || error || '') };
+    }
+  }
+
+  function readDownloadChunkFromRuntime(jobId, index, offset, size) {
+    return new Promise(resolve => {
+      try {
+        EXT.runtime.sendMessage({
+          namespace: 'LPS_EXT', type: 'ldp:downloadChunk', jobId, index, offset, size
+        }, reply => {
+          try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+          resolve(reply || { ok: false, reason: 'no-response' });
+        });
+      } catch (e) { resolve({ ok: false, reason: 'exception', detail: String((e && e.message) || e) }); }
+    });
+  }
+
+  function base64ToBytes(base64) {
+    const binary = atob(String(base64 || ''));
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+    return bytes;
+  }
+
+  function splitNameExtension(name) {
+    const text = String(name || 'media');
+    const dot = text.lastIndexOf('.');
+    if (dot <= 0 || dot === text.length - 1) return { stem: text, ext: '' };
+    return { stem: text.slice(0, dot), ext: text.slice(dot) };
+  }
+
+  function sanitizeFileComponent(value) {
+    return String(value || '').replace(/[\\/:*?"<>|\r\n\t]+/g, '_').replace(/\s+/g, ' ').trim();
+  }
+
+  function isReservedWindowsName(name) {
+    return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i.test(String(name || ''));
+  }
+
+  function clampFileStem(value, maxLength) {
+    let text = sanitizeFileComponent(value).replace(/[. ]+$/g, '');
+    const limit = Math.max(1, Number(maxLength) || DOWNLOAD_FILE_NAME_LIMIT);
+    if (text.length > limit) text = text.slice(0, limit).replace(/[. ]+$/g, '');
+    return text;
+  }
+
+  /** Clamp a full file name to the filesystem limit WITHOUT cutting off its
+   * extension (long titles used to lose ".mp4" and end with "." or ".m"). */
+  function clampFileNameKeepExtension(value, fallback) {
+    const raw = sanitizeFileComponent(value);
+    const parts = splitNameExtension(raw);
+    const hasExt = /^\.[a-z0-9]{1,8}$/i.test(parts.ext || '');
+    const ext = hasExt ? parts.ext.toLowerCase() : '';
+    const limit = DOWNLOAD_FILE_NAME_LIMIT;
+    let stem = clampFileStem(hasExt ? parts.stem : raw, limit - ext.length);
+    if (!stem) stem = clampFileStem(fallback || 'media', limit - ext.length) || 'media';
+    if (isReservedWindowsName(stem)) stem = '_' + clampFileStem(stem, Math.max(1, limit - ext.length - 1));
+    return stem + ext;
+  }
+
+  const DOWNLOAD_FOLDER_NAME_LIMIT = 90;
+
+  function sanitizeFolderName(value, fallback) {
+    let name = clampFileStem(value, DOWNLOAD_FOLDER_NAME_LIMIT);
+    if (!name) name = clampFileStem(fallback || '合集', DOWNLOAD_FOLDER_NAME_LIMIT) || '合集';
+    if (isReservedWindowsName(name)) name = '_' + clampFileStem(name, DOWNLOAD_FOLDER_NAME_LIMIT - 1);
+    return name;
+  }
+
+  /** Create a folder named after the collection inside the chosen folder.
+   * Existing names (folder or file) are skipped with " (n)" suffixes, matching
+   * the file de-duplication convention. */
+  async function createUniqueFolder(parentHandle, title) {
+    const base = sanitizeFolderName(title, '合集');
+    for (let attempt = 0; attempt < 500; attempt += 1) {
+      let name = base;
+      if (attempt > 0) {
+        const suffix = ' (' + attempt + ')';
+        const stem = clampFileStem(base, DOWNLOAD_FOLDER_NAME_LIMIT - suffix.length) || '合集';
+        name = stem + suffix;
+      }
+      try {
+        await parentHandle.getDirectoryHandle(name, { create: false });
+        continue;
+      } catch (error) {
+        const errorName = String((error && error.name) || '');
+        if (errorName === 'NotFoundError') {
+          try {
+            return await parentHandle.getDirectoryHandle(name, { create: true });
+          } catch (createError) {
+            if (String((createError && createError.name) || '') === 'TypeMismatchError') continue;
+            throw createError;
+          }
+        }
+        if (errorName === 'TypeMismatchError') continue;
+        throw error;
+      }
+    }
+    const suffix = ' (' + Date.now().toString(36) + ')';
+    const fallback = clampFileStem(base, DOWNLOAD_FOLDER_NAME_LIMIT - suffix.length) || '合集';
+    return parentHandle.getDirectoryHandle(fallback + suffix, { create: true });
+  }
+
+  async function resolveAvailableFileName(dirHandle, wanted) {
+    const safe = clampFileNameKeepExtension(wanted, 'media');
+    const parts = splitNameExtension(safe);
+    const limit = DOWNLOAD_FILE_NAME_LIMIT;
+    for (let attempt = 0; attempt < 500; attempt += 1) {
+      let candidate = safe;
+      if (attempt > 0) {
+        const suffix = ' (' + attempt + ')';
+        const stem = clampFileStem(parts.stem, limit - suffix.length - parts.ext.length) || 'media';
+        candidate = stem + suffix + parts.ext;
+      }
+      try {
+        await dirHandle.getFileHandle(candidate, { create: false });
+      } catch (error) {
+        if (String(error && error.name) === 'NotFoundError') return candidate;
+        // TypeMismatchError (an entry with this name is not a regular file) is
+        // treated as taken so we never overwrite anything.
+      }
+    }
+    const suffix = ' (' + Date.now().toString(36) + ')';
+    const stem = clampFileStem(parts.stem, limit - suffix.length - parts.ext.length) || 'media';
+    return stem + suffix + parts.ext;
+  }
+
+  async function saveTextFileToFolder(folderHandle, name, text) {
+    const finalName = await resolveAvailableFileName(folderHandle, name);
+    const handle = await folderHandle.getFileHandle(finalName, { create: true });
+    const writable = await handle.createWritable();
+    try {
+      await writable.write(new Blob([text], { type: 'application/x-subrip;charset=utf-8' }));
+      await writable.close();
+      return finalName;
+    } catch (error) {
+      try { await writable.abort(); } catch (e) { /* ignore */ }
+      try { await folderHandle.removeEntry(finalName).catch(() => {}); } catch (e) { /* ignore */ }
+      throw error;
+    }
+  }
+
+  async function writeJobFilesToHandle(jobId, folderHandle, files, onProgress) {
+    const folderName = String(folderHandle.name || '');
+    const folder = {
+      kind: NATIVE_DOWNLOADS_FOLDER_NAME.test(folderName) ? 'downloads' : 'custom',
+      name: folderName || '所选文件夹'
+    };
+    const saved = [];
+    for (let fileIndex = 0; fileIndex < files.length; fileIndex += 1) {
+      const meta = files[fileIndex] || {};
+      const index = Number.isFinite(Number(meta.index)) ? Number(meta.index) : fileIndex;
+      const totalSize = Math.max(0, Number(meta.size) || 0);
+      const wanted = String(meta.name || ('media' + (fileIndex ? ' ' + (fileIndex + 1) : '')));
+      const finalName = await resolveAvailableFileName(folderHandle, wanted);
+      if (typeof onProgress === 'function') {
+        onProgress({ fileIndex: fileIndex, fileCount: files.length, name: finalName, percent: 0, totalSize: totalSize });
+      }
+      let writable = null;
+      try {
+        const fileHandle = await folderHandle.getFileHandle(finalName, { create: true });
+        writable = await fileHandle.createWritable();
+        let offset = 0;
+        let written = 0;
+        while (offset < totalSize) {
+          const chunk = await readDownloadChunkFromRuntime(jobId, index, offset, PICKER_CHUNK_SIZE);
+          if (!chunk || !chunk.ok) {
+            throw Object.assign(new Error(String((chunk && (chunk.detail || chunk.reason)) || '读取下载数据失败')), { code: 'chunk-failed' });
+          }
+          const bytes = base64ToBytes(chunk.base64 || '');
+          if (bytes.length) {
+            await writable.write(bytes);
+            written += bytes.length;
+          }
+          const next = Number(chunk.next);
+          offset = Number.isFinite(next) && next > offset ? next : (offset + PICKER_CHUNK_SIZE);
+          if (typeof onProgress === 'function') {
+            const filePercent = totalSize ? Math.min(100, Math.round((Math.min(offset, totalSize) / totalSize) * 100)) : 100;
+            onProgress({ fileIndex: fileIndex, fileCount: files.length, name: finalName, percent: filePercent, totalSize: totalSize });
+          }
+          if (chunk.eof && !bytes.length) break;
+        }
+        await writable.close();
+        writable = null;
+        saved.push({ index: index, name: finalName, size: totalSize || written });
+      } catch (error) {
+        try { if (writable) await writable.abort(); } catch (e) { /* ignore */ }
+        try { await folderHandle.removeEntry(finalName).catch(() => {}); } catch (e) { /* ignore */ }
+        if (!error.code) error.code = 'write-failed';
+        throw error;
+      }
+    }
+    return { saved: saved, folder: folder };
+  }
+
+  function sendSaveFinished(payload) {
+    return new Promise(resolve => {
+      try {
+        EXT.runtime.sendMessage(Object.assign({ namespace: 'LPS_EXT', type: 'ldp:saveFinished' }, payload), reply => {
+          try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+          resolve(reply || { ok: false });
+        });
+      } catch (e) { resolve({ ok: false }); }
+    });
+  }
+
+  async function handleDownloadReadyEvent(message, entry, centerRecord, ui, alive) {
+    const jobId = String(message.jobId || '');
+    const files = Array.isArray(message.files) ? message.files : [];
+    const handle = pickerSaveHandles.get(jobId) || null;
+    if (!handle) {
+      // Page reloaded / navigated away: the folder handle is gone, so tell the
+      // worker to fail this hand-off instead of leaving the job hanging.
+      pickerSaveHandles.delete(jobId);
+      await sendSaveFinished({
+        jobId: jobId, ok: false, cancelled: true, reason: 'picker-lost',
+        message: '选择文件夹已失效，请重新下载'
+      });
+      return;
+    }
+    if (centerRecord) { centerRecord.label = '正在保存…'; refreshDownloadCenter(); }
+    if (alive) ui.setProgress(100, '正在保存…');
+    try {
+      const result = await writeJobFilesToHandle(jobId, handle, files, info => {
+        const overall = Math.min(100, Math.round(((info.fileIndex + (info.percent || 0) / 100) / Math.max(1, info.fileCount)) * 100));
+        const label = '正在保存 ' + (info.fileIndex + 1) + '/' + info.fileCount + (info.name ? ' · ' + info.name : '') + ' ' + (info.percent || 0) + '%';
+        if (centerRecord) { centerRecord.percent = overall; centerRecord.label = label; refreshDownloadCenter(); }
+        if (alive) ui.setProgress(overall, label);
+      });
+      pickerSaveHandles.delete(jobId);
+      await sendSaveFinished({
+        jobId: jobId,
+        ok: true,
+        files: result.saved.map(file => ({ index: file.index, name: file.name, size: file.size })),
+        folder: result.folder
+      });
+    } catch (error) {
+      pickerSaveHandles.delete(jobId);
+      await sendSaveFinished({
+        jobId: jobId,
+        ok: false,
+        reason: String((error && error.code) || 'write-failed'),
+        message: String((error && error.message) || error || '保存失败').slice(0, 200)
+      });
+    }
+  }
+
+  function downloadStateLabel(record) {
+    if (!record) return '';
+    if (record.state === 'done') return '已完成';
+    if (record.state === 'failed') return '失败';
+    if (record.state === 'paused') return '已暂停';
+    if (record.state === 'cancelled') return '已取消';
+    if (record.state === 'queued') return '排队中';
+    return '下载中';
+  }
+
+  /**
+   * Retry a failed / cancelled task from the download center.  Called from
+   * the button's click handler: picking the destination folder is the first
+   * await so showDirectoryPicker() still runs inside the user gesture.  The
+   * retried job keeps the original title / quality metadata (so the new
+   * history entry is complete) and saves to the freshly chosen folder.
+   */
+  async function retryDownloadRecord(record) {
+    if (!record || !record.job) return { ok: false, reason: 'no-job' };
+    const picked = await pickNativeSaveFolder();
+    if (picked.reason === 'cancelled') {
+      try { toastStandalone('已取消下载'); } catch (e) { /* ignore */ }
+      return { ok: false, reason: 'cancelled' };
+    }
+    const folderHandle = picked.ok ? picked.handle : null;
+    const oldIndex = downloadCenterRecords.indexOf(record);
+    if (oldIndex >= 0) downloadCenterRecords.splice(oldIndex, 1);
+    const meta = {
+      title: String(record.title || record.base || '下载文件').slice(0, 200),
+      qualityId: String(record.qualityId || '').slice(0, 60),
+      qualityLabel: String(record.qualityLabel || '').slice(0, 80),
+      qualities: Array.isArray(record.qualities) ? record.qualities.slice(0, 40) : [],
+      pageUrl: location.href
+    };
+    if (record.collectionKey) {
+      meta.collection = {
+        key: String(record.collectionKey).slice(0, 160),
+        title: String(record.collectionTitle || record.title || '合集').slice(0, 120),
+        index: Number(record.collectionIndex) || 0,
+        total: Number(record.collectionTotal) || 0
+      };
+    }
+    const result = await startDownloadJob(downloadStandaloneItem(), record.job, null, meta, folderHandle ? { folderHandle: folderHandle } : null);
+    refreshDownloadCenter();
+    return result || { ok: false, reason: 'failed' };
+  }
+
+  function renderDownloadCenter(item) {
+    if (window.__LPS_DC__ && typeof window.__LPS_DC__.renderDownloadCenter === 'function') {
+      window.__LPS_DC__.renderDownloadCenter(item);
+    }
+  }
+
+  const SUMMARY_HISTORY_KEY = STORE + '_SUMMARY_HISTORY';
+  function summaryHistoryList() {
+    const value = readStore(SUMMARY_HISTORY_KEY, []);
+    return Array.isArray(value) ? value : [];
+  }
+
+  function summaryTextForHistory(item) {
+    if (!item) return '';
+    return String(item.aiAnswer || (item.videoState && item.videoState.answer) || (item.mediaState && item.mediaState.answer) || '').trim();
+  }
+
+  function saveSummaryHistory(item) {
+    const answer = summaryTextForHistory(item);
+    if (!item || answer.length < 20) return;
+    const type = item.videoState ? 'video' : (item.mediaState ? 'media' : 'page');
+    const url = currentPageUrl(item) || item.originalUrl || location.href;
+    const record = {
+      id: 'sum-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6),
+      type: type,
+      title: String(item.title || item.fallbackTitle || document.title || '总结'),
+      url: url,
+      date: new Date().toISOString(),
+      answer: sanitizeSummaryAnswerText(answer).slice(0, 60000)
+    };
+    const list = summaryHistoryList().filter(entry => !(entry && entry.url === record.url && entry.answer === record.answer));
+    list.unshift(record);
+    writeStore(SUMMARY_HISTORY_KEY, list.slice(0, 40));
+  }
+
+  function summaryMarkdownDocument(record) {
+    return '---\n'
+      + 'title: ' + JSON.stringify(String(record.title || '总结')) + '\n'
+      + 'source: ' + JSON.stringify(String(record.url || '')) + '\n'
+      + 'date: ' + JSON.stringify(String(record.date || new Date().toISOString())) + '\n'
+      + 'generator: LinkDrag\n'
+      + '---\n\n' + sanitizeSummaryAnswerText(record.answer || '');
+  }
+
+  function exportSummaryRecord(record) {
+    if (window.__LPS_SL__ && typeof window.__LPS_SL__.exportSummaryRecord === 'function') {
+      return window.__LPS_SL__.exportSummaryRecord(record);
+    }
+    return false;
+  }
+
+  let summaryLibraryRequested = false;
+  function openSummaryLibrary() {
+    if (window.__LPS_SL__ && typeof window.__LPS_SL__.openSummaryLibrary === 'function') {
+      return window.__LPS_SL__.openSummaryLibrary();
+    }
+    try {
+      window.__LPS_SL_DEPS__ = {
+        el, panelFrame, openWindow, downloadBlob, clampDownloadName, toastStandalone,
+        summaryMarkdownDocument, summaryHistoryList, writeStore, SUMMARY_HISTORY_KEY,
+        markdownToHtml, T, settings, EXT, exportSummaryLongImageRecord
+      };
+    } catch (e) { /* ignore */ }
+    if (!summaryLibraryRequested) {
+      summaryLibraryRequested = true;
+      try {
+        EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:inject-summary-library' }, () => {
+          try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+          setTimeout(() => {
+            summaryLibraryRequested = false;
+            if (window.__LPS_SL__) window.__LPS_SL__.openSummaryLibrary();
+            else toastStandalone('总结历史面板加载失败，请刷新页面重试');
+          }, 90);
+        });
+      } catch (e) {
+        summaryLibraryRequested = false;
+      }
+    }
+    return { id: 'summary-library', closed: false };
+  }
+
+  let downloadCenterRequested = false;
+  function openDownloadCenter() {
+    try { loadDownloadHistory(true); } catch (e) { /* ignore */ }
+    if (window.__LPS_DC__ && typeof window.__LPS_DC__.openDownloadCenter === 'function') {
+      return window.__LPS_DC__.openDownloadCenter();
+    }
+    try {
+      window.__LPS_DC_DEPS__ = {
+        el, panelFrame, openWindow, focusWindow, toastStandalone,
+        downloadStandaloneItem, startDownloadJob, pauseDownloadJob,
+        resumeDownloadJob, cancelDownloadJob, revealDownloadFile,
+        retryRecord: retryDownloadRecord,
+        downloadStateLabel,
+        history: () => downloadHistoryCache,
+        loadHistory: loadDownloadHistory,
+        removeHistory: removeHistoryRecord,
+        clearHistory: clearDownloadHistory,
+        redownloadHistory: redownloadFromHistory,
+        revealHistoryFolder: revealHistoryFolder,
+        records: () => downloadCenterRecords,
+        getItem: () => downloadCenterItem,
+        setItem: value => { downloadCenterItem = value; },
+        refresh: refreshDownloadCenter
+      };
+    } catch (e) { /* ignore */ }
+    if (!downloadCenterRequested) {
+      downloadCenterRequested = true;
+      try {
+        EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:inject-download-center' }, () => {
+          try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+          setTimeout(() => {
+            downloadCenterRequested = false;
+            if (window.__LPS_DC__) window.__LPS_DC__.openDownloadCenter();
+            else toastStandalone('下载任务面板加载失败，请刷新页面重试');
+          }, 90);
+        });
+      } catch (e) {
+        downloadCenterRequested = false;
+      }
+    }
+    return { id: 'download-center', closed: false };
+  }
+
+  let downloadTopBar = null;
+  function ensureDownloadTopBar() {
+    try { if (!shell || !shell.host || !shell.host.isConnected) ensureShell(); } catch (e) { /* ignore */ }
+    const root = shell && shell.root;
+    if (!root) return null;
+    if (downloadTopBar && downloadTopBar.wrap && downloadTopBar.wrap.isConnected) return downloadTopBar;
+    const wrap = el('div', 'ldp-download-pill');
+    wrap.setAttribute('role', 'status');
+    wrap.setAttribute('aria-live', 'polite');
+    wrap.hidden = true;
+    wrap.dataset.state = 'active';
+    const fill = el('i', 'ldp-download-pill-fill');
+    const icon = el('span', 'ldp-download-pill-icon', '');
+    const text = el('span', 'ldp-download-pill-text', '正在下载…');
+    const pct = el('span', 'ldp-download-pill-pct', '');
+    const cancel = el('button', 'ldp-download-pill-cancel', '×');
+    cancel.type = 'button';
+    cancel.title = '取消下载';
+    cancel.setAttribute('aria-label', '取消下载');
+    cancel.hidden = true;
+    wrap.appendChild(fill);
+    wrap.appendChild(icon);
+    wrap.appendChild(text);
+    wrap.appendChild(pct);
+    wrap.appendChild(cancel);
+    const openTasks = event => {
+      if (event) { event.preventDefault(); event.stopPropagation(); }
+      openDownloadCenter();
+    };
+    for (const node of [icon, text, pct]) {
+      node.title = '打开下载任务中心';
+      node.style.cursor = 'pointer';
+      node.addEventListener('click', openTasks);
+    }
+    root.appendChild(wrap);
+    let hideTimer = 0;
+    const state = {
+      wrap: wrap,
+      card: wrap,
+      jobId: '',
+      fileName: '',
+      setFileName(name) { state.fileName = String(name || ''); },
+      setProgress(percent, label) {
+        clearTimeout(hideTimer);
+        wrap.hidden = false;
+        wrap.dataset.state = 'active';
+        icon.textContent = '';
+        const value = Math.max(0, Math.min(100, Number(percent) || 0));
+        fill.style.width = value + '%';
+        const stage = String(label || '');
+        // Always make it obvious that a download is running.
+        const savingStage = /选择保存位置|等待保存|正在保存|^保存/.test(stage);
+        const progressText = savingStage ? stage
+          : (value >= 100 ? '正在保存…' : (stage && !/完成|已保存/.test(stage) ? '正在下载 · ' + stage : '正在下载…'));
+        const fileName = String(state.fileName || '');
+        text.textContent = fileName && /^正在下载/.test(progressText)
+          ? progressText.replace(/^正在下载/, '正在下载：' + fileName)
+          : progressText;
+        pct.textContent = Math.round(value) + '%';
+        if (value >= 100 || savingStage) cancel.hidden = true;
+      },
+      setBusy(busy) {
+        cancel.hidden = !busy;
+        if (busy) { wrap.dataset.state = 'active'; icon.textContent = ''; }
+      },
+      setDone(done, cancelled) {
+        cancel.hidden = true;
+        clearTimeout(hideTimer);
+        if (done) {
+          wrap.dataset.state = 'done';
+          fill.style.width = '100%';
+          icon.textContent = '✓';
+          text.textContent = '已保存';
+          pct.textContent = '100%';
+        } else {
+          wrap.dataset.state = 'error';
+          icon.textContent = '!';
+          if (cancelled) text.textContent = '已取消';
+          else if (!/失败/.test(text.textContent)) text.textContent = '下载失败';
+          pct.textContent = '';
+        }
+        hideTimer = setTimeout(() => {
+          if (downloadJobEntries.size) return;
+          wrap.hidden = true;
+          fill.style.width = '0';
+        }, cancelled ? 1800 : (done ? 2600 : 4200));
+      }
+    };
+    cancel.addEventListener('click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!state.jobId) return;
+      cancelDownloadJob(state.jobId);
+      state.setProgress(0, '正在取消下载…');
+      state.setBusy(false);
+    });
+    downloadTopBar = state;
+    return state;
+  }
+
+  /** Close the dialog and hand progress to the page-top bar. */
+  function handoffDownloadToTopBar(item, jobId) {
+    const bar = ensureDownloadTopBar();
+    if (!bar) return null;
+    const entry = downloadJobEntries.get(String(jobId || ''));
+    if (entry && entry.fileName && typeof bar.setFileName === 'function') bar.setFileName(entry.fileName);
+    bar.jobId = String(jobId || '');
+    bar.setProgress(1, '准备下载…');
+    bar.setBusy(true);
+    if (entry) entry.ui = bar;
+    return bar;
+  }
+
+  function ensureDownloadEventListener() {
+    if (downloadEventListenerInstalled) return;
+    downloadEventListenerInstalled = true;
+    try {
+      EXT.runtime.onMessage.addListener((message, sender, sendResponse) => {
+        if (!message || message.type !== 'ldp:downloadEvent') return false;
+        const eventJobId = String(message.jobId || '');
+        const entry = downloadJobEntries.get(eventJobId);
+        const centerRecord = findDownloadRecord(eventJobId);
+        if (!entry) {
+          if (message.event === 'ready' && centerRecord) {
+            handleDownloadReadyEvent(message, null, centerRecord, null, false);
+          }
+          return false;
+        }
+        const ui = entry.ui;
+        const alive = ui && ui.card && ui.card.isConnected;
+        if (message.event === 'ready') {
+          if (centerRecord) { centerRecord.state = 'running'; centerRecord.label = '正在保存…'; refreshDownloadCenter(); }
+          handleDownloadReadyEvent(message, entry, centerRecord, ui, alive);
+          return false;
+        }
+        if (message.event === 'progress') {
+          if (centerRecord) { if (centerRecord.state !== 'paused') { centerRecord.percent = Number(message.percent) || 0; centerRecord.label = message.label || '下载中'; } refreshDownloadCenter(); }
+          if (alive) ui.setProgress(Number(message.percent) || 0, message.label || '下载中');
+        } else if (message.event === 'start') {
+          if (centerRecord) { centerRecord.state = 'running'; centerRecord.label = message.label || '准备中'; refreshDownloadCenter(); }
+          if (alive) { ui.setBusy(true); ui.setProgress(2, message.label || '准备中'); }
+        } else if (message.event === 'done') {
+          downloadJobEntries.delete(eventJobId);
+          pickerSaveHandles.delete(eventJobId);
+          const names = (message.files || []).map(file => file && file.name).filter(Boolean);
+          if (centerRecord) {
+            centerRecord.state = 'done'; centerRecord.percent = 100; centerRecord.files = names;
+            centerRecord.hashes = (message.files || []).map(file => file && file.sha256).filter(Boolean);
+            centerRecord.label = '已保存';
+            if (message.folder) centerRecord.folder = message.folder;
+            refreshDownloadCenter();
+          }
+          try { loadDownloadHistory(true); } catch (e) { /* ignore */ }
+          if (alive) {
+            ui.setBusy(false);
+            ui.setProgress(100, '已保存：' + (names[0] || '文件'));
+            ui.setDone(true);
+          }
+          toast(entry.item, '下载完成' + (names.length ? '：' + names[0] : '') + (message.note ? ' · ' + message.note : ''));
+          if (entry.resolve) entry.resolve({ ok: true, files: names });
+        } else if (message.event === 'error' || message.event === 'cancelled') {
+          downloadJobEntries.delete(eventJobId);
+          pickerSaveHandles.delete(eventJobId);
+          if (centerRecord) {
+            centerRecord.state = message.event === 'cancelled' ? 'cancelled' : 'failed';
+            centerRecord.error = message.event === 'cancelled' ? '已取消' : ('下载失败：' + String(message.message || '未知错误'));
+            centerRecord.label = centerRecord.error;
+            refreshDownloadCenter();
+          }
+          if (downloadTopBar && !downloadTopBar.wrap.hidden) {
+            downloadTopBar.setProgress(0, message.event === 'cancelled' ? '已取消' : ('下载失败：' + (message.message || '未知错误')));
+            downloadTopBar.setDone(false, message.event === 'cancelled');
+          }
+          if (alive) {
+            ui.setBusy(false);
+            ui.setProgress(0, message.event === 'cancelled' ? '已取消' : ('下载失败：' + (message.message || '未知错误')));
+            ui.setDone(false, message.event === 'cancelled');
+          }
+          if (message.event !== 'cancelled') toast(entry.item, '下载失败：' + String(message.message || '未知错误').slice(0, 120));
+          if (entry.resolve) entry.resolve({ ok: false, reason: message.reason || message.event, message: message.message });
+        }
+        return false;
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+  /**
+   * Start a download job.  Resolves when the job finishes (or fails), and the
+   * dialog keeps showing progress in the meantime.
+   */
+  const downloadQueue = [];
+  let activeDownloadCount = 0;
+  function downloadConcurrencyLimit() {
+    return Math.max(1, Math.min(4, Number(settings.downloadConcurrency) || 2));
+  }
+
+  function pumpDownloadQueue() {
+    while (activeDownloadCount < downloadConcurrencyLimit() && downloadQueue.length) {
+      const task = downloadQueue.shift();
+      activeDownloadCount += 1;
+      launchDownloadTask(task);
+    }
+  }
+
+  let downloadQueueSeq = 0;
+  function startDownloadJob(item, job, ui, meta, options) {
+    return new Promise(resolve => {
+      downloadQueueSeq += 1;
+      const queueId = 'queue-' + Date.now().toString(36) + '-' + downloadQueueSeq;
+      const opts = options && typeof options === 'object' ? options : {};
+      const pickerHandle = opts.folderHandle || null;
+      let jobMeta = meta && typeof meta === 'object' ? meta : null;
+      if (pickerHandle) {
+        // Tag the job so the worker parks the finished blobs for the page to
+        // stream into the folder chosen in the system dialog.
+        jobMeta = Object.assign({
+          title: String(job.base || '下载文件').slice(0, 200),
+          qualityId: '', qualityLabel: '', pageUrl: location.href, qualities: []
+        }, jobMeta || {}, { saveMode: 'picker' });
+      }
+      const collection = jobMeta && jobMeta.collection && typeof jobMeta.collection === 'object'
+        ? jobMeta.collection : (opts.collection && typeof opts.collection === 'object' ? opts.collection : null);
+      const record = {
+        jobId: queueId, job: job, base: String(job.base || job.title || '下载任务'),
+        title: String((jobMeta && jobMeta.title) || job.base || job.title || '下载任务').slice(0, 200),
+        qualityId: String((jobMeta && jobMeta.qualityId) || '').slice(0, 60),
+        qualityLabel: String((jobMeta && jobMeta.qualityLabel) || '').slice(0, 80),
+        qualities: Array.isArray(jobMeta && jobMeta.qualities) ? jobMeta.qualities.slice(0, 40) : [],
+        collectionKey: collection ? String(collection.key || '').slice(0, 160) : '',
+        collectionTitle: collection ? String(collection.title || '').slice(0, 120) : '',
+        collectionIndex: collection ? (Number(collection.index) || 0) : 0,
+        collectionTotal: collection ? (Number(collection.total) || 0) : 0,
+        state: 'queued', percent: 0, label: '排队中…', files: [], error: '', createdAt: Date.now()
+      };
+      downloadCenterRecords.unshift(record);
+      if (downloadCenterRecords.length > 40) downloadCenterRecords.length = 40;
+      refreshDownloadCenter();
+      const fileName = String(job.base || 'video') + '.' + String(job.container || (job.kind === 'audio' ? 'm4a' : 'mp4'));
+      downloadQueue.push({
+        item, job, ui, resolve, queueId, record, meta: jobMeta, folderHandle: pickerHandle,
+        collection: collection, pageUrl: String(opts.pageUrl || ''), fileName
+      });
+      if (ui) {
+        try { ui.setBusy(true); ui.setProgress(0, '排队中…'); } catch (e) { /* ignore */ }
+      }
+      pumpDownloadQueue();
+    });
+  }
+
+  function launchDownloadTask(task) {
+    ensureDownloadEventListener();
+    const item = task.item;
+    const job = task.job;
+    const ui = task.ui;
+    const finish = result => {
+      activeDownloadCount = Math.max(0, activeDownloadCount - 1);
+      try { task.resolve(result); } catch (e) { /* ignore */ }
+      pumpDownloadQueue();
+    };
+    if (!EXT || !EXT.runtime || !EXT.runtime.sendMessage) {
+      toast(item, '扩展后台不可用，无法下载');
+      finish({ ok: false, reason: 'no-runtime' });
+      return;
+    }
+    if (ui) {
+      try { ui.setBusy(true); ui.setProgress(1, '准备中'); } catch (e) { /* ignore */ }
+    }
+    try {
+      const request = { namespace: 'LPS_EXT', type: 'ldp:downloadJob', job, pageUrl: task.pageUrl || location.href };
+      if (task.meta) request.meta = task.meta;
+      EXT.runtime.sendMessage(request, reply => {
+        try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+        if (!reply || !reply.ok) {
+          toast(item, '下载启动失败：' + String((reply && (reply.detail || reply.reason)) || '未知原因'));
+          if (task.record) { task.record.state = 'failed'; task.record.error = '启动失败'; }
+          refreshDownloadCenter();
+          finish({ ok: false, reason: reply && reply.reason });
+          return;
+        }
+        downloadJobEntries.set(String(reply.jobId), { item, ui, resolve: finish, fileName: String(task.fileName || '') });
+        if (task.folderHandle) pickerSaveHandles.set(String(reply.jobId), task.folderHandle);
+        const record = task.record;
+        if (record) {
+          record.jobId = String(reply.jobId);
+          record.state = 'running';
+          record.label = '准备中';
+          record.percent = 1;
+        } else {
+          const fallbackCollection = task.collection && typeof task.collection === 'object' ? task.collection : null;
+          downloadCenterRecords.unshift({
+            jobId: String(reply.jobId), job: job, base: String(job.base || job.title || '下载任务'),
+            collectionKey: fallbackCollection ? String(fallbackCollection.key || '').slice(0, 160) : '',
+            collectionTitle: fallbackCollection ? String(fallbackCollection.title || '').slice(0, 120) : '',
+            collectionIndex: fallbackCollection ? (Number(fallbackCollection.index) || 0) : 0,
+            collectionTotal: fallbackCollection ? (Number(fallbackCollection.total) || 0) : 0,
+            state: 'running', percent: 1, label: '准备中', files: [], error: '', createdAt: Date.now()
+          });
+          if (downloadCenterRecords.length > 40) downloadCenterRecords.length = 40;
+        }
+        refreshDownloadCenter();
+        if (ui) {
+          ui.jobId = reply.jobId;
+          ui.setBusy(true);
+          ui.setProgress(1, '准备中');
+          if (typeof ui.onStarted === 'function') {
+            try { ui.onStarted(reply.jobId); } catch (e) { /* ignore */ }
+          }
+        }
+      });
+    } catch (e) {
+      toast(item, '下载启动失败：' + String((e && e.message) || e));
+      finish({ ok: false, reason: 'exception' });
+    }
+  }
+
+  function pauseDownloadJob(jobId) {
+    if (!jobId) return;
+    try {
+      EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:downloadPause', jobId }, reply => {
+        try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+        if (reply && reply.ok) {
+          const record = findDownloadRecord(jobId);
+          if (record) { record.state = 'paused'; record.label = '已暂停'; refreshDownloadCenter(); }
+        }
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+  function resumeDownloadJob(jobId) {
+    if (!jobId) return;
+    try {
+      EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:downloadResume', jobId }, reply => {
+        try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+        if (reply && reply.ok) {
+          const record = findDownloadRecord(jobId);
+          if (record) { record.state = 'running'; record.label = '继续下载…'; refreshDownloadCenter(); }
+        }
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+  function cancelDownloadJob(jobId) {
+    if (!jobId) return;
+    if (String(jobId).indexOf('queue-') === 0) {
+      const index = downloadQueue.findIndex(task => task.queueId === jobId);
+      if (index >= 0) {
+        const task = downloadQueue.splice(index, 1)[0];
+        if (task.record) { task.record.state = 'cancelled'; task.record.label = '已取消'; }
+        try { task.resolve({ ok: false, reason: 'cancelled' }); } catch (e) { /* ignore */ }
+        refreshDownloadCenter();
+      }
+      return;
+    }
+    try {
+      EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:downloadCancel', jobId }, () => {
+        try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+  /* ---- descriptor -> job ------------------------------------------------- */
+
+  function clampDownloadName(value, fallback) {
+    const text = String(value || '').replace(/[\\/:*?"<>|\r\n\t]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 110);
+    return text || fallback || 'media';
+  }
+
+  /**
+   * A title segment is site decoration when it is a domain ("Jable.TV"), a
+   * stock site phrase ("在线观看"), or the current host's own brand ("Jable"
+   * on jable.tv).  Real title words are never treated as decoration.
+   */
+  const SITE_TITLE_DOMAIN = /^[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)*\.[a-z]{2,}$/i;
+  const SITE_TITLE_DOMAIN_INLINE = /(?:[a-z0-9][a-z0-9-]*\.)+(?:tv|com|net|org|io|cc|me|xyz|vip|co|info|to|app|site|club|live|top|fun|pro|link|video|watch|stream|jp|kr|tw|cn|hk|la|in|ru|biz|us|uk|de|fr|ca|au|nz|br|mx|es|it|nl|se|ch|at|pl|online|website|space|dev|gg|sx|mov)(?![a-z0-9-])/gi;
+  const SITE_TITLE_TECH_TAG = /^(?:\d+[kp]\.|(?:hevc|avc|h\.?26[45]|x26[45]|web-?dl|webrip|bluray|hdtv)(?:\.|$))/i;
+  const SITE_TITLE_STOCK_PHRASE = /^(?:在线观看|在线播放|在线看|免费观看|免费在线|免费在线看|免费在线观看|高清在线|高清在线观看|免费高清在线观看|高清完整版|完整版|未删减版|无删减|无删减版|删减版|中文字幕|中文字幕版|中字|中英双字|双语字幕|简繁字幕|高清中字|HD中字|BD中字|HD|BD|TC|TS|4K|8K|1080P|720P|蓝光|超清|高清|原画|手机在线观看|手机在线播放|Watch Online|Watch Free|Online Free|Full HD|Full Video|Full Movie)$/i;
+  const SITE_TITLE_STOCK_TOKEN = /(?:免费在线观看|免费高清在线观看|高清在线观看|手机在线观看|手机在线播放|在线观看|在线播放|免费观看|免费在线|高清完整版|完整版|未删减版|无删减版|无删减|删减版|中文字幕版|中文字幕|中英双字|双语字幕|简繁字幕|高清中字|HD中字|BD中字|中字|Watch Online|Watch Free|Online Free|Full Video|Full Movie|Full HD|原画|蓝光|超清|高清|4K|8K|1080P|720P|HD|BD|TC|TS)/gi;
+
+  function isStockPhraseText(value) {
+    const text = String(value || '').replace(/\s+/g, ' ').trim();
+    if (!text) return false;
+    // A segment made only of stock words ("免费在线观看高清完整版") is decoration.
+    const rest = text.replace(SITE_TITLE_STOCK_TOKEN, '').replace(/[\s\-–—|·_｜/]+/g, '');
+    return rest === '';
+  }
+
+  function isSiteDecorationWord(word) {
+    const value = String(word || '').trim().replace(/^[.\s·|_–—-]+|[.\s·|_–—-]+$/g, '');
+    if (!value) return false;
+    if (SITE_TITLE_STOCK_PHRASE.test(value) || isStockPhraseText(value)) return true;
+    if (SITE_TITLE_DOMAIN.test(value) && !SITE_TITLE_TECH_TAG.test(value)) return true;
+    try {
+      const host = String(location.hostname || '').toLowerCase().replace(/^www\./, '');
+      if (!host) return false;
+      const brand = String(host.split('.')[0] || '').replace(/[^a-z0-9]+/g, '');
+      const compact = value.toLowerCase().replace(/[^a-z0-9]+/g, '');
+      if (!compact) return false;
+      if (compact === host.replace(/[^a-z0-9]+/g, '')) return true;
+      if (brand.length >= 3 && compact === brand) return true;
+    } catch (e) { /* ignore */ }
+    return false;
+  }
+
+  function isSiteDecorationSegment(segment) {
+    const value = String(segment || '').trim().replace(/^[.\s·|_–—-]+|[.\s·|_–—-]+$/g, '');
+    if (!value) return false;
+    const words = value.split(/\s+/).filter(Boolean);
+    // "Jable.TV 在线观看" / "Jable TV": every word is decoration on its own.
+    if (words.length > 1 && words.every(isSiteDecorationWord)) return true;
+    if (isSiteDecorationWord(value)) return true;
+    try {
+      const host = String(location.hostname || '').toLowerCase().replace(/^www\./, '');
+      if (!host) return false;
+      const brand = String(host.split('.')[0] || '').replace(/[^a-z0-9]+/g, '');
+      const compact = value.toLowerCase().replace(/[^a-z0-9]+/g, '');
+      if (!compact) return false;
+      const hostCompact = host.replace(/[^a-z0-9]+/g, '');
+      if (compact === hostCompact) return true;
+      if (brand.length >= 3 && (compact === brand || compact === brand + 'tv' || compact === brand + 'video')) return true;
+    } catch (e) { /* ignore */ }
+    return false;
+  }
+
+  /** Strip "… - Jable.TV", "Jable.TV - …", "… | 在线观看" style decoration. */
+  function stripSiteTitleEdges(value) {
+    let title = String(value || '').replace(/\s+/g, ' ').trim();
+    if (!title) return '';
+    // A site domain can sit anywhere in a page title ("… | Jable.TV 在线观看").
+    title = title.replace(SITE_TITLE_DOMAIN_INLINE, ' ').replace(/\s+/g, ' ').trim();
+    for (let guard = 0; guard < 6; guard += 1) {
+      const before = title;
+      const trailing = /^(.*?)\s*[-–—|·_｜/]\s*([^-–—|·_｜/]+)$/.exec(title);
+      if (trailing && isSiteDecorationSegment(trailing[2])) title = trailing[1];
+      const leading = /^([^-–—|·_｜/]+?)\s*[-–—|·_｜/]\s*(.+)$/.exec(title);
+      if (leading && isSiteDecorationSegment(leading[1])) title = leading[2];
+      title = title.replace(/^[\s\-–—|·_｜/]+|[\s\-–—|·_｜/]+$/g, '').replace(/\s+/g, ' ').trim();
+      if (title === before) break;
+    }
+    return title;
+  }
+
+  /** True when a cleaned title is just a site/brand name or a placeholder. */
+  function isBareSiteTitle(value) {
+    const compact = String(value || '').toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, '');
+    if (!compact) return true;
+    if (/^(?:video|videos|media|untitled|download|index|playlist|mp4|m3u8|stream|video\d+)$/i.test(compact)) return true;
+    try {
+      const host = String(location.hostname || '').toLowerCase().replace(/^www\./, '');
+      if (!host) return false;
+      if (compact === host.replace(/[^a-z0-9]+/g, '')) return true;
+      const brand = String(host.split('.')[0] || '').replace(/[^a-z0-9]+/g, '');
+      if (brand.length >= 3 && compact === brand) return true;
+    } catch (e) { /* ignore */ }
+    return false;
+  }
+
+  /**
+   * Titles that make a good file name: the media's own title, not the page
+   * title.  Page titles carry site decoration ("… - YouTube", "NASA on X:
+   * "…"", "…_哔哩哔哩_bilibili") and those suffixes used to end up in the
+   * saved file name.
+   */
+  const MEDIA_TITLE_SITE_SUFFIX = /\s*[-–—|·/]\s*(?:YouTube|哔哩哔哩|bilibili|抖音|TikTok|快手|小红书|西瓜视频|Instagram|Facebook|X|Twitter)\s*$/i;
+
+  function mediaTitleForName(value) {
+    let title = String(value || '').replace(/\s+/g, ' ').trim();
+    if (!title) return '';
+    const onX = /^.+?\s+on\s+(?:X|Twitter)\s*:\s*["“]?([\s\S]+?)["”]?$/i.exec(title);
+    if (onX && onX[1]) title = onX[1];
+    title = title.replace(/https?:\/\/t\.co\/\w+/gi, ' ');
+    title = title.replace(MEDIA_TITLE_SITE_SUFFIX, '');
+    // "…_哔哩哔哩_bilibili" / "…_哔哩哔哩bilibili": the site name is glued on
+    // with underscores, not with a dash.
+    title = title.replace(/[\s_|·–—-]*(?:哔哩哔哩|bilibili)(?:[\s_|·–—-]*(?:bilibili|哔哩哔哩))?\s*$/i, '');
+    title = stripSiteTitleEdges(title);
+    return title.replace(/\s+/g, ' ').trim();
+  }
+
+  function pickMediaTitle(item, descriptor, option) {
+    // Consider every title source, best first.  A descriptor title that is
+    // only the site's own name ("Jable.TV") must not win over the page/video
+    // title, so bare site names fall through to the next candidate.
+    const candidates = [];
+    const addCandidate = value => {
+      const text = String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
+      if (text && candidates.indexOf(text) < 0) candidates.push(text);
+    };
+    if (descriptor) addCandidate(descriptor.title);
+    if (item) {
+      if (item.videoState && item.videoState.info) addCandidate(item.videoState.info.title);
+      if (item.mediaState) addCandidate(item.mediaState.boundTitle);
+      addCandidate(item.title);
+    }
+    if (option) addCandidate(option.title);
+    if (typeof document !== 'undefined' && document) {
+      try {
+        const meta = typeof document.querySelector === 'function'
+          ? document.querySelector('meta[property="og:title"], meta[name="og:title"], meta[name="twitter:title"]')
+          : null;
+        if (meta && typeof meta.getAttribute === 'function') addCandidate(meta.getAttribute('content'));
+      } catch (e) { /* ignore */ }
+      addCandidate(document.title);
+      try {
+        const heading = typeof document.querySelector === 'function' ? document.querySelector('h1') : null;
+        const headingText = heading ? String(heading.textContent || '').replace(/\s+/g, ' ').trim() : '';
+        if (headingText && headingText.length <= 160) addCandidate(headingText);
+      } catch (e) { /* ignore */ }
+    }
+    let best = '';
+    for (let index = 0; index < candidates.length; index += 1) {
+      const cleaned = mediaTitleForName(candidates[index]);
+      if (!cleaned || isBareSiteTitle(cleaned)) continue;
+      if (!best) { best = cleaned; continue; }
+      // A later source that contains the current pick plus the actual title
+      // ("IPZZ-006" from og:title, "IPZZ-006 <title>" from <title>) is
+      // strictly more informative; truncated site metadata must not win.
+      if (cleaned.length > best.length + 1 && cleaned.length <= 160
+        && cleaned.toLowerCase().indexOf(best.toLowerCase()) >= 0) best = cleaned;
+    }
+    return best;
+  }
+
+  /**
+   * Collection membership for a multi-part descriptor: used by the download
+   * center to fold every task of one collection under its collection row.
+   */
+  function collectionMetaFor(descriptor, partIndex) {
+    const parts = descriptor && Array.isArray(descriptor.parts) ? descriptor.parts : [];
+    const title = String((descriptor && descriptor.collectionTitle) || '').trim();
+    if (parts.length <= 1 || !title) return null;
+    const index = Number(partIndex || (descriptor && descriptor.partIndex) || 0) || 0;
+    const key = String((descriptor && descriptor.collectionKey) || '').trim()
+      || (String(location.hostname || '') + ':' + title);
+    return {
+      key: key.slice(0, 160),
+      title: title.slice(0, 120),
+      index: index > 0 ? index : 0,
+      total: parts.length
+    };
+  }
+
+  function downloadBaseName(item, descriptor, option) {
+    const parts = descriptor && Array.isArray(descriptor.parts) ? descriptor.parts : [];
+    const current = Number(descriptor && descriptor.partIndex) || 0;
+    const multiPart = parts.length > 1;
+    const partNumber = current > 0 ? current : 1;
+    const part = multiPart ? parts[partNumber - 1] : null;
+    const partTitle = part && part.title ? String(part.title).trim() : '';
+    // Multi-part collections name each file after the single video only (no
+    // collection title prefix), prefixed with "P{n} " to keep the order.
+    let raw = multiPart && partTitle ? partTitle : (pickMediaTitle(item, descriptor, option) || 'video');
+    let base = clampDownloadName(raw, 'video');
+    const template = String(settings.downloadNameTemplate || '{title}').trim() || '{title}';
+    if (template !== '{title}') {
+      const quality = String((option && (option.label || option.height)) || '视频');
+      const site = String(location.hostname || '').replace(/^www\./i, '');
+      const kind = option && option.kind === 'audio' ? '音频' : '视频';
+      const date = new Date().toISOString().slice(0, 10);
+      base = template
+        .replace(/\{title\}/g, base)
+        .replace(/\{quality\}/g, quality)
+        .replace(/\{site\}/g, site)
+        .replace(/\{date\}/g, date)
+        .replace(/\{kind\}/g, kind)
+        .replace(/\{ext\}/g, String((option && option.ext) || 'mp4'));
+      base = clampDownloadName(base, base);
+    }
+    if (multiPart) {
+      const prefix = 'P' + partNumber + ' ';
+      base = clampDownloadName(prefix + base, prefix.trim());
+    }
+    if (option && option.kind === 'audio') base = clampDownloadName(base + ' 音频', base);
+    return base;
+  }
+
+  function jobFromOption(item, descriptor, option) {
+    const convertMp3 = option.kind === 'audio' && settings.audioFormat === 'mp3';
+    const job = {
+      kind: option.kind === 'audio' ? 'audio' : 'video',
+      base: downloadBaseName(item, descriptor, option),
+      container: convertMp3 ? 'mp3' : (option.kind === 'audio' ? (option.ext || 'm4a') : (option.ext || 'mp4')),
+      convertAudio: convertMp3 ? 'mp3' : '',
+      originalContainer: option.ext || (option.kind === 'audio' ? 'm4a' : 'mp4'),
+      merge: option.merge !== false,
+      maxHeight: Number(option.height) || 0
+    };
+    if (option.video) job.video = option.video;
+    if (option.audio) job.audio = option.audio;
+    return job;
+  }
+
+  /** File name the engine will produce for `option`, shown before downloading. */
+  function previewDownloadName(item, descriptor, option) {
+    if (!option) return '';
+    const convertMp3 = option.kind === 'audio' && settings.audioFormat === 'mp3';
+    const ext = convertMp3 ? 'mp3' : (option.kind === 'audio' ? (option.ext || 'm4a') : (option.ext || 'mp4'));
+    return clampDownloadName(downloadBaseName(item, descriptor, option), 'video') + '.' + ext;
+  }
+
+  /**
+   * Metadata handed to the worker so the save dialog can show the video name,
+   * highlight the downloaded quality and offer every other quality.
+   */
+  function downloadMetaFor(item, descriptor, options, option, base) {
+    const list = Array.isArray(options) ? options : [];
+    let title = '';
+    const parts = descriptor && Array.isArray(descriptor.parts) ? descriptor.parts : [];
+    const partIndex = Number(descriptor && descriptor.partIndex) || 0;
+    if (parts.length > 1) {
+      const partNumber = partIndex > 0 ? partIndex : 1;
+      title = String(base || '').replace(/\.[a-z0-9]{1,6}$/i, '').trim();
+      if (!title) {
+        const part = parts[partNumber - 1];
+        const partTitle = part && part.title ? String(part.title).trim() : '';
+        if (partTitle) title = 'P' + partNumber + ' ' + partTitle;
+      }
+    }
+    if (!title) {
+      try { title = pickMediaTitle(item, descriptor, option) || ''; } catch (e) { title = ''; }
+    }
+    if (!title) title = String(base || '').replace(/\.[a-z0-9]{1,6}$/i, '');
+    if (!title && typeof document !== 'undefined' && document) title = String(document.title || '');
+    const meta = {
+      title: String(title || '视频').slice(0, 200),
+      qualityId: option ? String(option.id || '') : '',
+      qualityLabel: option ? String(option.label || '') : '',
+      pageUrl: location.href,
+      qualities: list.filter(entry => entry && entry.id).map(entry => ({
+        id: String(entry.id),
+        label: String(entry.label || entry.id).slice(0, 80),
+        kind: String(entry.kind || 'video'),
+        height: Number(entry.height) || 0,
+        codec: String(entry.codec || '').slice(0, 24),
+        ext: String(entry.ext || '').slice(0, 8)
+      }))
+    };
+    const collection = collectionMetaFor(descriptor, partIndex);
+    if (collection) meta.collection = collection;
+    return meta;
+  }
+
+  function assetJob(url, base, ext, kind, referer) {
+    return {
+      kind: 'asset',
+      base: clampDownloadName(base, 'asset'),
+      assets: [{
+        kind: kind || 'asset',
+        url,
+        ext: ext || 'bin',
+        base: clampDownloadName(base, 'asset'),
+        referer: referer || location.href
+      }]
+    };
+  }
+
+  /**
+   * Run one HTTP(S) media source through the offscreen download engine.
+   *
+   * Summary-panel download buttons used to call a patchwork of page-fetch,
+   * legacy proxy, HLS segment concatenation and DASH helper paths.  All of
+   * them now funnel through the same job runner as the download dialog so
+   * progress, queueing, the task center, AES-128 decryption, TS/DASH remuxing
+   * and completion-time object-URL cleanup are shared.
+   */
+  async function runEngineSourceJob(item, source, options) {
+    const opts = options || {};
+    const url = String((source && source.url) || opts.url || '');
+    if (!/^https?:\/\//i.test(url)) throw new Error('没有可下载的媒体地址');
+    const kind = opts.kind === 'audio' ? 'audio' : 'video';
+    const rawType = String((source && source.srcKind) || opts.type || '').toLowerCase();
+    const type = rawType === 'hls' || rawType === 'dash' || rawType === 'file' ? rawType
+      : (/\.m3u8(?:$|[?#])/i.test(url) ? 'hls' : (/\.mpd(?:$|[?#])/i.test(url) ? 'dash' : 'file'));
+    const media = { type, url, urls: [url], referer: opts.referer || location.href };
+    const base = clampDownloadName(opts.base || cleanBaseDownloadName(item), 'media');
+    const container = opts.container || (kind === 'audio' ? 'm4a' : 'mp4');
+    const job = {
+      kind,
+      base,
+      container,
+      originalContainer: container,
+      merge: true,
+      maxHeight: Number(opts.maxHeight) || 0
+    };
+    if (kind === 'audio') job.audio = media;
+    else job.video = media;
+    // Passing the page-top progress bar lets the existing download event
+    // listener drive completion / error feedback for non-dialog callers too.
+    const bar = ensureDownloadTopBar();
+    const result = await startDownloadJob(item, job, bar || null);
+    if (!result || !result.ok) {
+      throw new Error(String((result && (result.message || result.reason)) || '下载失败'));
+    }
+    return result;
+  }
+
+  /* ---- subtitles --------------------------------------------------------- */
+
+  function srtFromCues(cues) {
+    const pad = (value, size) => String(value).padStart(size, '0');
+    const stamp = seconds => {
+      const total = Math.max(0, Number(seconds) || 0);
+      const hours = Math.floor(total / 3600);
+      const minutes = Math.floor((total % 3600) / 60);
+      const secs = Math.floor(total % 60);
+      const ms = Math.round((total - Math.floor(total)) * 1000);
+      return pad(hours, 2) + ':' + pad(minutes, 2) + ':' + pad(secs, 2) + ',' + pad(ms, 3);
+    };
+    return cues.map((cue, index) => {
+      const start = Math.max(0, Number(cue.start) || 0);
+      const end = Math.max(start + 0.2, Number(cue.end) || (start + 2));
+      const body = String(cue.text || '').replace(/\r/g, '').trim();
+      return (index + 1) + '\n' + stamp(start) + ' --> ' + stamp(end) + '\n' + body;
+    }).join('\n\n') + '\n';
+  }
+
+  function srtFromPlainText(text) {
+    const lines = String(text || '').split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    if (!lines.length) return '';
+    const each = 2.4;
+    const pad = (value, size) => String(value).padStart(size, '0');
+    const stamp = seconds => pad(Math.floor(seconds / 3600), 2) + ':' + pad(Math.floor((seconds % 3600) / 60), 2) + ':' + pad(Math.floor(seconds % 60), 2) + ',' + pad(Math.round((seconds - Math.floor(seconds)) * 1000), 3);
+    return lines.map((line, index) => {
+      const start = index * each;
+      const end = start + each - 0.1;
+      return (index + 1) + '\n' + stamp(start) + ' --> ' + stamp(end) + '\n' + line;
+    }).join('\n\n') + '\n';
+  }
+
+  function srtFromVtt(text) {
+    const blocks = String(text || '').replace(/\r/g, '').split(/\n\n+/);
+    const cues = [];
+    for (const block of blocks) {
+      const lines = block.split('\n').filter(line => line.trim() && !/^WEBVTT/i.test(line) && !/^NOTE/i.test(line));
+      const timing = lines.find(line => line.includes('-->'));
+      if (!timing) continue;
+      const [rawStart, rawEnd] = timing.split('-->').map(part => part.trim().split(/\s+/)[0]);
+      const toSeconds = value => {
+        const parts = String(value || '').replace(',', '.').split(':').map(Number);
+        if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+        if (parts.length === 2) return parts[0] * 60 + parts[1];
+        return parts[0] || 0;
+      };
+      const body = lines.slice(lines.indexOf(timing) + 1).join('\n').replace(/<[^>]+>/g, '').trim();
+      if (!body) continue;
+      cues.push({ start: toSeconds(rawStart), end: toSeconds(rawEnd), text: body });
+    }
+    return cues.length ? srtFromCues(cues) : '';
+  }
+
+  function srtFromBilibiliJson(text) {
+    let data = null;
+    try { data = JSON.parse(text); } catch (e) { return ''; }
+    const body = data && Array.isArray(data.body) ? data.body : [];
+    const cues = body.map(line => ({
+      start: Number(line && (line.from != null ? line.from : line.start)) || 0,
+      end: Number(line && (line.to != null ? line.to : line.end)) || 0,
+      text: String((line && line.content) || '').trim()
+    })).filter(cue => cue.text);
+    return cues.length ? srtFromCues(cues) : '';
+  }
+
+  async function fetchTextForExtension(url) {
+    try {
+      const response = await EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:fetch', url });
+      if (response && response.ok && typeof response.text === 'string') return response.text;
+    } catch (e) { /* fall through */ }
+    try {
+      const direct = await fetch(url, { credentials: 'include' });
+      if (direct.ok) return await direct.text();
+    } catch (e) { /* ignore */ }
+    return '';
+  }
+
+  function saveCoverAsset(item, cover, ui, options) {
+    if (!cover) return null;
+    const ext = /\.png(?:$|[?#])/i.test(cover) ? 'png' : 'jpg';
+    return startDownloadJob(item, assetJob(cover, cleanBaseDownloadName(item) + ' 封面', ext, 'cover'), ui, null, options);
+  }
+
+  async function downloadSubtitleAsset(item, subtitle, sameName, folderHandle) {
+    if (!subtitle || !subtitle.url) return false;
+    const base = cleanBaseDownloadName(item) + (!sameName && subtitle.lang ? ' ' + subtitle.lang : '');
+    const text = await fetchTextForExtension(subtitle.url);
+    if (!text) { toast(item, '字幕下载失败：内容为空'); return false; }
+    let srt = '';
+    if (/json/i.test(String(subtitle.ext || '')) || /^\s*[{[]/.test(text)) srt = srtFromBilibiliJson(text) || srtFromPlainText(text);
+    else if (/vtt/i.test(String(subtitle.ext || '')) || /^\s*WEBVTT/i.test(text)) srt = srtFromVtt(text);
+    else srt = srtFromPlainText(text);
+    if (!srt) { toast(item, '字幕内容无法转换为 SRT'); return false; }
+    if (folderHandle) {
+      try {
+        const savedName = await saveTextFileToFolder(folderHandle, base + '.srt', srt);
+        toast(item, '字幕已保存：' + savedName);
+        return true;
+      } catch (error) {
+        toast(item, '字幕保存失败：' + String((error && error.message) || error || '').slice(0, 80));
+        return false;
+      }
+    }
+    const ok = downloadBlob(new Blob([srt], { type: 'application/x-subrip;charset=utf-8' }), base + '.srt');
+    toast(item, ok ? '字幕已开始下载' : '字幕下载失败');
+    return ok;
+  }
+
+  /* ---- download dialog --------------------------------------------------- */
+
+  function buildDownloadDialogUI(item) {
+    const backdrop = el('div', 'ldp-dl-backdrop');
+    const card = el('div', 'ldp-dl-card');
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-modal', 'true');
+    const head = el('div', 'ldp-dl-head');
+    const brand = el('span', 'ldp-dl-brand');
+    brand.innerHTML = BRAND_ICON;
+    const headText = el('div', 'ldp-dl-headtext');
+    const titleNode = el('div', 'ldp-dl-title', '下载媒体');
+    const subNode = el('div', 'ldp-dl-sub', '正在解析…');
+    headText.appendChild(titleNode);
+    headText.appendChild(subNode);
+    const closeBtn = el('button', 'ldp-dl-close', '×');
+    closeBtn.type = 'button';
+    closeBtn.title = '关闭';
+    head.appendChild(brand);
+    head.appendChild(headText);
+    head.appendChild(closeBtn);
+
+    const body = el('div', 'ldp-dl-body');
+    const meta = el('div', 'ldp-dl-meta', '');
+    const saveName = el('div', 'ldp-dl-savename', '');
+    const optionsLabel = el('div', 'ldp-dl-group-label', '下载内容');
+    const optionsGrid = el('div', 'ldp-dl-options');
+    const extraLabel = el('div', 'ldp-dl-group-label', '附加内容');
+    const extraRow = el('div', 'ldp-dl-extras');
+    const progress = el('div', 'ldp-dl-progress');
+    const progressTrack = el('div', 'ldp-dl-progress-track');
+    const progressBar = el('i', 'ldp-dl-progress-bar');
+    const progressText = el('div', 'ldp-dl-progress-text', '');
+    progressTrack.appendChild(progressBar);
+    progress.appendChild(progressTrack);
+    progress.appendChild(progressText);
+    progress.hidden = true;
+    body.appendChild(meta);
+    body.appendChild(saveName);
+    body.appendChild(optionsLabel);
+    body.appendChild(optionsGrid);
+    body.appendChild(extraLabel);
+    body.appendChild(extraRow);
+    body.appendChild(progress);
+
+    const foot = el('div', 'ldp-dl-foot');
+    const mainBtn = el('button', 'ldp-dl-primary', '下载选中');
+    mainBtn.type = 'button';
+    const cancelBtn = el('button', 'ldp-dl-btn ldp-dl-cancel', '取消下载');
+    cancelBtn.type = 'button';
+    cancelBtn.hidden = true;
+    const statusSpacer = el('span', 'ldp-dl-status', '');
+    foot.appendChild(mainBtn);
+    foot.appendChild(cancelBtn);
+    foot.appendChild(statusSpacer);
+
+    card.appendChild(head);
+    card.appendChild(body);
+    card.appendChild(foot);
+    backdrop.appendChild(card);
+
+    const ui = {
+      backdrop, card, head, titleNode, subNode, body, meta, saveName,
+      optionsLabel, optionsGrid, extraLabel, extraRow,
+      progress, progressBar, progressText, mainBtn, cancelBtn, statusSpacer,
+      jobId: '',
+      setProgress(percent, label) {
+        progress.hidden = false;
+        progressBar.style.width = Math.max(0, Math.min(100, Number(percent) || 0)) + '%';
+        progressText.textContent = label || '';
+        progress.dataset.done = Number(percent) >= 100 ? '1' : '';
+      },
+      setBusy(busy) {
+        cancelBtn.hidden = !busy;
+        mainBtn.disabled = !!busy;
+      },
+      setDone(done, cancelled) {
+        if (done) setTimeout(() => { try { backdrop.remove(); } catch (e) { /* ignore */ } }, 1400);
+        if (cancelled) { progressText.textContent = '已取消'; progress.dataset.done = ''; }
+      }
+    };
+    closeBtn.addEventListener('click', () => {
+      const entry = downloadJobEntries.get(String(ui.jobId));
+      if (entry) cancelDownloadJob(ui.jobId);
+      backdrop.remove();
+    });
+    backdrop.addEventListener('click', event => {
+      if (event.target === backdrop) closeBtn.click();
+    });
+    // The dialog is an overlay above the page, so no pointer/wheel event may
+    // reach the page: on Douyin/TikTok a wheel over the dialog used to switch
+    // to the next video, and clicks fell through to the player below.
+    const stopEvent = event => { event.stopPropagation(); };
+    for (const type of ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu']) {
+      backdrop.addEventListener(type, stopEvent);
+    }
+    const wheelGuard = event => {
+      event.stopPropagation();
+      const bodyEl = event.target && event.target.closest ? event.target.closest('.ldp-dl-body') : null;
+      if (!bodyEl) { event.preventDefault(); return; }
+      if (event.type === 'touchmove') return;
+      const atTop = bodyEl.scrollTop <= 0 && event.deltaY < 0;
+      const atBottom = bodyEl.scrollTop + bodyEl.clientHeight >= bodyEl.scrollHeight - 1 && event.deltaY > 0;
+      if (atTop || atBottom) event.preventDefault();
+    };
+    backdrop.addEventListener('wheel', wheelGuard, { passive: false });
+    backdrop.addEventListener('touchmove', wheelGuard, { passive: false });
+    return ui;
+  }
+
+  function fillDownloadDialog(ui, item, descriptor, presetKind) {
+    const options = Array.isArray(descriptor.options) ? descriptor.options : [];
+    // One list, one selection.  Video entries already carry the merged audio
+    // track; audio-only entries are the same cards labelled "仅音频", so there
+    // is never a second independent selection in a different section.
+    const videoOptions = options.filter(option => option.kind === 'video');
+    const audioOptions = options.filter(option => option.kind === 'audio');
+    // Sites list the same quality more than once: Bilibili exposes one entry
+    // per codec, YouTube mixes adaptive + captured formats, Douyin repeats
+    // bitrates with the same gear label.  Collapse to ONE card per quality,
+    // keeping the best variant (larger height/width/bandwidth), then make ids
+    // unique so a stale duplicate can never highlight two cards at once.
+    // Landscape and portrait cuts are both valid and must stay separate, but
+    // they have to SAY which one they are.  Derive the orientation from the
+    // dimensions for every platform (Douyin also reports it explicitly), and
+    // only merge cards with the same label AND the same orientation.
+    const orientationOf = option => {
+      if (!option || option.kind !== 'video') return '';
+      if (option.orientation === '竖屏' || option.orientation === 'portrait') return '竖屏';
+      if (option.orientation === '横屏' || option.orientation === 'landscape') return '横屏';
+      const width = Number(option.width) || 0;
+      const height = Number(option.height) || 0;
+      if (width && height) return height > width ? '竖屏' : width > height ? '横屏' : '';
+      return '';
+    };
+    const qualityKeyOf = option => option.kind + '|' + String(option.label || '').trim() + '|' + orientationOf(option);
+    const scoreOf = option => (Number(option.height) || 0) * 1e9
+      + (Number(option.width) || 0) * 1e6 + (Number(option.bandwidth) || 0);
+    const seenSources = new Set();
+    const byQuality = new Map();
+    for (const option of videoOptions.concat(audioOptions)) {
+      const sourceUrl = (option.video && (option.video.variantUrl || option.video.url)) || (option.audio && option.audio.url) || '';
+      const sourceKey = sourceUrl || (option.kind + '|' + (option.label || '') + '|' + (option.height || 0));
+      if (seenSources.has(sourceKey)) continue;
+      seenSources.add(sourceKey);
+      const qualityKey = qualityKeyOf(option);
+      const previous = byQuality.get(qualityKey);
+      if (!previous || scoreOf(option) > scoreOf(previous)) byQuality.set(qualityKey, option);
+    }
+    const seenIds = new Set();
+    const allOptions = [];
+    for (const option of byQuality.values()) {
+      let id = String(option.id || ('opt-' + allOptions.length));
+      if (seenIds.has(id)) id = id + '#' + allOptions.length;
+      seenIds.add(id);
+      allOptions.push(Object.assign({}, option, { id }));
+    }
+    ui.card.dataset.site = String(descriptor.site || '');
+    const siteNames = {
+      bilibili: '哔哩哔哩', youtube: 'YouTube', douyin: '抖音', kuaishou: '快手',
+      xiaohongshu: '小红书', xigua: '西瓜视频', tiktok: 'TikTok', instagram: 'Instagram',
+      twitter: 'X / Twitter', facebook: 'Facebook', generic: '当前页面', sniffed: '网络嗅探'
+    };
+    const siteName = siteNames[String(descriptor.site || '')] || '当前页面';
+    const parts = Array.isArray(descriptor.parts) ? descriptor.parts : [];
+    const partText = parts.length > 1 ? ' · P' + (descriptor.partIndex || 1) + '/' + parts.length : '';
+    ui.subNode.textContent = siteName + partText + (descriptor.author ? ' · ' + descriptor.author : '');
+    const durationText = Number(descriptor.duration) > 0
+      ? Math.floor(Number(descriptor.duration) / 60) + ':' + String(Math.floor(Number(descriptor.duration) % 60)).padStart(2, '0')
+      : '';
+    ui.meta.textContent = [
+      descriptor.title || document.title,
+      durationText,
+      videoOptions.length ? videoOptions.length + ' 个画质' : '',
+      audioOptions.length ? audioOptions.length + ' 条纯音频' : ''
+    ].filter(Boolean).join(' · ');
+
+    const findOption = id => allOptions.find(option => option.id === id || option.id.startsWith(String(id) + '#'));
+    const defaultOption = findOption(descriptor.defaultOption) || allOptions[0] || null;
+    const firstAudio = allOptions.find(option => option.kind === 'audio') || null;
+    let initialOption = presetKind === 'audio' && firstAudio ? firstAudio : defaultOption;
+    try {
+      const remembered = settings.downloadQualityMemory && settings.downloadQualityMemory[location.hostname];
+      const rememberedOption = remembered ? allOptions.find(option => option.label === remembered) : null;
+      if (rememberedOption) initialOption = rememberedOption;
+    } catch (e) { /* ignore */ }
+    const state = { optionId: initialOption ? initialOption.id : '' };
+    // Folder chosen in the system dialog for this dialog session; reused for
+    // extras and for automatic quality-fallback retries (which have no gesture).
+    let selectedFolderHandle = null;
+
+    /** Pick a destination folder inside a click and start an auxiliary asset job. */
+    const runExtraJob = async job => {
+      let folderHandle = null;
+      if (selectedFolderHandle) {
+        folderHandle = selectedFolderHandle;
+      } else {
+        const picked = await pickNativeSaveFolder();
+        if (picked.reason === 'cancelled') return null;
+        if (picked.ok) { folderHandle = picked.handle; selectedFolderHandle = picked.handle; }
+      }
+      const meta = {
+        title: String((job && job.base) || '下载文件').slice(0, 200),
+        qualityId: '', qualityLabel: '', pageUrl: location.href, qualities: []
+      };
+      return startDownloadJob(item, job, ui, meta, folderHandle ? { folderHandle: folderHandle } : null);
+    };
+
+    const setPressed = () => {
+      ui.optionsGrid.querySelectorAll('.ldp-dl-option').forEach(node => {
+        node.setAttribute('aria-pressed', node.dataset.id === state.optionId ? 'true' : 'false');
+      });
+      const selected = allOptions.find(option => option.id === state.optionId);
+      ui.mainBtn.textContent = selected && selected.kind === 'audio' ? '下载音频' : '下载视频';
+      if (ui.saveName) {
+        const preview = selected ? previewDownloadName(item, descriptor, selected) : '';
+        ui.saveName.textContent = preview ? '将保存为：' + preview : '';
+      }
+    };
+
+    ui.optionsGrid.textContent = '';
+    allOptions.forEach(option => {
+      const button = el('button', 'ldp-dl-option');
+      button.type = 'button';
+      button.dataset.id = option.id;
+      const orientation = orientationOf(option);
+      const baseLabel = String(option.label || '');
+      const titleLine = option.kind === 'audio'
+        ? '仅音频 · ' + (baseLabel || '音频').replace(/^音频\s*/, '')
+        : (baseLabel || '视频') + (orientation && !baseLabel.includes(orientation) ? ' · ' + orientation : '');
+      button.appendChild(el('span', 'ldp-dl-option-title', titleLine));
+      const detail = option.kind === 'audio'
+        ? [String(option.ext || 'm4a').toUpperCase(), option.codec].filter(Boolean).join(' · ')
+        : [option.codec, option.merge !== false && option.audio ? '含音轨' : ''].filter(Boolean).join(' · ');
+      if (detail) button.appendChild(el('span', 'ldp-dl-option-sub', detail));
+      button.setAttribute('aria-pressed', option.id === state.optionId ? 'true' : 'false');
+      button.addEventListener('click', () => {
+        state.optionId = option.id;
+        setPressed();
+        try {
+          settings.downloadQualityMemory = settings.downloadQualityMemory || {};
+          settings.downloadQualityMemory[location.hostname] = String(option.label || '');
+          writeStore(SETTINGS_KEY, settings);
+        } catch (e) { /* ignore */ }
+      });
+      ui.optionsGrid.appendChild(button);
+    });
+    if (allOptions.length) {
+      ui.optionsLabel.hidden = false;
+      ui.optionsGrid.hidden = false;
+    } else {
+      ui.optionsLabel.hidden = true;
+      ui.optionsGrid.hidden = true;
+    }
+
+    ui.extraRow.textContent = '';
+    const subtitles = Array.isArray(descriptor.subtitles) ? descriptor.subtitles : [];
+    if (subtitles.length) {
+      const select = el('select', 'ldp-dl-select');
+      subtitles.forEach((subtitle, index) => {
+        const option = el('option', '', subtitle.label || ('字幕 ' + (index + 1)));
+        option.value = String(index);
+        select.appendChild(option);
+      });
+      const btn = el('button', 'ldp-dl-btn', '下载字幕 SRT');
+      btn.type = 'button';
+      btn.addEventListener('click', async () => {
+        const subtitle = subtitles[Number(select.value) || 0];
+        if (!subtitle) return;
+        const picked = await pickNativeSaveFolder();
+        if (picked.reason === 'cancelled') return;
+        downloadSubtitleAsset(item, subtitle, false, picked.ok ? picked.handle : null);
+      });
+      ui.extraRow.appendChild(select);
+      ui.extraRow.appendChild(btn);
+    }
+    if (descriptor.danmaku && descriptor.danmaku.url) {
+      const btn = el('button', 'ldp-dl-btn', '下载弹幕 XML');
+      btn.type = 'button';
+      btn.addEventListener('click', () => {
+        runExtraJob(assetJob(descriptor.danmaku.url, cleanBaseDownloadName(item) + ' 弹幕', 'xml', 'danmaku'));
+      });
+      ui.extraRow.appendChild(btn);
+    }
+    if (descriptor.cover) {
+      const btn = el('button', 'ldp-dl-btn', '下载封面');
+      btn.type = 'button';
+      btn.addEventListener('click', () => {
+        const coverExt = /\.png(?:$|[?#])/i.test(descriptor.cover) ? 'png' : 'jpg';
+        runExtraJob(assetJob(descriptor.cover, cleanBaseDownloadName(item) + ' 封面', coverExt, 'cover'));
+      });
+      ui.extraRow.appendChild(btn);
+    }
+    if (parts.length > 1) {
+      const partSelect = el('select', 'ldp-dl-select');
+      partSelect.title = '选择分 P';
+      parts.forEach((part, index) => {
+        const option = el('option', '', 'P' + (index + 1) + (part.title ? ' · ' + String(part.title).slice(0, 28) : ''));
+        option.value = String(part.index || index + 1);
+        partSelect.appendChild(option);
+      });
+      partSelect.value = String(descriptor.partIndex || 1);
+      partSelect.addEventListener('change', () => {
+        const partIndex = Number(partSelect.value) || 1;
+        try { ui.backdrop.remove(); } catch (e) { /* ignore */ }
+        openDownloadDialog(item, presetKind, { partIndex }).catch(() => {});
+      });
+      ui.extraRow.appendChild(partSelect);
+      const btn = el('button', 'ldp-dl-btn', '下载全部 ' + parts.length + ' P');
+      if (descriptor.collectionKind === 'mix') btn.textContent = '下载全部 ' + parts.length + ' 个作品';
+      else if (descriptor.collectionKind === 'user') btn.textContent = '下载全部 ' + parts.length + ' 个视频';
+      btn.title = '在所选目录下新建合集文件夹，并依次下载全部 ' + parts.length + ' 项';
+      btn.type = 'button';
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        const picked = await pickNativeSaveFolder();
+        if (picked.reason === 'cancelled') { btn.disabled = false; return; }
+        const folderHandle = picked.ok ? picked.handle : null;
+        // Batch download creates one folder named after the collection inside
+        // the folder the user picked, then saves every P into it.
+        const collectionTitle = String(descriptor.collectionTitle || descriptor.title || (item && item.title) || document.title || '合集').trim();
+        let targetFolder = folderHandle;
+        if (folderHandle) {
+          try {
+            const collectionHandle = await createUniqueFolder(folderHandle, collectionTitle);
+            if (collectionHandle) targetFolder = collectionHandle;
+          } catch (e) { targetFolder = folderHandle; }
+        }
+        const total = parts.length;
+        for (let index = 0; index < total; index++) {
+          const part = parts[index];
+          ui.setProgress(1, '正在解析 P' + (index + 1) + '/' + total);
+          const partDescriptor = await requestSiteDescriptor(item, { partIndex: part.index, force: true });
+          if (!partDescriptor || !partDescriptor.ok) {
+            toast(item, 'P' + (index + 1) + ' 解析失败：' + String((partDescriptor && partDescriptor.error) || '未知原因'));
+            continue;
+          }
+          const list = (partDescriptor.options || []).filter(option => option.kind === 'video');
+          const option = list[0];
+          if (!option) continue;
+          const partJob = jobFromOption(item, partDescriptor, option);
+          const result = await startDownloadJob(item, partJob, ui, downloadMetaFor(item, partDescriptor, list, option, partJob.base), targetFolder ? { folderHandle: targetFolder } : null);
+          if (!result || !result.ok) break;
+        }
+        btn.disabled = false;
+        ui.setProgress(100, '全部 P 处理完成');
+      });
+      ui.extraRow.appendChild(btn);
+    }
+    if (!ui.extraRow.children.length) {
+      ui.extraLabel.hidden = true;
+      ui.extraRow.hidden = true;
+    } else {
+      ui.extraLabel.hidden = false;
+      ui.extraRow.hidden = false;
+    }
+
+    const runSelected = async autoRetry => {
+      const option = allOptions.find(entry => entry.id === state.optionId) || allOptions[0];
+      if (!option) { toast(item, '没有可下载的选项'); return; }
+      // The Windows folder dialog only opens while the click's user activation
+      // is fresh, so ask for the folder before ANY await / network request.
+      // Cancelling the dialog cancels the download.  When the dialog cannot be
+      // shown (insecure page, sub-frame, unsupported browser) the file falls
+      // back to the normal download into the browser's default folder.
+      if (!autoRetry) {
+        const picked = await pickNativeSaveFolder();
+        if (picked.reason === 'cancelled') {
+          ui.setBusy(false);
+          try { ui.setProgress(0, '已取消'); } catch (e) { /* ignore */ }
+          try { ui.backdrop.remove(); } catch (e) { /* ignore */ }
+          try { toast(item, '已取消下载'); } catch (e) { /* ignore */ }
+          return;
+        }
+        selectedFolderHandle = picked.ok ? picked.handle : null;
+      }
+      const folderHandle = selectedFolderHandle || null;
+      ui.setBusy(true);
+      if (settings.saveExtrasWithVideo) {
+        try {
+          if (subtitles.length) downloadSubtitleAsset(item, subtitles[0], true, folderHandle);
+          if (descriptor.cover) {
+            const coverExt = /\.png(?:$|[?#])/i.test(descriptor.cover) ? 'png' : 'jpg';
+            startDownloadJob(item, assetJob(descriptor.cover, cleanBaseDownloadName(item) + ' 封面', coverExt, 'cover'), null, null, folderHandle ? { folderHandle: folderHandle } : null);
+          }
+        } catch (e) { /* ignore */ }
+      }
+      // As soon as the background accepts the job the modal dialog is replaced
+      // by a slim page-top progress bar: no dimming and no frosted blur.
+      ui.onStarted = jobId => {
+        const bar = handoffDownloadToTopBar(item, jobId);
+        try { ui.backdrop.remove(); } catch (e) { /* ignore */ }
+        if (bar) bar.setProgress(2, '下载中…');
+      };
+      const job = jobFromOption(item, descriptor, option);
+      const result = await startDownloadJob(item, job, ui, downloadMetaFor(item, descriptor, allOptions, option, job.base), folderHandle ? { folderHandle: folderHandle } : null);
+      if (!result || !result.ok) {
+        ui.setBusy(false);
+        if (settings.autoFallback && !item.downloadFallbackTried && (!result || result.reason !== 'cancelled')) {
+          const next = allOptions.find(candidate => candidate.kind === option.kind && candidate.id !== option.id);
+          if (next) {
+            item.downloadFallbackTried = true;
+            state.optionId = next.id;
+            setPressed();
+            try { toast(item, '首选线路失败，正在尝试「' + String(next.label || next.height || '下一线路') + '」…'); } catch (e) { /* ignore */ }
+            setTimeout(() => runSelected(true), 250);
+            return;
+          }
+        }
+        const bar = downloadTopBar;
+        if (bar && !bar.wrap.hidden) {
+          bar.setProgress(0, (result && result.reason === 'cancelled') ? '已取消' : '下载失败');
+          bar.setDone(false, !!(result && result.reason === 'cancelled'));
+        }
+      }
+    };
+    ui.mainBtn.onclick = () => { runSelected(false); };
+    ui.cancelBtn.onclick = () => {
+      cancelDownloadJob(ui.jobId);
+      ui.cancelBtn.hidden = true;
+      ui.setProgress(0, '正在取消…');
+    };
+    setPressed();
+    // Never auto-start here: the audio card is preselected and labelled
+    // 「下载音频」, but picking the media URL awaits async work that consumes
+    // the click's user activation.  The system folder dialog would then be
+    // refused by the browser and the file would silently fall back to the
+    // default Downloads folder.  Wait for the main button click instead — its
+    // handler still has a live gesture when it calls showDirectoryPicker().
+  }
+
+  /**
+   * A lightweight "item" for download entries that are not attached to a
+   * preview/summary window (toolbar popup, right-click menu).  It provides the
+   * toast surface the rest of the download code expects.
+   */
+  let standaloneDownloadItem = null;
+  function downloadStandaloneItem() {
+    // The download dialog can be opened before any preview window exists (for
+    // example straight from the toolbar popup), so the page shell has to be
+    // built on demand — otherwise `shell.root` is null and the dialog silently
+    // never appears.
+    try { if (!shell || !shell.host || !shell.host.isConnected) ensureShell(); } catch (e) { /* ignore */ }
+    const root = (shell && shell.root) || document.body || document.documentElement;
+    if (standaloneDownloadItem && standaloneDownloadItem.ui && standaloneDownloadItem.ui.toast
+      && standaloneDownloadItem.ui.toast.isConnected) {
+      standaloneDownloadItem.title = document.title;
+      return standaloneDownloadItem;
+    }
+    const toastNode = el('div', 'toast ldp-page-toast', '');
+    toastNode.hidden = true;
+    root.appendChild(toastNode);
+    standaloneDownloadItem = {
+      closed: false,
+      title: document.title,
+      anchorVideo: null,
+      mediaState: null,
+      ui: { toast: toastNode, win: null, panel: null }
+    };
+    return standaloneDownloadItem;
+  }
+
+  /**
+   * Open the download dialog for a summary window (or a floating launcher).
+   * The dialog resolves media, offers a quality picker and runs the job.
+   */
+  async function openDownloadDialog(item, presetKind, callOptions) {
+    if (!item || item.closed || !item.ui || !item.ui.toast) item = downloadStandaloneItem();
+    ensureBackgroundSniffing();
+    try { if (!shell || !shell.host || !shell.host.isConnected) ensureShell(); } catch (e) { /* ignore */ }
+    const root = shell && shell.root;
+    if (!root) { toast(item, '页面环境不可用'); return false; }
+    ensureSiteHookInjected();
+    // Also install the MAIN-world fetch/XHR sniffer before the dialog starts
+    // resolving, so generic sites (jable.tv etc.) that load their m3u8 via
+    // fetch/XHR are captured even if the page was never summarized.
+    ensureGenericMediaHook();
+    const existing = root.querySelector('.ldp-dl-backdrop');
+    if (existing) existing.remove();
+    const ui = buildDownloadDialogUI(item);
+    root.appendChild(ui.backdrop);
+    ui.subNode.textContent = '正在解析媒体地址…';
+    ui.mainBtn.disabled = true;
+    let descriptor = await requestSiteDescriptor(item, { videoId: callOptions && callOptions.videoId, partIndex: callOptions && callOptions.partIndex });
+    ui.mainBtn.disabled = false;
+    if (!ui.card.isConnected) return false;
+    if (!descriptor || !descriptor.ok) {
+      const sniffed = buildFallbackDescriptor();
+      if (sniffed) descriptor = sniffed;
+    }
+    if (!descriptor || !descriptor.ok) {
+      // The summary panel may already have verified an HLS/DASH candidate via
+      // detectDownloadCapability; keep the dialog on the modern engine (which
+      // handles AES-128 and TS remuxing) instead of dropping to the legacy path.
+      const candidate = item && item.downloadVideoCandidate;
+      if (candidate && candidate.url && /^https?:\/\//i.test(candidate.url)) {
+        const srcKind = String(candidate.srcKind || '').toLowerCase();
+        const kindHint = srcKind === 'hls' || /\.m3u8(?:$|[?#])/i.test(candidate.url) ? 'hls'
+          : (srcKind === 'dash' || /\.mpd(?:$|[?#])/i.test(candidate.url) ? 'dash' : 'file');
+        descriptor = {
+          ok: true,
+          site: 'candidate',
+          title: document.title,
+          pageUrl: location.href,
+          options: [{
+            id: 'candidate-video-0',
+            label: kindHint === 'hls' ? 'HLS 视频流' : (kindHint === 'dash' ? 'DASH 视频流' : '视频文件'),
+            kind: 'video',
+            height: 0,
+            codec: kindHint === 'hls' ? 'HLS' : (kindHint === 'dash' ? 'DASH' : 'MP4'),
+            ext: 'mp4',
+            video: { type: kindHint, url: candidate.url, urls: [candidate.url], referer: location.href }
+          }],
+          defaultOption: 'candidate-video-0',
+          subtitles: [],
+          danmaku: null
+        };
+      }
+    }
+    if (!descriptor || !descriptor.ok) {
+      ui.titleNode.textContent = '暂无可下载的媒体';
+      ui.subNode.textContent = String((descriptor && descriptor.error) || '没有在这个页面找到可下载的视频');
+      ui.optionsGrid.textContent = '';
+      ui.meta.textContent = '';
+      ui.extraRow.textContent = '';
+      ui.optionsLabel.hidden = true;
+      ui.mainBtn.hidden = true;
+      const retry = el('button', 'ldp-dl-btn', '重新解析');
+      retry.type = 'button';
+      retry.addEventListener('click', async () => {
+        ui.backdrop.remove();
+        siteDescriptorCache.clear();
+        await openDownloadDialog(item, presetKind, callOptions);
+      });
+      ui.extraRow.appendChild(retry);
+      ui.extraRow.appendChild(el('span', 'ldp-dl-hint', '试试先播放视频，或在扩展弹窗里“抓取当前页资源”。'));
+      ui.extraLabel.hidden = false;
+      ui.extraRow.hidden = false;
+      return false;
+    }
+    ui.mainBtn.hidden = false;
+    fillDownloadDialog(ui, item, descriptor, presetKind);
+    return true;
+  }
+
   /* ---------------------------------------------------------------------------
    * 总结追问（Follow-up）
    * 总结完成后，正文下方常驻一个对话框：对总结里没讲清的地方可以立刻追问。
@@ -14454,13 +20268,37 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
    * ------------------------------------------------------------------------- */
   const FOLLOWUP_HISTORY_LIMIT = 12;
 
+  function currentSummarySection(item) {
+    try {
+      const panel = item && item.ui && item.ui.panel;
+      if (!panel) return '';
+      let heading = panel.querySelector('.markdown .toc-sticky');
+      if (!heading) {
+        const active = panel.querySelector('.summary-toc-item.active');
+        if (active && active.dataset && active.dataset.target) heading = panel.querySelector('#' + CSS.escape(active.dataset.target));
+      }
+      if (!heading) return '';
+      const chunks = [String(heading.textContent || '').replace(/\s+/g, ' ').trim()];
+      let node = heading.nextElementSibling;
+      let guard = 0;
+      while (node && guard < 24) {
+        if (/^H[1-4]$/.test(node.tagName)) break;
+        if (/^(P|UL|OL|BLOCKQUOTE|PRE|TABLE)$/.test(node.tagName)) chunks.push(String(node.textContent || '').trim());
+        node = node.nextElementSibling;
+        guard += 1;
+      }
+      return chunks.filter(Boolean).join('\n').slice(0, 4000);
+    } catch (e) { return ''; }
+  }
+
   function summaryContextFor(item) {
     if (!item) return { summary: '', source: '', media: false, title: document.title || '' };
+    const section = currentSummarySection(item);
     if (item.mediaState) {
       const state = item.mediaState;
       return {
         summary: String(state.answer || state.transcript || '').slice(0, 12000),
-        source: String(state.transcript || '').slice(0, 9000),
+        source: (String(state.transcript || '') + (section ? '\n\n【当前章节】\n' + section : '')).slice(0, 9000),
         media: true,
         title: String(state.boundTitle || item.title || document.title || '')
       };
@@ -14469,14 +20307,14 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       const state = item.videoState;
       return {
         summary: String(state.answer || state.transcript || '').slice(0, 12000),
-        source: String(state.transcript || '').slice(0, 9000),
+        source: (String(state.transcript || '') + (section ? '\n\n【当前章节】\n' + section : '')).slice(0, 9000),
         media: true,
         title: String(item.title || document.title || '')
       };
     }
     return {
       summary: String(item.aiAnswer || '').slice(0, 12000),
-      source: String(item.pageText || '').slice(0, 9000),
+      source: (String(item.pageText || '') + (section ? '\n\n【当前章节】\n' + section : '')).slice(0, 9000),
       media: false,
       title: String(item.title || document.title || '')
     };
@@ -14538,7 +20376,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       followupBusyUI(item, false);
       if (answerNode && answerNode.isConnected) {
         answerNode.classList.add('markdown');
-        answerNode.innerHTML = markdownToHtml(String(text || '（没有返回内容）'));
+        answerNode.innerHTML = renderSummaryMarkdown(String(text || '（没有返回内容）'));
         if (typeof refreshSummaryToc === 'function') refreshSummaryToc(item);
       }
       history.push({ role: 'assistant', text: String(text || '').slice(0, 2000) });
@@ -14599,7 +20437,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     const input = document.createElement('textarea');
     input.className = 'followup-input';
     input.rows = 1;
-    input.placeholder = '例如：第二部分说的“容错系统”具体怎么做？';
+    input.placeholder = '输入你的追问…';
     input.spellcheck = false;
     const send = el('button', 'text-button followup-send', '追问');
     send.type = 'button';
@@ -14651,12 +20489,26 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     // and "click outside" handlers used to interfere with IME / voice input and
     // paste.  stopPropagation never calls preventDefault, so the browser's own
     // editing behaviour (typing, composition, paste, drop) stays intact.
-    ['keydown', 'keypress', 'keyup', 'beforeinput', 'input', 'paste', 'cut', 'copy',
+    const composerEvents = ['keydown', 'keypress', 'keyup', 'beforeinput', 'input', 'paste', 'cut', 'copy',
       'compositionstart', 'compositionupdate', 'compositionend', 'textInput',
       'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'dblclick',
-      'contextmenu', 'dragstart', 'dragover', 'dragenter', 'drop', 'selectstart'
-    ].forEach(type => {
-      wrap.addEventListener(type, event => { event.stopPropagation(); }, true);
+      'contextmenu', 'dragstart', 'dragover', 'dragenter', 'drop', 'selectstart'];
+    const fromComposerControl = event => {
+      // Capture-phase stopPropagation on an ancestor fires BEFORE the target,
+      // so it swallowed the send button's own click and the textarea's Enter
+      // handler — the follow-up button looked dead.  Never intercept events
+      // aimed at the composer's own controls.
+      const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
+      return path.some(node => node === input || node === send);
+    };
+    composerEvents.forEach(type => {
+      wrap.addEventListener(type, event => {
+        if (fromComposerControl(event)) return;
+        event.stopPropagation();
+      }, true);
+      // Still keep global (bubble) handlers from reacting once the composer's
+      // own controls have handled the event.
+      wrap.addEventListener(type, event => { event.stopPropagation(); }, false);
     });
     row.appendChild(input);
     row.appendChild(send);
@@ -14769,7 +20621,6 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       if (!w.closed && !w.summaryFree && w.ui && w.ui.win && w.ui.win.classList.contains('summary-window')) applySummaryWindow(w, false);
     }
   });
-  setInterval(syncSummaryBackdrop, 700);
 
   function addSummarySteps(item, body, bucket, labels) {
     const box = el('div', 'summary-steps');
@@ -14809,10 +20660,15 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     });
   }
 
+  function finiteDuration(value) {
+    const number = Number(value);
+    return Number.isFinite(number) && number > 0 ? number : 0;
+  }
+
   function mediaSourceNote(state) {
     const value = state || {};
     const sourceText = value.candidate
-      ? (value.candidate.kind === 'audio' ? '音频链路' : '视频链路') + ' · ' + (value.candidate.srcKind || '直链') + (value.candidate.duration ? ' · ' + Math.round(value.candidate.duration) + ' 秒' : '')
+      ? (value.candidate.kind === 'audio' ? '音频链路' : '视频链路') + ' · ' + (value.candidate.srcKind || '直链') + (finiteDuration(value.candidate.duration) ? ' · ' + Math.round(finiteDuration(value.candidate.duration)) + ' 秒' : '')
       : '正在扫描页面媒体…';
     const noteHtml = value.textMode
       ? '当前页面没有可提取的音视频，已降级为网页正文总结。'
@@ -14847,6 +20703,9 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       if (!text) { toast(item, '还没有可复制的总结'); return; }
       copySummaryText(item, text, '已复制总结');
     });
+    const longImage = el('button', 'text-button', '导出长图');
+    longImage.type = 'button';
+    longImage.addEventListener('click', () => exportSummaryLongImage(item, 'media'));
     const videoDownload = el('button', 'text-button summary-action-secondary', '下载视频');
     videoDownload.type = 'button';
     videoDownload.hidden = true;
@@ -14864,7 +20723,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     subtitleDownload.addEventListener('click', () => downloadSummarySubtitles(item));
     const retry = el('button', 'text-button', '重新总结');
     retry.type = 'button';
-    retry.addEventListener('click', () => startMediaSummary(item));
+    retry.addEventListener('click', () => startMediaSummary(item, { force: true }));
     const cancel = el('button', 'text-button', '取消');
     cancel.type = 'button';
     cancel.addEventListener('click', () => {
@@ -14883,7 +20742,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     actions.appendChild(videoDownload);
     actions.appendChild(audioDownload);
     actions.appendChild(subtitleDownload);
-    actions.appendChild(copy);
+    actions.appendChild(copy); actions.appendChild(longImage);
     actions.appendChild(retry);
     actions.appendChild(cancel);
     if (typeof addSummaryAppearance === 'function') addSummaryAppearance(item, actions);
@@ -14916,7 +20775,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     item.ui.downloadProgressText = downloadProgress.text;
     if (typeof applySummaryTextStyle === 'function') applySummaryTextStyle(item, out);
     publishSidePanel(item, state.error ? '未能提取媒体' : (state.busy ? '正在处理…' : '准备中…'), state.error ? 'bad' : '');
-    if (state.answer) { out.innerHTML = markdownToHtml(state.answer); if (typeof refreshSummaryToc === 'function') refreshSummaryToc(item); }
+    if (state.answer) { out.innerHTML = renderSummaryMarkdown(state.answer); decorateSummaryTimestamps(item, out); if (typeof refreshSummaryToc === 'function') refreshSummaryToc(item); }
     else if (state.error) { out.textContent = state.error; out.dataset.tone = 'bad'; }
     else out.textContent = state.textMode ? '正在读取网页正文…' : '正在读取媒体…';
     updateSummarySubtitleButton(item);
@@ -14931,6 +20790,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     const candidates = scanMediaCandidates();
     const item = openWindow('', document.title || '音视频内容总结', null, undefined, { bare: true });
     if (!item) return null;
+    closeOtherSummaryWindows(item);
     item.summaryProtected = true;
     item.mediaState = {
       busy: false,
@@ -14976,6 +20836,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     if (!/^https?:\/\//i.test(source)) return null;
     const item = openWindow('', title || '媒体内容总结', null, point, { bare: true });
     if (!item) return null;
+    closeOtherSummaryWindows(item);
     item.summaryProtected = true;
     const srcKind = mediaUrlKind(source, 'video');
     item.mediaState = {
@@ -15001,6 +20862,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     if (!source) return null;
     const item = openWindow('', fallbackTitle || '抖音视频总结', null, point, { bare: true });
     if (!item) return null;
+    closeOtherSummaryWindows(item);
     item.summaryProtected = true;
     item.mediaState = {
       busy: true,
@@ -15063,6 +20925,17 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     return item;
   }
 
+  function openPageSummary() {
+    return openQuickTextAISummary(location.href, document.title || '网页总结');
+  }
+
+  function summarizeSelection() {
+    let text = '';
+    try { text = String(window.getSelection && window.getSelection().toString() || '').trim(); } catch (e) { text = ''; }
+    if (text.length < 20) { toastStandalone('请先选中一段要总结的文字'); return null; }
+    return openQuickTextAISummary(location.href, (document.title || '选中内容') + ' · 选中内容', undefined, { selectionText: text });
+  }
+
   function openPageOrMediaSummary() {
     const candidates = scanMediaCandidates();
     const candidateVideo = candidates.find(candidate => candidate.element && String(candidate.element.tagName || '').toUpperCase() === 'VIDEO');
@@ -15079,7 +20952,8 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     return openMediaSummaryPanel({});
   }
 
-  async function startTextSummary(item) {
+  async function startTextSummary(item, options) {
+    if (!(options && options.force) && applyCachedSummary(item, 'text')) return;
     const state = item.mediaState;
     if (!state || state.busy) return;
     resetSummaryLoadingProgress(item);
@@ -15139,7 +21013,8 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
             return;
           }
           state.answer = String(response.text || '');
-          if (out) { out.classList.remove('streaming'); out.classList.add('markdown'); out.innerHTML = markdownToHtml(state.answer); out.dataset.tone = 'good'; }
+        rememberSummary(item, 'text', state.answer);
+          if (out) { out.classList.remove('streaming'); out.classList.add('markdown'); out.innerHTML = renderSummaryMarkdown(state.answer); decorateSummaryTimestamps(item, out); out.dataset.tone = 'good'; }
           const elapsed = state.startedAt ? Math.max(0.1, (Date.now() - state.startedAt) / 1000).toFixed(1) : '';
           if (meta) meta.textContent = (response.model ? '模型 · ' + response.model : '') + (elapsed ? ' · 耗时 ' + elapsed + ' 秒' : '');
           if (status) status.textContent = '已加载完成' + (elapsed ? ' · 耗时 ' + elapsed + ' 秒' : '');
@@ -15195,6 +21070,12 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       revealSummaryWindow(item);
       return;
     }
+    // Give the text model the same [mm:ss] timeline the subtitle path uses.
+    // With timed cues the model copies real cue starts; without them every
+    // chip below is only a guess based on section position.
+    const cues = summaryCuesOf(item);
+    const hasTimestamps = cues.length > 0;
+    const timedText = timestampedTranscript(state, text);
     const finishWithFallback = detail => {
       if (!EXT || !EXT.runtime || !EXT.runtime.sendMessage) {
         state.busy = false;
@@ -15207,11 +21088,11 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         EXT.runtime.sendMessage({
           namespace: 'LPS_EXT', type: 'ldp:ai',
           request: {
-            action: 'video', text: text.slice(0, 24000), title: document.title || '', url: location.href,
+            action: 'video', text: timedText, timestamps: hasTimestamps, title: document.title || '', url: location.href,
             provider: aiConfig.provider,
             endpoint: aiProviderConfig(aiConfig.provider).endpoint,
             model: (aiConfig.selectedModels && aiConfig.selectedModels[aiConfig.provider]) || aiConfig.model,
-            summaryPrompt: '以下文本是完整视频的 ASR 转写，不是空内容。请直接总结，不要要求用户补充文本。'
+            summaryPrompt: '以下文本是完整视频的 ASR 转写，不是空内容。请直接总结，不要要求用户补充文本。' + SUMMARY_OVERVIEW_PROMPT
           }
         }, response => {
           if (!response || !response.ok) {
@@ -15224,8 +21105,9 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
             return;
           }
           state.answer = String(response.text || '');
+        rememberSummary(item, 'media', state.answer);
           state.busy = false;
-          if (out) { out.classList.remove('streaming'); out.classList.add('markdown'); out.innerHTML = markdownToHtml(state.answer); hideStreamDots(item); out.dataset.tone = 'good'; }
+          if (out) { out.classList.remove('streaming'); out.classList.add('markdown'); out.innerHTML = renderSummaryMarkdown(state.answer); decorateSummaryTimestamps(item, out); hideStreamDots(item); out.dataset.tone = 'good'; }
           if (status) { status.textContent = '已加载完成'; status.classList.remove('streaming'); }
           if (meta) meta.textContent = (state.boundTitle ? '当前视频：' + state.boundTitle + ' · ' : '') + '已加载完成 · 总结来源：音频（ASR） · 文本模型 ' + (response.model || '');
           if (typeof markSummaryStep === 'function') markSummaryStepLabel(item, 'media', 'AI 总结', 'done');
@@ -15272,30 +21154,43 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       if (streamDone) return;
       const target = currentOut();
       if (!target) return;
+      const scroller = item.ui && item.ui.panel && item.ui.panel.querySelector('.summary-scroll');
+      bindSummaryStreamScroll(item, scroller);
+      if (scroller && Date.now() - (item._lastSummaryScrollAt || 0) < 220) {
+        clearTimeout(item._streamDeferred);
+        item._streamDeferred = setTimeout(() => { item._streamDeferred = 0; renderPartial(); }, 260);
+        return;
+      }
+      const prevTop = scroller ? scroller.scrollTop : 0;
+      const stick = scroller ? (prevTop + scroller.clientHeight >= scroller.scrollHeight - 16) : false;
       target.classList.add('markdown');
-      target.innerHTML = markdownToHtml(answer);
-      if (typeof refreshSummaryToc === 'function') refreshSummaryToc(item);
+      target.innerHTML = renderSummaryMarkdown(answer);
+      decorateSummaryTimestamps(item, target);
       showStreamDots(item, target);
+      scrollSummaryPane(item, scroller, stick ? scroller.scrollHeight : prevTop);
+      // The media/audio panel used to build the outline only when the stream
+      // finished; publish it as soon as the second section heading appears.
+      refreshStreamingSummaryToc(item, target);
+      if (typeof item._tocSync === 'function') { try { item._tocSync(); } catch (e) { /* ignore */ } }
     };
     const scheduleRender = () => {
       if (renderTimer) return;
       renderTimer = setTimeout(() => {
         renderTimer = 0;
         renderPartial();
-        // Streaming replaces the answer HTML on every tick; keep the TOC in
-        // sync so the active chapter and sticky heading stay accurate.
-        if (typeof refreshSummaryToc === 'function' && collectSummaryHeadings(out).length >= TOC_MIN_HEADINGS) refreshSummaryToc(item);
-      }, 60);
+      }, 120);
     };
     const request = {
       action: 'video',
-      text: text.slice(0, 24000),
+      style: summaryStylePrompt(),
+      text: timedText,
+      timestamps: hasTimestamps,
       title: document.title || '',
       url: location.href,
       provider: aiConfig.provider,
       endpoint: aiProviderConfig(aiConfig.provider).endpoint,
       model: (aiConfig.selectedModels && aiConfig.selectedModels[aiConfig.provider]) || aiConfig.model,
-      summaryPrompt: '以下文本是完整视频的 ASR 转写，不是空内容。请直接总结，不要要求用户补充文本。'
+      summaryPrompt: '以下文本是完整视频的 ASR 转写，不是空内容。请直接总结，不要要求用户补充文本。' + SUMMARY_OVERVIEW_PROMPT
     };
     if (typeof revealSummaryWindowKeepLoading === 'function') revealSummaryWindowKeepLoading(item);
     if (status) { status.textContent = 'ASR 完成，正在流式生成总结…'; status.classList.add('streaming'); }
@@ -15304,6 +21199,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     port.onMessage.addListener(msg => {
       if (!msg) return;
       if (msg.type === 'ping') return;
+      if (msg.type === 'notice') { if (status) status.textContent = String(msg.text || ''); return; }
       if (msg.type === 'delta') {
         answer += String(msg.text || '');
         armStreamWatchdog();
@@ -15315,8 +21211,9 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       if (msg.type === 'done') {
         endStream();
         state.answer = answer;
+        rememberSummary(item, 'video', state.answer);
         state.busy = false;
-        if (out) { out.classList.remove('streaming'); out.classList.add('markdown'); out.innerHTML = markdownToHtml(answer);
+        if (out) { out.classList.remove('streaming'); out.classList.add('markdown'); out.innerHTML = renderSummaryMarkdown(answer); decorateSummaryTimestamps(item, out);
       if (typeof refreshSummaryToc === 'function') refreshSummaryToc(item); hideStreamDots(item); out.dataset.tone = 'good'; }
         if (status) { status.textContent = '已加载完成'; status.classList.remove('streaming'); }
         if (item.ui && item.ui.mediaProgress) item.ui.mediaProgress.style.width = '100%';
@@ -15383,8 +21280,21 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     if (!detailId || !durationMatches) return '';
     if (currentId) return detailId === String(currentId) ? detailId : '';
     let pageVideoId = '';
-    try { pageVideoId = (location.pathname.match(/\/video\/(\d+)/) || [])[1] || ''; } catch (e) { /* ignore */ }
-    return pageVideoId && detailId === pageVideoId ? detailId : '';
+    try {
+      // In-page players opened from a recommendation/search list keep the list
+      // path and name the clip only in ?modal_id= / ?aweme_id=.  Accepting the
+      // canonical /video/{id} form alone rejected that detail response as
+      // unattributable, leaving the player on the blob MSE fallback.
+      pageVideoId = (location.pathname.match(/\/video\/(\d+)/) || [])[1]
+        || (location.search.match(/[?&](?:modal_id|aweme_id)=(\d+)/) || [])[1] || '';
+    } catch (e) { /* ignore */ }
+    if (pageVideoId) return detailId === pageVideoId ? detailId : '';
+    // Recommendation feeds (/jingxuan) open detail overlays without writing
+    // the clip id into the address bar at all.  The hook resolved that id from
+    // the marked clicked player or the latest API request, and the duration
+    // check above already ties the returned detail to this player, so it can
+    // be trusted even though the URL carries no id.
+    return detailId;
   }
 
   function appendDouyinDetailCandidates(list, detail, detailId, mediaDuration, title) {
@@ -15403,9 +21313,38 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     });
   }
 
+  /**
+   * X/Twitter: the poster thumbnail and the media file share the numeric media
+   * id (`ext_tw_video_thumb/<id>` / `ext_tw_video/<id>`), which ties a
+   * video.twimg.com URL to the exact player that was clicked.
+   */
+  function anchorMediaToken(video) {
+    if (!video || !/x\.com|twitter\.com/i.test(location.hostname)) return '';
+    try {
+      const parts = [];
+      if (typeof video.getAttribute === 'function') {
+        ['poster', 'data-poster', 'data-src'].forEach(name => {
+          const value = video.getAttribute(name);
+          if (value) parts.push(value);
+        });
+      }
+      if (video.currentSrc) parts.push(video.currentSrc);
+      if (video.src) parts.push(video.src);
+      const match = parts.join(' ').match(/(?:ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb|ext_tw_video|amplify_video|tweet_video)\/(\d{6,})/i);
+      return match ? match[1] : '';
+    } catch (e) { return ''; }
+  }
+
+  function urlMatchesAnchorToken(url, token) {
+    const value = String(url || '');
+    if (!value || !token) return false;
+    return value.indexOf('/' + token + '/') >= 0 || value.indexOf(token) >= 0;
+  }
+
   function selectMediaCandidate(state) {
     const list = (state && state.list) || [];
-    if (/douyin\.com|iesdouyin\.com/i.test(location.hostname)) {
+    const douyinHost = /douyin\.com|iesdouyin\.com/i.test(location.hostname);
+    if (douyinHost) {
       // The recommendation feed keeps several preloaded <video> nodes and the
       // webRequest stream contains URLs for ads, effects and neighbouring
       // clips.  A media URL is only usable when it is attached to the exact
@@ -15424,12 +21363,42 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     // Candidates flagged `downloadOnly` exist purely so "下载视频" has a real
     // file; they must never be chosen as the thing to summarize.
     const usable = list.filter(candidate => !candidate.downloadOnly);
-    return usable.find(candidate => candidate.url && !/^blob:/i.test(candidate.url) && candidate.kind === 'audio')
+    const pickAny = () => usable.find(candidate => candidate.url && !/^blob:/i.test(candidate.url) && candidate.kind === 'audio')
       || usable.find(candidate => candidate.url && !/^blob:/i.test(candidate.url))
       || usable[0] || null;
+    const anchor = state && state.anchorVideo && state.anchorVideo.isConnected ? state.anchorVideo : null;
+    if (!anchor) return pickAny();
+    // Every page: the player the user clicked wins.  Page-wide candidates
+    // (webRequest/performance sniffs, JSON-LD, timeline HTML regexes) are
+    // marked `unbound` and must not hijack the summary when the anchor is
+    // known — that is how a feed ended up summarizing a neighbouring video.
+    const own = usable.filter(candidate => !candidate.unbound && candidate.element === anchor && candidate.url);
+    const ownDirect = own.find(candidate => candidate.kind === 'audio' && !/^blob:/i.test(candidate.url))
+      || own.find(candidate => !/^blob:/i.test(candidate.url));
+    if (ownDirect) return ownDirect;
+    // Streams resolved by a site hook for the page's current video id
+    // (YouTube/Bilibili/Kuaishou) are already verified against that video.
+    const verified = usable.find(candidate => candidate.siteVerified && candidate.url && !/^blob:/i.test(candidate.url));
+    if (verified) return verified;
+    // Same media id as the clicked player (X poster vs. video.twimg.com URL).
+    const token = anchorMediaToken(anchor);
+    if (token) {
+      const related = usable.filter(candidate => candidate.url && !/^blob:/i.test(candidate.url) && urlMatchesAnchorToken(candidate.url, token));
+      if (related.length) return related.find(candidate => candidate.kind === 'audio') || related[0];
+    }
+    // The anchor's own stream (often a MediaSource blob) is still the exact
+    // clicked player; later steps capture its audio directly.
+    const ownAny = own.find(candidate => candidate.srcKind !== 'stream') || own[0];
+    if (ownAny) return ownAny;
+    // No own URL at all: only trust page-wide sniffed candidates when there is
+    // a single player on the page, so ownership is unambiguous.
+    let players = 0;
+    try { players = Array.from(document.querySelectorAll('video,audio')).filter(node => node && node.isConnected).length; } catch (e) { players = 0; }
+    return players <= 1 ? pickAny() : null;
   }
 
-  async function startMediaSummary(item) {
+  async function startMediaSummary(item, options) {
+    if (!(options && options.force) && applyCachedSummary(item, 'media')) return;
     if (!item || item.closed || !item.mediaState) return;
     const state = item.mediaState;
     // Check busy before tearing down the active stream.  Previously a retry
@@ -15441,6 +21410,26 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     state.busy = true;
     state.cancelled = false;
     state.error = '';
+    // Absolute pipeline cap: no media-summary run may leave the spinner alive
+    // forever, regardless of which fetch/capture/ASR step is stuck.
+    state.runToken = (Number(state.runToken) || 0) + 1;
+    const runToken = state.runToken;
+    setTimeout(() => {
+      if (state.runToken !== runToken || !state.busy || state.cancelled || item.closed) return;
+      state.busy = false;
+      state.cancelled = true;
+      state.error = '音视频总结超时（5 分钟），请检查网络/媒体转写接口，或稍后重试。';
+      try {
+        if (item.ui && item.ui.mediaOut) {
+          item.ui.mediaOut.classList.remove('streaming');
+          item.ui.mediaOut.textContent = state.error;
+          item.ui.mediaOut.dataset.tone = 'bad';
+        }
+        if (item.ui && item.ui.mediaStatus) item.ui.mediaStatus.textContent = '总结超时';
+        publishSidePanel(item, '总结超时', 'bad');
+        revealSummaryWindow(item);
+      } catch (e) { /* ignore */ }
+    }, 300000);
     state.answer = '';
     state.transcript = '';
     state.transcriptCues = [];
@@ -15452,7 +21441,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       : (item.anchorVideo && item.anchorVideo.isConnected ? item.anchorVideo : null);
     if (anchorVideo) state.anchorVideo = anchorVideo;
     const douyinHost = /douyin\.com|iesdouyin\.com/i.test(location.hostname);
-    const targetAwemeId = douyinHost ? currentDouyinAwemeId(anchorVideo) : '';
+    const targetAwemeId = douyinHost ? (currentDouyinAwemeId(anchorVideo) || douyinModalClipId()) : '';
     state.boundAwemeId = targetAwemeId;
     updateSummarySubtitleButton(item);
     if (typeof markSummaryStep === 'function') markSummaryStep(item, 'media', 0, 'active');
@@ -15479,6 +21468,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         duration: Number(anchorVideo && anchorVideo.duration) || 0,
         title: document.title || '',
         visible: false,
+        paired: true,
         boundAwemeId: targetAwemeId
       });
     }
@@ -15491,7 +21481,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       updateSummaryLoading(item, 14, '正在解析快手视频地址…');
       const resolved = await requestKuaishouResolve(location.href);
       if (resolved && resolved.url) {
-        state.list.unshift({ element: null, kind: 'video', url: resolved.url, srcKind: 'direct', duration: Number(resolved.duration) || 0, title: resolved.title || document.title || '', visible: true });
+        state.list.unshift({ element: null, kind: 'video', url: resolved.url, srcKind: 'direct', duration: Number(resolved.duration) || 0, title: resolved.title || document.title || '', visible: true, siteVerified: true });
         state.textMode = false;
       }
     }
@@ -15514,7 +21504,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         state.textMode = false;
       }
       if (biliAudio) {
-        state.list.unshift({ element: null, kind: 'audio', url: biliAudio, srcKind: 'direct', duration: 0, title: document.title || '', visible: true });
+        state.list.unshift({ element: null, kind: 'audio', url: biliAudio, srcKind: 'direct', duration: 0, title: document.title || '', visible: true, siteVerified: true });
         state.textMode = false;
       }
     }
@@ -15525,7 +21515,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         ytAudio = await youtubeAudioFromPage();
       }
       if (ytAudio) {
-        state.list.unshift({ element: null, kind: 'audio', url: ytAudio, srcKind: 'direct', duration: 0, title: document.title || '', visible: true });
+        state.list.unshift({ element: null, kind: 'audio', url: ytAudio, srcKind: 'direct', duration: 0, title: document.title || '', visible: true, siteVerified: true });
         state.textMode = false;
       }
     }
@@ -15556,9 +21546,9 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
     if (typeof setSummaryEstimate === 'function') setSummaryEstimate(item, candidate.duration ? Math.max(20, Math.min(300, candidate.duration / 8 + 20)) : 60);
     if (item.ui && item.ui.mediaDownload) item.ui.mediaDownload.hidden = true;
     if (item.ui && item.ui.mediaAudioDownload) item.ui.mediaAudioDownload.hidden = true;
-    if (/douyin\.com/i.test(location.hostname) && (!candidate.url || candidate.srcKind === 'blob' || candidate.srcKind === 'stream')) {
+    if (/douyin\.com|iesdouyin\.com/i.test(location.hostname) && (!candidate.url || candidate.srcKind === 'blob' || candidate.srcKind === 'stream')) {
       updateSummaryLoading(item, 16, '正在读取抖音详情并优先解析音频…');
-      const currentId = state.boundAwemeId || currentDouyinAwemeId(anchorVideo);
+      const currentId = state.boundAwemeId || currentDouyinAwemeId(anchorVideo) || douyinModalClipId();
       // Capture the exact player's SourceBuffer bytes now, before a 9–12 second
       // detail request gives the recommendation feed time to replace the node.
       // This snapshot is still the clicked clip even if playback advances.
@@ -15569,8 +21559,16 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       // that case was why some detail pages fell back to the MSE blob and never
       // exposed the direct MP4 download URL.
       let canonicalVideoPage = false;
-      try { canonicalVideoPage = /\/video\/\d+/.test(location.pathname); } catch (e) { /* ignore */ }
-      const detail = (currentId || canonicalVideoPage) ? await requestDouyinDetail(currentId, anchorVideo) : null;
+      try {
+        canonicalVideoPage = /\/video\/\d+/.test(location.pathname)
+          || /[?&](?:modal_id|aweme_id)=\d{10,}/.test(location.search);
+      } catch (e) { /* ignore */ }
+      // Douyin recommendation/search feeds (/jingxuan and similar) keep no clip
+      // id in the address bar.  Skipping the request there meant the only
+      // fallbacks were the unstable MSE blob and the generic sniffer.  The
+      // MAIN-world hook now resolves the marked player's id (React/DOM props,
+      // latest API request) and the reply is bound by duration below.
+      const detail = await requestDouyinDetail(currentId, anchorVideo);
       // A Douyin detail response's `music.play_url` is usually the background
       // music, not the spoken audio.  Use the real video stream (or the exact
       // player's MSE/audio request) and never substitute background music for
@@ -15635,49 +21633,74 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       meta.textContent = [identity, candidate.duration ? '时长 ' + Math.round(candidate.duration) + ' 秒' : ''].filter(Boolean).join(' · ');
     }
     try {
-      let payload = { kind: candidate.kind === 'audio' ? 'audio' : 'video', prompt: candidate.kind === 'audio' ? (aiConfig.mediaAudioPrompt || MEDIA_AUDIO_PROMPT) : (aiConfig.mediaVideoPrompt || MEDIA_VIDEO_PROMPT) };
+      let payload = {
+        kind: candidate.kind === 'audio' ? 'audio' : 'video',
+        prompt: candidate.kind === 'audio' ? (aiConfig.mediaAudioPrompt || MEDIA_AUDIO_PROMPT) : (aiConfig.mediaVideoPrompt || MEDIA_VIDEO_PROMPT),
+        duration: finiteDuration(candidate.duration) || finiteDuration(anchorVideo && anchorVideo.duration) || 0
+      };
       if (candidate.kind === 'audio' && candidate.srcKind !== 'blob' && candidate.srcKind !== 'stream') {
         if (status) status.textContent = '正在离线解码并分段转写音频…';
         updateSummaryLoading(item, 32, '正在离线解码并分段转写音频…');
         if (typeof markSummaryStep === 'function') markSummaryStepLabel(item, 'media', '语音转写', 'active');
-        const remote = await requestRemoteTranscript(candidate);
+        const remote = await requestRemoteTranscript(candidate, seconds => {
+          if (status) status.textContent = '正在远程转写音频…已等待 ' + seconds + ' 秒';
+          updateSummaryLoading(item, 35, '正在远程转写音频…已等待 ' + seconds + ' 秒');
+        });
         if (remote && remote.ok && remote.text) {
-          payload = { kind: 'audio', transcript: remote.text, returnTranscript: true, prompt: aiConfig.mediaAudioPrompt || MEDIA_AUDIO_PROMPT };
+          payload = {
+            kind: 'audio', transcript: remote.text, returnTranscript: true, prompt: aiConfig.mediaAudioPrompt || MEDIA_AUDIO_PROMPT,
+            cues: remoteTranscriptCues(remote),
+            duration: Number(remote.duration) || finiteDuration(candidate.duration) || 0
+          };
           if (meta) meta.textContent = '音频已分段转写 · ' + remote.chunks + ' 段 · ' + Math.round(remote.duration || 0) + ' 秒';
           updateSummaryLoading(item, 68, '音频转写完成，正在生成总结…');
         } else {
           // Never put a multi-megabyte data URL into chrome.runtime.sendMessage.
           // Direct media URLs are fetched by the background worker itself.
-          payload = { kind: 'audio', url: candidate.url, returnTranscript: true, prompt: aiConfig.mediaAudioPrompt || MEDIA_AUDIO_PROMPT };
+          payload = { kind: 'audio', url: candidate.url, returnTranscript: true, prompt: aiConfig.mediaAudioPrompt || MEDIA_AUDIO_PROMPT, duration: finiteDuration(candidate.duration) || 0 };
           if (meta) meta.textContent = '音频地址已获取，交给后台下载并转写…';
           updateSummaryLoading(item, 55, '音频地址已获取，正在后台下载并转写…');
         }
       }
       if (candidate.kind === 'video') {
+        updateSummaryLoading(item, 22, '正在准备视频音轨…');
         if (status) status.textContent = candidate.srcKind === 'blob' ? '正在读取本地视频…' : (candidate.srcKind === 'hls' ? '正在下载 HLS 视频…' : '正在下载视频…');
         if (progress) progress.style.width = '28%';
+        const douyinStrictAudio = /douyin\.com|iesdouyin\.com/i.test(location.hostname);
         const boundAudioCandidates = (state.list || []).filter(entry => !entry.unbound
           && entry.kind === 'audio'
           && entry.url
           && entry.srcKind !== 'blob'
           && entry.srcKind !== 'stream'
-          && (!state.boundAwemeId || entry.boundAwemeId === state.boundAwemeId || entry.element === anchorVideo)).slice(0, 4);
+          && (douyinStrictAudio
+            ? ((state.boundAwemeId && entry.boundAwemeId === state.boundAwemeId) || entry.paired || entry.element === anchorVideo)
+            : (!state.boundAwemeId || entry.boundAwemeId === state.boundAwemeId || entry.element === anchorVideo))).slice(0, douyinStrictAudio ? 2 : 4);
         const boundAudioCandidate = boundAudioCandidates[0] || null;
-        const expectedDuration = Number(candidate.duration) || Number(anchorVideo && anchorVideo.duration) || 0;
+        const expectedDuration = finiteDuration(candidate.duration) || finiteDuration(anchorVideo && anchorVideo.duration);
         let audio = null;
         let audioTranscript = '';
+        let audioTranscriptCues = [];
+        let audioTranscriptDuration = 0;
+        let remoteFailure = '';
         for (const audioEntry of boundAudioCandidates) {
           if (audio || audioTranscript) break;
+          if (state.cancelled || state.runToken !== runToken || item.closed) { state.busy = false; return; }
           if (status) status.textContent = expectedDuration > 600 ? '正在远程分段转写当前视频音轨…' : '正在读取当前视频的独立音轨…';
           updateSummaryLoading(item, 30, expectedDuration > 600 ? '正在远程分段转写当前视频音轨…' : '正在读取当前视频的独立音轨…');
-          // Long videos (20–40 min) cannot pass a multi-megabyte data URL
-          // through chrome.runtime.sendMessage.  Let the offscreen worker
-          // download the audio URL itself and return transcript segments.
-          const remote = await requestRemoteTranscript(audioEntry);
+          // Bound audio entries are a single verified track; do not let one
+          // stuck request block the direct-URL fallback for three minutes.
+          const remote = await requestRemoteTranscript(audioEntry, seconds => {
+            if (status) status.textContent = '正在远程转写当前视频音轨…已等待 ' + seconds + ' 秒';
+            updateSummaryLoading(item, 35, '正在远程转写当前视频音轨…已等待 ' + seconds + ' 秒');
+          }, 90000);
+          if (state.cancelled || state.runToken !== runToken || item.closed) { state.busy = false; return; }
+          if (remote && !remote.ok) remoteFailure = String(remote.detail || remote.reason || '');
           if (remote && remote.ok && remote.text) {
             const remoteDuration = Number(remote.duration) || 0;
             if (!expectedDuration || !remoteDuration || Math.abs(remoteDuration - expectedDuration) < 3) {
               audioTranscript = remote.text;
+              audioTranscriptCues = remoteTranscriptCues(remote);
+              audioTranscriptDuration = remoteDuration;
               if (meta) meta.textContent = '音频已分段转写 · ' + remote.chunks + ' 段 · ' + Math.round(remoteDuration || 0) + ' 秒';
               updateSummaryLoading(item, 68, '音频转写完成，正在生成总结…');
               break;
@@ -15687,18 +21710,108 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
           if (attempt && (!expectedDuration || !Number(attempt.duration)
             || Math.abs(Number(attempt.duration) - expectedDuration) < 3)) audio = attempt;
         }
-        if (!audio && !audioTranscript) audio = await extractAudioFromVideo(candidate);
+        // Douyin's player is MSE: its audio can be rebuilt from the captured
+        // SourceBuffer bytes in seconds, and the detail API also exposes small
+        // muxed renditions.  The generic "download the current video, then
+        // decode it" path is never worth it there — it fetched a full-quality
+        // MP4 (hundreds of MB) and burned a 3-minute timeout before any of the
+        // fast paths got a chance to run.
+        const isDouyinPage = /douyin\.com|iesdouyin\.com/i.test(location.hostname);
+        // Prefer the site's independent audio stream.  On Twitter/YouTube this
+        // is a few MB even when the muxed video is too large or contains a
+        // codec the browser cannot decode.  Douyin has its own block below.
+        if (!audio && !audioTranscript && !isDouyinPage) {
+          if (status) status.textContent = '正在优先读取独立音轨并远程转写…';
+          updateSummaryLoading(item, 34, '正在优先读取独立音轨…');
+          const directAudio = await requestDescriptorTranscript(item, expectedDuration, 1);
+          if (directAudio && directAudio.ok && directAudio.text) {
+            audioTranscript = directAudio.text;
+            audioTranscriptCues = remoteTranscriptCues(directAudio);
+            audioTranscriptDuration = finiteDuration(directAudio.duration) || 0;
+            if (meta) meta.textContent = '独立音轨已转写 · ' + (directAudio.chunks || 0) + ' 段 · ' + Math.round(finiteDuration(directAudio.duration) || expectedDuration) + ' 秒';
+            updateSummaryLoading(item, 68, '音轨转写完成，正在生成总结…');
+          } else if (directAudio) {
+            remoteFailure = String(directAudio.detail || directAudio.reason || '未知原因');
+            if (status) status.textContent = '独立音轨转写未完成（' + remoteFailure + '），正在尝试本地音频…';
+            updateSummaryLoading(item, 30, '独立音轨转写未完成，正在尝试本地音频…');
+          }
+        }
+        if (!audio && !audioTranscript && !isDouyinPage
+          && candidate.kind === 'video' && candidate.url && /^https?:/i.test(candidate.url)
+          && candidate.srcKind !== 'dash' && candidate.srcKind !== 'stream') {
+          // Direct audio extraction beats recording the player: the offscreen
+          // decoder downloads the media (with the page Referer, up to 110 MB),
+          // decodes the audio track at 16 kHz and transcribes fixed chunks.
+          // Background 4x/5x capture stalled for minutes on long videos and
+          // often never produced a usable audio track, so it is a last resort.
+          if (status) status.textContent = '正在直接提取视频音轨…';
+          updateSummaryLoading(item, 38, '正在直接提取视频音轨…');
+          const directVideo = await requestRemoteTranscript({
+            url: candidate.url,
+            referer: candidate.referer || location.href,
+            maxBytes: 110 * 1024 * 1024,
+            duration: expectedDuration
+          }, seconds => {
+            if (!item || item.closed || state.cancelled || state.runToken !== runToken) return;
+            if (status) status.textContent = '正在直接提取视频音轨…已等待 ' + seconds + ' 秒';
+            updateSummaryLoading(item, 38 + Math.min(20, Math.round(seconds / 6)), '正在直接提取视频音轨…已等待 ' + seconds + ' 秒');
+          }, 270000);
+          if (state.cancelled || state.runToken !== runToken || item.closed) { state.busy = false; return; }
+          if (directVideo && directVideo.ok && directVideo.text) {
+            audioTranscript = directVideo.text;
+            audioTranscriptCues = remoteTranscriptCues(directVideo);
+            audioTranscriptDuration = finiteDuration(directVideo.duration) || 0;
+            if (meta) meta.textContent = '已从视频直链提取音轨 · ' + (directVideo.chunks || 0) + ' 段 · ' + Math.round(finiteDuration(directVideo.duration) || expectedDuration) + ' 秒';
+            if (status) status.textContent = '音轨提取完成，正在生成总结…';
+            updateSummaryLoading(item, 68, '音轨提取完成，正在生成总结…');
+          }
+        }
+        if (!audio && !audioTranscript && !isDouyinPage && expectedDuration > 1200) {
+          // Do not start a multi-minute real-time capture for a long video.
+          throw new Error('视频较长（' + Math.round(expectedDuration / 60) + ' 分钟），远程转写未成功：'
+            + (remoteFailure || '站点没有暴露可转写音轨')
+            + '。请检查设置中的媒体转写接口/Key，或改用较短片段。');
+        }
+        if (!audio && !audioTranscript && !isDouyinPage) {
+          const localStarted = Date.now();
+          const localTicker = setInterval(() => {
+            if (state.cancelled || item.closed) return;
+            const waited = Math.round((Date.now() - localStarted) / 1000);
+            if (status) status.textContent = '正在本地解码/采集视频音轨…已等待 ' + waited + ' 秒（最多约 3 分钟）';
+            updateSummaryLoading(item, 38, '正在本地解码/采集视频音轨…已等待 ' + waited + ' 秒');
+          }, 15000);
+          try {
+            // A MediaSource blob has no file behind it.  For non-Douyin pages the
+            // fetch is normally fast, but cap it so a broken blob cannot hang
+            // the whole summary.
+            audio = await Promise.race([
+              extractAudioFromVideo(candidate),
+              new Promise((resolve, reject) => setTimeout(() => reject(new Error('本地音频准备超时')), 200000))
+            ]);
+          } finally { clearInterval(localTicker); }
+        }
         if (state.cancelled || item.closed) { state.busy = false; return; }
-        if (!audio && /douyin\.com|iesdouyin\.com/i.test(location.hostname)) {
+        if (!audio && isDouyinPage) {
           // The player is MSE: its blob URL has no file behind it, but the
           // MAIN-world hook has the SourceBuffer bytes.  Reconstruct a local
           // audio blob before trying to clone the player.
-          if (status) status.textContent = '正在读取 MSE 音轨分片…';
-          updateSummaryLoading(item, 34, '正在读取 MSE 音轨分片…');
-          const mseChunks = state.mseChunksPromise
+          if (status) status.textContent = '正在读取抖音 MSE 音轨分片…';
+          updateSummaryLoading(item, 34, '正在读取抖音 MSE 音轨分片…');
+          let mseChunks = state.mseChunksPromise
             ? await state.mseChunksPromise
             : await requestDouyinMseChunks((candidate.element || anchorVideo) && (candidate.element || anchorVideo).currentSrc || '');
           state.mseChunksPromise = null;
+          // The snapshot taken before the detail request may have missed the
+          // player: the feed could have swapped the blob URL or the first read
+          // happened before the MediaSource owner was registered.  Retry once
+          // against the live player's current blob URL before giving up.
+          if (!mseChunks.length) {
+            const liveElement = candidate.element && candidate.element.isConnected ? candidate.element : anchorVideo;
+            const liveBlob = String(liveElement && (liveElement.currentSrc || liveElement.src) || '');
+            if (/^blob:/i.test(liveBlob)) {
+              mseChunks = await requestDouyinMseChunks(liveBlob);
+            }
+          }
           if (mseChunks.length) {
             if (status) status.textContent = '正在离线解码 MSE 音轨…';
             updateSummaryLoading(item, 38, '正在离线解码 MSE 音轨…');
@@ -15713,7 +21826,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
             && entry.url
             && entry.srcKind !== 'blob'
             && entry.srcKind !== 'stream'
-            && (!state.boundAwemeId || entry.boundAwemeId === state.boundAwemeId || entry.element === anchorVideo));
+            && ((state.boundAwemeId && entry.boundAwemeId === state.boundAwemeId) || entry.paired || entry.element === anchorVideo));
           if (!audio && audioCandidate && audioCandidate !== boundAudioCandidate) {
             if (status) status.textContent = '发现独立音频流，正在解码音频…';
             updateSummaryLoading(item, 40, '发现独立音频流，正在解码…');
@@ -15725,7 +21838,7 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
           // The audio URL is small and can be transcribed directly by the
           // background worker even when the page's AudioContext cannot decode
           // the container locally.
-          payload = { kind: 'audio', url: boundAudioCandidate.url, returnTranscript: true, prompt: aiConfig.mediaAudioPrompt || MEDIA_AUDIO_PROMPT };
+          payload = { kind: 'audio', url: boundAudioCandidate.url, returnTranscript: true, prompt: aiConfig.mediaAudioPrompt || MEDIA_AUDIO_PROMPT, duration: expectedDuration || 0 };
           if (status) status.textContent = '已取得当前视频音轨，正在交给后台转写…';
           updateSummaryLoading(item, 48, '已取得当前视频音轨，正在交给后台转写…');
           if (meta) meta.textContent = '已取得当前视频的独立音轨 · 正在转写…';
@@ -15738,6 +21851,32 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         const captureElement = candidate.element && candidate.element.isConnected
           ? candidate.element
           : (/douyin\.com|iesdouyin\.com/i.test(location.hostname) ? findCaptureVideoElement() : null);
+        // Before any real-time capture: ask the site hook for the direct MP4
+        // and transcribe its audio in the offscreen decoder.  This is the
+        // difference between "works in seconds" and "4x capture hangs".
+        if (!audio && !audioTranscript && payload.kind !== 'audio'
+          && /douyin\.com|iesdouyin\.com/i.test(location.hostname)) {
+          if (status) status.textContent = '正在从抖音直链提取音轨（无需录屏）…';
+          updateSummaryLoading(item, 40, '正在从抖音直链提取音轨…');
+          const direct = await requestDescriptorTranscript(item, expectedDuration, 2, {
+            timeoutMs: 90000,
+            cancelled: () => !!state.cancelled || state.runToken !== runToken || !!item.closed,
+            onSlow: seconds => {
+              if (!item || item.closed || state.cancelled) return;
+              if (status) status.textContent = '正在从抖音直链提取音轨…已等待 ' + seconds + ' 秒';
+              updateSummaryLoading(item, 40 + Math.min(22, Math.round(seconds / 4)), '正在从抖音直链提取音轨…已等待 ' + seconds + ' 秒');
+            }
+          });
+          if (state.cancelled || item.closed) { state.busy = false; return; }
+          if (direct && direct.ok && direct.text) {
+            audioTranscript = direct.text;
+            audioTranscriptCues = remoteTranscriptCues(direct);
+            audioTranscriptDuration = finiteDuration(direct.duration) || 0;
+            if (meta) meta.textContent = '已从视频直链离线转写 · ' + (direct.chunks || 0) + ' 段 · ' + Math.round(finiteDuration(direct.duration) || expectedDuration) + ' 秒';
+            updateSummaryLoading(item, 68, '音轨转写完成，正在生成总结…');
+            if (status) status.textContent = '音轨转写完成，正在生成总结…';
+          }
+        }
         let backgroundVideo = null;
         const captureSpeed = Math.max(2, Math.min(8, Number(settings.captureRate) || 4));
         if (!audio && !audioTranscript && payload.kind !== 'audio' && captureElement && String(captureElement.tagName || '').toUpperCase() === 'VIDEO') {
@@ -15784,12 +21923,20 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
           }
         }
         if (audioTranscript) {
-          payload = { kind: 'audio', transcript: audioTranscript, returnTranscript: true, prompt: aiConfig.mediaAudioPrompt || MEDIA_AUDIO_PROMPT };
+          payload = { kind: 'audio', transcript: audioTranscript, returnTranscript: true, prompt: aiConfig.mediaAudioPrompt || MEDIA_AUDIO_PROMPT,
+            cues: audioTranscriptCues,
+            duration: audioTranscriptDuration || expectedDuration || 0
+          };
           state.candidate.kind = 'audio';
           updateSummaryLoading(item, 68, '音轨转写完成，正在生成总结…');
           if (status) status.textContent = '音轨转写完成，正在生成总结…';
         } else if (audio) {
-          payload = { kind: 'audio', dataUrl: audio.dataUrl, audioChunks: audio.chunks || [audio.dataUrl], returnTranscript: true, prompt: aiConfig.mediaAudioPrompt || MEDIA_AUDIO_PROMPT };
+          payload = {
+            kind: 'audio', dataUrl: audio.dataUrl, audioChunks: audio.chunks || [audio.dataUrl], returnTranscript: true,
+            prompt: aiConfig.mediaAudioPrompt || MEDIA_AUDIO_PROMPT,
+            duration: Number(audio.duration) || 0,
+            chunkSeconds: 300
+          };
           state.candidate.kind = 'audio';
           updateSummaryLoading(item, 58, '音频提取完成，正在上传到硅基流动…');
           if (meta && audio.duration) meta.textContent = '本地音轨已转为 WAV · ' + Math.round(audio.duration) + ' 秒';
@@ -15884,8 +22031,17 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
       }
       if (result.transcript) {
         state.transcript = String(result.transcript || '');
-        state.transcriptCues = Array.isArray(result.cues) ? result.cues : [];
-        state.transcriptDuration = Number(result.duration) || Number(state.candidate && state.candidate.duration) || 0;
+        // Prefer the cues handed back by the background (remote transcripts);
+        // otherwise rebuild them from the ASR chunk texts so the summary has a
+        // real [mm:ss] timeline instead of no timing data at all.
+        const resultCues = Array.isArray(result.cues) && result.cues.length
+          ? result.cues
+          : (Array.isArray(result.parts) && result.parts.length
+            ? summaryCuesFromChunks(result.parts, result.chunkSeconds, result.duration)
+            : []);
+        state.transcriptCues = resultCues;
+        const cueEnd = resultCues.reduce((max, cue) => Math.max(max, Number(cue && cue.end) || Number(cue && cue.start) || 0), 0);
+        state.transcriptDuration = Number(result.duration) || Number(state.candidate && state.candidate.duration) || Math.round(cueEnd) || 0;
         updateSummarySubtitleButton(item);
         if (status) status.textContent = 'ASR 转写完成，正在生成总结…';
         if (meta) meta.textContent = 'ASR 已得到 ' + state.transcript.length + ' 字，正在交给文本模型…';
@@ -15894,8 +22050,9 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
         return;
       }
       state.answer = String(result.text || '');
+      rememberSummary(item, 'media', state.answer);
       if (typeof markSummaryStep === 'function') markSummaryStepLabel(item, 'media', 'AI 总结', 'done');
-      if (out) { out.classList.remove('streaming'); out.classList.add('markdown'); out.innerHTML = markdownToHtml(state.answer); out.dataset.tone = 'good'; }
+      if (out) { out.classList.remove('streaming'); out.classList.add('markdown'); out.innerHTML = renderSummaryMarkdown(state.answer); decorateSummaryTimestamps(item, out); out.dataset.tone = 'good'; }
       const elapsed = state.startedAt ? Math.max(0.1, (Date.now() - state.startedAt) / 1000).toFixed(1) : '';
       if (status) status.textContent = '已加载完成' + (elapsed ? ' · 耗时 ' + elapsed + ' 秒' : '');
       if (progress) progress.style.width = '100%';
@@ -15916,10 +22073,364 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
   }
 
 
-})(); 
+  // Dependencies for the separately loaded summary-formatting bundle.
+  try {
+    window.__LPS_SF_DEPS__ = { toast, findActiveVideoElement, collectSummaryHeadings };
+  } catch (e) { /* ignore */ }
+  // Test hook: lets the e2e render a long image from fixed markdown.
+  try {
+    window.__LPS_TEST__ = {
+      exportSummaryLongImage,
+      summaryLongImageBlocks,
+      stripSummaryMarkdownInline,
+      copyImageToClipboard,
+      // Opens a summary window with the real follow-up composer so the e2e can
+      // click the 追问 button exactly like a user does.
+      // Types into the composer and clicks 追问 the way a user does: the click
+      // still travels through every capture-phase listener in the composer.
+      followupClickForTest: (text) => {
+        const root = shell && shell.root ? shell.root : null;
+        if (!root) return { ok: false, reason: 'no-root' };
+        const input = root.querySelector('.followup-input');
+        const send = root.querySelector('.followup-send');
+        if (!input || !send) return { ok: false, reason: 'no-composer' };
+        input.focus();
+        input.value = String(text || '这个结论的适用范围是什么？');
+        input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        send.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true, cancelable: true }));
+        const box = input.closest('.followup-box');
+        const turns = box ? Array.prototype.map.call(box.querySelectorAll('.followup-turn'), node => (node.textContent || '').slice(0, 40)) : [];
+        return { ok: true, value: input.value, turns };
+      },
+      // Runs the real OCR pipeline for the image at a page point and returns
+      // what the overlay ended up showing.
+      // Opens the in-page settings panel so the e2e can verify the OCR tools.
+      openSettingsForTest: () => {
+        const item = openWindow('', '设置测试', null, undefined, { bare: true });
+        if (!item) return { ok: false };
+        openPanel(item, 'settings');
+        const panel = item.ui && item.ui.panel;
+        if (!panel) return { ok: false };
+        return {
+          ok: true,
+          hasList: !!panel.querySelector('[data-action="ocrListModels"]'),
+          hasTest: !!panel.querySelector('[data-action="ocrTest"]'),
+          hasSelect: !!panel.querySelector('[data-ocr-model-select]'),
+          textInputs: panel.querySelectorAll('.settings-ocr-tools input[type="text"]').length,
+          hasDatalist: !!panel.querySelector('#ocrModelOptions'),
+          hasSearch: !!panel.querySelector('[data-ocr-model-input]'),
+          ocrGroup: Array.from(panel.querySelectorAll('.settings-nav-item')).some(node => String(node.textContent || '').indexOf('OCR') >= 0)
+        };
+      },
+      summaryCollapseForTest: dockSide => {
+        const item = windows[windows.length - 1];
+        if (!item || !item.ui || !item.ui.win) return { ok: false, reason: 'no-window' };
+        if (dockSide === 'left' || dockSide === 'right') settings.summaryDock = dockSide;
+        // A previously collapsed window has to be brought back first.
+        if (item.summaryCollapsed) {
+          item.summaryCollapsed = false;
+          item.summaryHidden = false;
+          item.ui.win.style.display = '';
+          item.ui.win.style.transform = '';
+          item.ui.win.style.opacity = '';
+          if (item.ui.summaryEdgeTab) {
+            item.ui.summaryEdgeTab.hidden = true;
+            item.ui.summaryEdgeTab.style.setProperty('display', 'none', 'important');
+          }
+        }
+        // The collapse control lives in the panel head, so make sure a panel
+        // exists before measuring the animation.
+        if (typeof openPanel === 'function') { try { openPanel(item, 'settings'); } catch (e) { /* ignore */ } }
+        if (typeof installSummaryEdgeCollapse === 'function') {
+          try { installSummaryEdgeCollapse(item); } catch (e) { /* ignore */ }
+        }
+        applySummaryWindow(item, true);
+        const win = item.ui.win;
+        const before = win.getBoundingClientRect();
+        const button = item.ui.summaryCollapseBtn
+          || (item.ui.panel && item.ui.panel.querySelector('.panel-collapse'));
+        if (!button) return { ok: false, reason: 'no-button' };
+        button.click();
+        const match = /translateX\((-?[\d.]+)px\)/.exec(String(win.style.transform || ''));
+        const tab = item.ui.summaryEdgeTab;
+        return {
+          ok: true,
+          beforeLeft: Math.round(before.left),
+          beforeWidth: Math.round(before.width),
+          vw: window.innerWidth,
+          transform: String(win.style.transform || ''),
+          dx: match ? Number(match[1]) : null,
+          tabSide: tab ? String(tab.dataset.side || '') : ''
+        };
+      },
+      ocrProgressStateForTest: () => ({ present: !!(ocrProgressEl && ocrProgressEl.isConnected) }),
+      // Sizes of the floating buttons (the shadow root is closed).
+      overlayButtonsForTest: () => {
+        const box = node => {
+          if (!node) return null;
+          const rect = node.getBoundingClientRect();
+          const style = getComputedStyle(node);
+          return {
+            height: Math.round(rect.height * 10) / 10,
+            width: Math.round(rect.width * 10) / 10,
+            font: parseFloat(style.fontSize) || 0
+          };
+        };
+        return {
+          ocr: box(ocrButton && ocrButton.isConnected ? ocrButton : null),
+          ocrScale: overlayButtonScale('ocrButtonScale'),
+          videoScale: overlayButtonScale('videoButtonScale'),
+          video: [videoAIButton, videoAIDownloadButton]
+            .filter(node => node && node.isConnected)
+            .map(node => box(node))
+        };
+      },
+      // Image viewer state (the shadow root is closed, so the e2e needs this).
+      imageViewerStateForTest: () => {
+        const item = windows.filter(w => w && w.imageMode && !w.closed).pop();
+        if (!item || !item.ui) return { present: false };
+        const img = item.ui.imageEl;
+        return {
+          present: !!(img && img.classList.contains('ready')),
+          src: img ? String(img.src || '') : '',
+          naturalW: Number(item.imageNaturalW) || 0,
+          naturalH: Number(item.imageNaturalH) || 0,
+          candidates: Array.isArray(item.imageCandidates) ? item.imageCandidates.slice(0, 6) : [],
+          meta: item.ui.imageMeta ? String(item.ui.imageMeta.textContent || '') : ''
+        };
+      },
+      // Measures the local compressor: bytes, dimensions and elapsed ms.
+      ocrCompressForTest: async (sourceDataUrl, provider) => {
+        const started = performance.now();
+        const out = await normalizeOcrPayload(String(sourceDataUrl || ''), provider || 'siliconflow');
+        return {
+          bytes: out.bytes || 0,
+          sourceBytes: out.sourceBytes || 0,
+          width: out.width || 0,
+          height: out.height || 0,
+          ms: Math.round(performance.now() - started),
+          prefix: String(out.dataUrl || '').slice(0, 24)
+        };
+      },
+      ocrDialogMetricsForTest: () => {
+        const box = shell && shell.root ? shell.root.querySelector('.ldp-ocr-backdrop') : null;
+        if (!box) return { present: false };
+        const center = node => {
+          if (!node) return null;
+          const rect = node.getBoundingClientRect();
+          return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, w: rect.width, h: rect.height };
+        };
+        const card = box.querySelector('.ldp-ocr-card');
+        const row = box.querySelector('.ldp-ocr-line-row');
+        const text = box.querySelector('.ldp-ocr-line-text');
+        const copy = box.querySelector('.ldp-ocr-copy');
+        const selection = (function () {
+          try {
+            const root = shell.root;
+            if (root && typeof root.getSelection === 'function') return String(root.getSelection() || '');
+          } catch (e) { /* ignore */ }
+          try { return String(window.getSelection() || ''); } catch (e) { return ''; }
+        })();
+        return {
+          present: true,
+          card: card ? { w: card.getBoundingClientRect().width, h: card.getBoundingClientRect().height } : null,
+          rows: box.querySelectorAll('.ldp-ocr-line-row').length,
+          paneFont: (function () {
+            const pane = box.querySelector('.ldp-ocr-text-pane');
+            return pane ? parseFloat(getComputedStyle(pane).fontSize) || 0 : 0;
+          })(),
+          copy: center(copy),
+          copyText: copy ? String(copy.textContent || '') : '',
+          close: center(box.querySelector('.ldp-ocr-close')),
+          fontUp: center(box.querySelector('.ldp-ocr-font-up')),
+          fontDown: center(box.querySelector('.ldp-ocr-font-down')),
+          mergeBtn: center(box.querySelector('.ldp-ocr-merge')),
+          cleanBtn: center(box.querySelector('.ldp-ocr-clean')),
+          resetBtn: center(box.querySelector('.ldp-ocr-reset')),
+          mark: center(box.querySelector('.ldp-ocr-mark')),
+          grip: center(box.querySelector('.ldp-ocr-grip')),
+          row: center(row),
+          pointerEvents: text ? getComputedStyle(text).pointerEvents : '',
+          userSelect: text ? getComputedStyle(text).userSelect || getComputedStyle(text).webkitUserSelect : '',
+          selection,
+          debug: (function () {
+            try {
+              const root = shell.root;
+              const sel = root.getSelection ? root.getSelection() : null;
+              const docSel = window.getSelection();
+              const range = document.createRange();
+              const probe = box.querySelector('.ldp-ocr-line-text');
+              if (probe) { range.selectNodeContents(probe); }
+              return {
+                rootSelType: sel ? sel.type : 'none',
+                rootRangeCount: sel ? sel.rangeCount : 0,
+                docSelType: docSel ? docSel.type : 'none',
+                docRangeCount: docSel ? docSel.rangeCount : 0,
+                computedUserSelect: probe ? getComputedStyle(probe).userSelect : '',
+                hit: (function () {
+                  const r = probe ? probe.getBoundingClientRect() : null;
+                  if (!r) return '';
+                  const node = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                  return node ? String(node.tagName || '') : '';
+                })()
+              };
+            } catch (e) { return { error: String((e && e.message) || e) }; }
+          })()
+        };
+      },
+      ocrDialogStateForTest: () => {
+        const box = shell && shell.root ? shell.root.querySelector('.ldp-ocr-backdrop') : null;
+        if (!box) return { present: false };
+        const picture = box.querySelector('.ldp-ocr-picture');
+        return {
+          present: true,
+          rows: box.querySelectorAll('.ldp-ocr-line-row').length,
+          paneFont: (function () {
+            const pane = box.querySelector('.ldp-ocr-text-pane');
+            return pane ? parseFloat(getComputedStyle(pane).fontSize) || 0 : 0;
+          })(),
+          texts: Array.from(box.querySelectorAll('.ldp-ocr-line-text')).map(node => node.textContent),
+          hasCopy: !!box.querySelector('.ldp-ocr-copy'),
+          hasMark: !!box.querySelector('.ldp-ocr-mark'),
+          hasTools: !!box.querySelector('.ldp-ocr-merge'),
+          hasFontUp: !!box.querySelector('.ldp-ocr-font-up'),
+          picture: picture ? String(picture.src || '').slice(0, 40) : '',
+          pictureLoaded: !!(picture && picture.complete && picture.naturalWidth > 0)
+        };
+      },
+      // Clicks 在图片上标注 so the geometry tests can measure the overlay.
+      ocrMarkOnImageForTest: () => {
+        // The dialog no longer exposes this; the geometry suites still measure
+        // the placement maths through this hook.
+        if (!item_ocr_last) return false;
+        closeOcrDialog();
+        renderOcrLayer(item_ocr_last.img, { blocks: item_ocr_last.blocks, width: Number(item_ocr_last.img.naturalWidth) || 0 });
+        return true;
+      },
+      ocrCloseDialogForTest: () => {
+        const button = shell && shell.root ? shell.root.querySelector('.ldp-ocr-close') : null;
+        if (button) button.click();
+        return !(shell && shell.root && shell.root.querySelector('.ldp-ocr-backdrop'));
+      },
+      ocrDetectLinesForTest: selectorOrId => {
+        // Works before any OCR has run: fall back to the first <img> on screen.
+        let img = ocrLayerData ? ocrLayerData.img : ocrTarget;
+        if (!img && selectorOrId) {
+          img = document.getElementById(String(selectorOrId))
+            || document.querySelector(String(selectorOrId));
+        }
+        if (!img) img = Array.from(document.images || []).find(node => node.getBoundingClientRect().width > 100) || null;
+        return { lines: img ? detectTextLines(img) : [], src: img ? String(img.src || '').slice(-40) : '' };
+      },
+      // Per-line geometry relative to the picture (the shadow root is closed,
+      // so the audit must come through here).
+      ocrLinesGeometryForTest: () => {
+        if (!ocrLayer || !ocrLayerData) return { present: false, lines: [] };
+        const img = ocrLayerData.img;
+        const rect = img && img.isConnected ? img.getBoundingClientRect() : null;
+        if (!rect) return { present: false, lines: [] };
+        const layerRect = ocrLayer.getBoundingClientRect();
+        const lines = Array.from(ocrLayer.querySelectorAll('.ldp-ocr-line')).map(node => {
+          const box = node.getBoundingClientRect();
+          return {
+            text: node.textContent,
+            left: (box.left - rect.left) / Math.max(1, rect.width),
+            top: (box.top - rect.top) / Math.max(1, rect.height),
+            width: box.width / Math.max(1, rect.width),
+            font: parseFloat(getComputedStyle(node).fontSize) || 0,
+            background: getComputedStyle(node).backgroundColor || '',
+            color: getComputedStyle(node).color || '',
+            clickX: box.left + box.width / 2,
+            clickY: box.top + box.height / 2
+          };
+        });
+        return {
+          present: true,
+          lines,
+          imageW: rect.width,
+          imageH: rect.height,
+          imageTop: rect.top,
+          layerTop: layerRect.top,
+          layerLeft: layerRect.left
+        };
+      },
+      // Overlay geometry for the e2e: line count, font sizes, first line rect.
+      ocrOverlayStateForTest: () => {
+        const layer = shell && shell.root ? shell.root.querySelector('.ldp-ocr-layer') : null;
+        if (!layer) return { present: false, lines: 0 };
+        const lines = Array.from(layer.querySelectorAll('.ldp-ocr-line'));
+        const first = lines[0] ? lines[0].getBoundingClientRect() : null;
+        return {
+          present: true,
+          lines: lines.length,
+          fonts: lines.map(node => parseFloat(getComputedStyle(node).fontSize) || 0),
+          imageHeight: layer.getBoundingClientRect().height,
+          firstRect: first ? { x: first.left + first.width / 2, y: first.top + first.height / 2, w: first.width, h: first.height } : null
+        };
+      },
+      // Runs OCR, then clicks 「在图片上标注」 so geometry tests can measure the
+      // overlay (the default result is the dialog).
+      ocrRunAndMark: async (x, y) => {
+        const img = ocrImageAtPoint(Number(x) || 0, Number(y) || 0);
+        if (!img) return { ok: false, reason: 'no-image' };
+        await runImageOcr(img);
+        // The dialog is the deliverable; the overlay is rendered here only so
+        // the geometry suites can measure the placement maths.
+        if (!item_ocr_last) return { ok: false, reason: 'no-result' };
+        closeOcrDialog();
+        renderOcrLayer(item_ocr_last.img, {
+          blocks: item_ocr_last.blocks,
+          width: Number(item_ocr_last.img.naturalWidth) || 0
+        });
+        const layer = shell && shell.root ? shell.root.querySelector('.ldp-ocr-layer') : null;
+        const lines = layer ? Array.from(layer.querySelectorAll('.ldp-ocr-line')).map(node => node.textContent) : [];
+        return { ok: true, lines };
+      },
+      // Lets the e2e check that the hover probe really reveals the button.
+      ocrButtonStateForTest: () => ({
+        exists: !!ocrButton,
+        visible: !!(ocrButton && ocrButton.style.display !== 'none'),
+        target: ocrTarget && String(ocrTarget.id || ocrTarget.tagName || ''),
+        src: ocrTarget ? String(ocrTarget.currentSrc || ocrTarget.src || '').slice(0, 120) : ''
+      }),
+      ocrProbeAt: (x, y) => {
+        const img = ocrImageAtPoint(Number(x) || 0, Number(y) || 0);
+        if (img) { ocrTarget = img; positionOcrButton(img); }
+        return { found: !!img, src: img ? String(img.currentSrc || img.src || '').slice(0, 120) : '' };
+      },
+      // Exposes the pre-upload normalisation so the e2e can assert the limits.
+      ocrNormalizeForTest: async (dataUrl, provider) => {
+        const payload = await normalizeOcrPayload(String(dataUrl || ''), provider);
+        return {
+          bytes: Math.round(String(payload.dataUrl || '').length * 0.75),
+          width: payload.width,
+          height: payload.height,
+          prefix: String(payload.dataUrl || '').slice(0, 24)
+        };
+      },
+      ocrTest: async (x, y) => {
+        const img = ocrImageAtPoint(Number(x) || 0, Number(y) || 0);
+        if (!img) return { ok: false, reason: 'no-image' };
+        try { await runImageOcr(img); } catch (error) {
+          return { ok: false, reason: 'throw', detail: String((error && error.stack) || error).slice(0, 400) };
+        }
+        const layer = shell && shell.root ? shell.root.querySelector('.ldp-ocr-layer') : null;
+        const lines = layer
+          ? Array.from(layer.querySelectorAll('.ldp-ocr-line')).map(node => node.textContent)
+          : [];
+        return { ok: true, lines, hasLayer: !!layer, reply: lastOcrReply };
+      },
+      openFollowupTestWindow: () => {
+        const item = openWindow('', '追问测试', null, undefined, { bare: true });
+        if (!item || !item.ui || !item.ui.content) return { ok: false };
+        item.aiAnswer = '这是一段用于验证追问按钮的总结内容，包含足够的信息量，方便继续追问。';
+        item.pageText = item.aiAnswer;
+        const box = buildFollowupBox(item);
+        item.ui.content.appendChild(box);
+        syncFollowupVisibility(item);
+        return { ok: true, hidden: !!box.hidden };
+      }
+    };
+  } catch (e) { /* ignore */ }
 })();
-
-
-
-
-
+})();

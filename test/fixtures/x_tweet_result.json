@@ -1,0 +1,60 @@
+{
+ "id_str": "2119833829389041896",
+ "text": "The weekend ends. The mission keeps going.\n\nThis is what American ambition looks like. 🇺🇸🚀 https://t.co/C5d5Z0imPm",
+ "created_at": "2026-11-09T16:45:44.000Z",
+ "user": {
+  "name": "NASA",
+  "screen_name": "NASA"
+ },
+ "video": {
+  "durationMs": 86708,
+  "aspectRatio": [
+   16,
+   9
+  ]
+ },
+ "mediaDetails": [
+  {
+   "type": "video",
+   "media_url_https": "https://pbs.twimg.com/amplify_video_thumb/2119833138889158657/img/tBwXGqHF9Nt0cudp.jpg",
+   "video_info": {
+    "duration_millis": 86708,
+    "aspect_ratio": [
+     16,
+     9
+    ],
+    "variants": [
+     {
+      "content_type": "application/x-mpegURL",
+      "url": "https://video.twimg.com/amplify_video/2119833138889158657/pl/NhxX_vigv3vjnDEn.m3u8?v=6ed"
+     },
+     {
+      "content_type": "video/mp4",
+      "bitrate": 256000,
+      "url": "https://video.twimg.com/amplify_video/2119833138889158657/vid/avc1/480x270/6gZBwPDks0ecn4Pz.mp4"
+     },
+     {
+      "content_type": "video/mp4",
+      "bitrate": 832000,
+      "url": "https://video.twimg.com/amplify_video/2119833138889158657/vid/avc1/640x360/TuMB1dT4RWT-85mO.mp4"
+     },
+     {
+      "content_type": "video/mp4",
+      "bitrate": 2176000,
+      "url": "https://video.twimg.com/amplify_video/2119833138889158657/vid/avc1/1280x720/d0EQ1tKN1GzORJqs.mp4"
+     },
+     {
+      "content_type": "video/mp4",
+      "bitrate": 10368000,
+      "url": "https://video.twimg.com/amplify_video/2119833138889158657/vid/avc1/1920x1080/m_I9fuYs52t68kcm.mp4"
+     },
+     {
+      "content_type": "video/mp4",
+      "bitrate": 25128000,
+      "url": "https://video.twimg.com/amplify_video/2119833138889158657/vid/avc1/3840x2160/2bR2Nyec4ZUtjqp2.mp4"
+     }
+    ]
+   }
+  }
+ ]
+}

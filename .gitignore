@@ -10,3 +10,7 @@ test/screenshot-*.png
 
 # Browser-generated DNR metadata
 extension/_metadata/
+
+# Packaged archives / dependency folders (README points at dist/ for release ZIPs)
+/dist/
+node_modules/

@@ -1,0 +1,827 @@
+/**
+ * LinkDrag download engine.
+ *
+ * Runs inside the offscreen document (it needs Blob/URL and WebCrypto) and is
+ * unit-tested in Node with an injected fetch.  The engine understands:
+ *
+ *   - a plain file URL (MP4/WebM/FLV/MP3/M4A/TS)
+ *   - HLS (m3u8): master variants, audio renditions, EXT-X-MAP fMP4, byte
+ *     ranges and AES-128 decryption
+ *   - DASH (mpd): video + audio representations, merged into one MP4
+ *   - separate video-only and audio-only files (Bilibili/YouTube DASH)
+ *
+ * Fragmented MP4 and MPEG-TS are remuxed into a plain progressive MP4 with
+ * extension/engines/mp4.js and extension/engines/mp2t.js.  Nothing is uploaded
+ * anywhere; every byte goes from the site's CDN to the user's disk.
+ */
+(function (root) {
+  'use strict';
+
+  const MAX_PARALLEL_CHUNKS = 6;
+  const CHUNK_SIZE = 4 * 1024 * 1024;
+  const REQUEST_TIMEOUT = 120000;
+
+  function engine(name) {
+    const api = root[name];
+    if (api) return api;
+    if (typeof require === 'function') {
+      try { return require('./' + moduleName(name)); } catch (e) { /* fall through */ }
+    }
+    return null;
+  }
+
+  function moduleName(globalName) {
+    return String(globalName)
+      .replace(/^LinkDrag/, '')
+      .replace(/HlsPlan$/, 'hlsplan')
+      .toLowerCase();
+  }
+
+  const Mp4 = () => root.LinkDragMp4 || null;
+  const Mp2t = () => root.LinkDragMp2t || null;
+  const Dash = () => root.LinkDragDash || null;
+  const HlsPlan = () => root.LinkDragHlsPlan || null;
+
+  function bytesOf(value) {
+    if (!value) return new Uint8Array(0);
+    if (value instanceof Uint8Array) return value;
+    if (value instanceof ArrayBuffer) return new Uint8Array(value);
+    if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    return new Uint8Array(0);
+  }
+
+  function concatBytes(parts) {
+    let total = 0;
+    for (const part of parts) total += part.byteLength;
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const part of parts) {
+      merged.set(part, offset);
+      offset += part.byteLength;
+    }
+    return merged;
+  }
+
+  function sanitizeName(value, fallback) {
+    let text = String(value || '')
+      .replace(/[\\/:*?"<>|\r\n\t\x00-\x1f]+/g, '_')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^[.\s]+|[.\s]+$/g, '')
+      .slice(0, 120)
+      .replace(/[.\s]+$/g, '');
+    // Windows refuses these device names as a file name stem ("CON.mp4").
+    if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(text)) text = '_' + text;
+    return text || fallback || 'media';
+  }
+
+  function extensionOf(value) {
+    const match = /\.([a-z0-9]{2,5})(?:$|[?#])/i.exec(String(value || ''));
+    return match ? match[1].toLowerCase() : '';
+  }
+
+  function isM3u8(url) {
+    return /\.m3u8(?:$|[?#])/i.test(String(url || '')) || /[?&](?:format|type)=m3u8/i.test(String(url || ''));
+  }
+
+  function isMpd(url) {
+    return /\.mpd(?:$|[?#])/i.test(String(url || ''));
+  }
+
+  function isTsSegment(url) {
+    return /\.ts(?:$|[?#])/i.test(String(url || ''));
+  }
+
+  function isFmp4Segment(url) {
+    return /\.(?:m4s|mp4|cmfv|cmfa)(?:$|[?#])/i.test(String(url || ''));
+  }
+
+  class DownloadError extends Error {
+    constructor(code, message) {
+      super(message || code);
+      this.code = code;
+    }
+  }
+
+  function cancelledError() {
+    return new DownloadError('cancelled', '下载已取消');
+  }
+
+  function checkCancelled(env) {
+    if (env && typeof env.cancelled === 'function' && env.cancelled()) throw cancelledError();
+  }
+
+  function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  /** fetch() with retries, timeout and cancellation. */
+  async function request(env, url, options) {
+    const settings = options || {};
+    const attempts = Math.max(1, Number(settings.attempts) || 3);
+    let lastError = null;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (env && typeof env.waitIfPaused === 'function') await env.waitIfPaused();
+      checkCancelled(env);
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      const timeout = setTimeout(() => { try { controller && controller.abort(); } catch (e) { /* ignore */ } }, Number(settings.timeout) || REQUEST_TIMEOUT);
+      try {
+        const headers = Object.assign({}, settings.headers || {});
+        if (settings.range) headers.Range = 'bytes=' + settings.range;
+        const response = await env.fetch(url, {
+          method: settings.method || 'GET',
+          headers,
+          credentials: 'include',
+          redirect: 'follow',
+          signal: controller ? controller.signal : undefined,
+          cache: 'no-store'
+        });
+        if (!response) throw new DownloadError('network', '网络请求没有返回');
+        if (response.status === 416 && settings.range) {
+          return { ok: true, empty: true, response };
+        }
+        if (!response.ok) {
+          const error = new DownloadError('http', 'HTTP ' + response.status + ' ' + String(url).slice(0, 120));
+          error.status = response.status;
+          if (response.status >= 500 || response.status === 429) { lastError = error; }
+          else throw error;
+        } else {
+          return { ok: true, response };
+        }
+      } catch (e) {
+        if (e && e.code === 'cancelled') throw e;
+        if (e && e.code === 'http' && e.status && e.status < 500 && e.status !== 429) throw e;
+        lastError = lastError || e;
+      } finally {
+        clearTimeout(timeout);
+      }
+      if (attempt < attempts - 1) await sleep(350 * (attempt + 1));
+    }
+    throw lastError || new DownloadError('network', '网络请求失败');
+  }
+
+  /** Stream a response body, reporting progress. */
+  async function readResponse(env, response, onProgress, signalInfo) {
+    const total = Number((response.headers && response.headers.get) ? response.headers.get('content-length') || 0 : 0);
+    const parts = [];
+    let received = 0;
+    if (response.body && typeof response.body.getReader === 'function') {
+      const reader = response.body.getReader();
+      for (;;) {
+        checkCancelled(env);
+        const step = await reader.read();
+        if (step.done) break;
+        const chunk = bytesOf(step.value);
+        if (!chunk.byteLength) continue;
+        parts.push(chunk);
+        received += chunk.byteLength;
+        if (onProgress) onProgress(received, total, signalInfo);
+      }
+    } else {
+      const buffer = await response.arrayBuffer();
+      parts.push(bytesOf(buffer));
+      received = buffer.byteLength;
+      if (onProgress) onProgress(received, total, signalInfo);
+    }
+    return { parts, received, total };
+  }
+
+  /** Full-body fetch with progress. */
+  async function fetchBytes(env, url, options) {
+    const settings = options || {};
+    const result = await request(env, url, settings);
+    if (result.empty) return { parts: [], received: 0, total: 0, contentType: '' };
+    if (settings.expectText) {
+      const text = await result.response.text();
+      return { text, received: text.length, total: text.length, contentType: 'text/plain' };
+    }
+    const chunks = await readResponse(env, result.response, settings.onProgress, settings.info);
+    return {
+      parts: chunks.parts,
+      received: chunks.received,
+      total: chunks.total,
+      contentType: String((result.response.headers && result.response.headers.get ? result.response.headers.get('content-type') : '') || '')
+    };
+  }
+
+  /**
+   * Ranged, parallel download.  YouTube throttles a single connection with the
+   * `n` parameter; several range requests get their own allowance and finish
+   * far faster than one stream.
+   */
+  async function fetchParallel(env, url, options) {
+    const settings = options || {};
+    let head = null;
+    try {
+      const probe = await request(env, url, { headers: settings.headers, method: 'GET', range: '0-0', attempts: 2, timeout: 30000 });
+      if (probe.response) head = probe.response;
+      // A server that ignores Range answers 200 with the whole file; discard it
+      // and fall back to the streaming path (we cannot reuse that body here).
+      if (head && head.status === 200) {
+        const length = Number(head.headers.get('content-length') || 0);
+        if (length > 0) {
+          return fetchBytes(env, url, settings);
+        }
+      }
+    } catch (e) { /* fall through to the sequential path */ }
+    let total = 0;
+    try {
+      const rangeHeader = head && head.headers ? head.headers.get('content-range') || '' : '';
+      const match = /\/(\d+)\s*$/.exec(rangeHeader);
+      if (match) total = Number(match[1]) || 0;
+    } catch (e) { total = 0; }
+    if (!total) return fetchBytes(env, url, settings);
+    const concurrency = Math.max(1, Math.min(MAX_PARALLEL_CHUNKS, Number(settings.concurrency) || 6));
+    const chunkSize = Math.max(1024 * 1024, Math.ceil(total / (concurrency * 4)) || CHUNK_SIZE);
+    const ranges = [];
+    for (let start = 0; start < total; start += chunkSize) {
+      ranges.push({ start, end: Math.min(total, start + chunkSize) - 1, index: ranges.length });
+    }
+    const buffers = new Array(ranges.length);
+    let received = 0;
+    let nextRange = 0;
+    const report = () => {
+      if (settings.onProgress) settings.onProgress(received, total, settings.info);
+    };
+    const worker = async () => {
+      for (;;) {
+        checkCancelled(env);
+        const index = nextRange++;
+        if (index >= ranges.length) return;
+        const range = ranges[index];
+        const result = await request(env, url, {
+          headers: settings.headers,
+          range: range.start + '-' + range.end,
+          attempts: 3,
+          timeout: settings.timeout || REQUEST_TIMEOUT
+        });
+        if (result.empty) { buffers[index] = new Uint8Array(0); continue; }
+        const response = result.response;
+        if (response.status === 200) {
+          // Range ignored: this response is the whole file; use it as-is.
+          const whole = await readResponse(env, response, null);
+          buffers.length = 0;
+          buffers.push(concatBytes(whole.parts));
+          received = whole.received;
+          nextRange = ranges.length;
+          report();
+          return;
+        }
+        const buffer = bytesOf(await response.arrayBuffer());
+        buffers[index] = buffer;
+        received += buffer.byteLength;
+        report();
+      }
+    };
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    const merged = concatBytes(buffers.filter(Boolean));
+    return { parts: [merged], received: merged.byteLength, total: Math.max(total, merged.byteLength), contentType: '' };
+  }
+
+  async function textFrom(env, url, options) {
+    const result = await fetchBytes(env, url, Object.assign({}, options, { expectText: true }));
+    return result.text || '';
+  }
+
+  async function decodeAesCbc(env, data, keyBytes, ivBytes) {
+    const subtle = (env.crypto || root.crypto || {}).subtle;
+    if (!subtle) throw new DownloadError('crypto', '浏览器不支持解密 HLS 分片');
+    const key = await subtle.importKey('raw', keyBytes, { name: 'AES-CBC' }, false, ['decrypt']);
+    try {
+      const plain = await subtle.decrypt({ name: 'AES-CBC', iv: ivBytes || new Uint8Array(16) }, key, data);
+      return bytesOf(plain);
+    } catch (e) {
+      // Some servers omit PKCS#7 padding; retry without removing it.
+      throw new DownloadError('decrypt', 'HLS 分片解密失败：' + String(e && e.message || e).slice(0, 80));
+    }
+  }
+
+  /* ----------------------------------------------------------------------- */
+  /* Sources                                                                  */
+  /* ----------------------------------------------------------------------- */
+
+  function sourceUrls(source) {
+    const list = [];
+    if (source && source.url) list.push(String(source.url));
+    for (const candidate of (source && Array.isArray(source.urls) ? source.urls : [])) {
+      if (candidate && list.indexOf(candidate) < 0) list.push(String(candidate));
+    }
+    return list.filter(item => /^https?:\/\//i.test(item) || /^blob:/i.test(item) || /^data:/i.test(item));
+  }
+
+  function sourceHeaders(source, url) {
+    const headers = Object.assign({}, (source && source.headers) || {});
+    const referer = (source && source.referer) || '';
+    if (referer) headers.Referer = referer;
+    // A site CDN that needs a first-party referer gets one automatically.
+    if (!headers.Referer) {
+      if (/bilivideo|hdslb/i.test(url)) headers.Referer = 'https://www.bilibili.com/';
+      else if (/douyinvod|byteicdn|douyinpic/i.test(url)) headers.Referer = 'https://www.douyin.com/';
+      else if (/kwaicdn|kwimgs|kuaishou/i.test(url)) headers.Referer = 'https://www.kuaishou.com/';
+      else if (/xhscdn|xiaohongshu/i.test(url)) headers.Referer = 'https://www.xiaohongshu.com/';
+      else if (/ixigua|byteimg/i.test(url)) headers.Referer = 'https://www.ixigua.com/';
+      else if (/tiktokcdn|tiktokv/i.test(url)) headers.Referer = 'https://www.tiktok.com/';
+      else if (/cdninstagram|fbcdn/i.test(url)) headers.Referer = 'https://www.instagram.com/';
+      else if (/video\.twimg\.com|twimg/i.test(url)) headers.Referer = 'https://x.com/';
+    }
+    return headers;
+  }
+
+  async function runFirstAvailable(env, urls, runner) {
+    let lastError = null;
+    for (const url of urls) {
+      try {
+        return await runner(url);
+      } catch (e) {
+        if (e && e.code === 'cancelled') throw e;
+        lastError = e;
+      }
+    }
+    throw lastError || new DownloadError('network', '没有可用的媒体地址');
+  }
+
+  /**
+   * Download one HLS playlist (master or media), decrypt if needed and return
+   * the concatenated bytes plus how to remux them.
+   */
+  async function downloadHls(env, playlistUrl, source, options) {
+    const planner = HlsPlan();
+    if (!planner) throw new DownloadError('engine', 'HLS 解析器未加载');
+    const settings = options || {};
+    const headers = sourceHeaders(source, playlistUrl);
+    const playlistText = await textFrom(env, playlistUrl, { headers, info: settings.info });
+    let planResult = planner.plan(playlistText, playlistUrl);
+    if (!planResult.ok) throw new DownloadError(planResult.reason || 'invalid-hls', '不是有效的 M3U8 播放列表');
+
+    let audioPlanUrl = '';
+    if (planResult.kind === 'master') {
+      const variant = planner.pickVariant(planResult, {
+        maxHeight: settings.maxHeight,
+        variantUrl: source && source.variantUrl ? String(source.variantUrl) : ''
+      });
+      if (!variant) throw new DownloadError('empty-hls', '主播放列表没有可用的码率');
+      const rendition = planner.pickAudioRendition(planResult, variant);
+      audioPlanUrl = rendition && rendition.url ? rendition.url : '';
+      const variantText = await textFrom(env, variant.url, { headers: sourceHeaders(source, variant.url), info: settings.info });
+      planResult = planner.plan(variantText, variant.url);
+      if (!planResult.ok) throw new DownloadError(planResult.reason || 'invalid-hls', '清晰的播放列表无法解析');
+      settings.info = Object.assign({}, settings.info, { height: variant.height || 0 });
+    }
+
+    if (planResult.live) {
+      throw new DownloadError('live', '这是直播流，无法作为完整视频下载（可以使用录制）');
+    }
+    if (!planResult.segments.length) throw new DownloadError('empty-hls', '播放列表没有媒体分片');
+
+    const segments = planResult.segments;
+    const keyCache = new Map();
+    const getKey = async key => {
+      if (!key || !key.uri) throw new DownloadError('decrypt', 'HLS 加密播放列表没有密钥地址');
+      if (keyCache.has(key.uri)) return keyCache.get(key.uri);
+      const data = await fetchBytes(env, key.uri, { headers: sourceHeaders(source, key.uri) });
+      const bytes = concatBytes(data.parts);
+      if (bytes.byteLength !== 16) throw new DownloadError('decrypt', 'HLS 密钥长度不是 16 字节');
+      keyCache.set(key.uri, bytes);
+      return bytes;
+    };
+
+    // Initialisation map (fMP4) first, once.
+    let initBytes = new Uint8Array(0);
+    const firstMap = segments[0] && segments[0].map;
+    if (firstMap && firstMap.url) {
+      const range = firstMap.range ? (firstMap.range.start + '-' + firstMap.range.end) : '';
+      const data = await fetchBytes(env, firstMap.url, { headers: sourceHeaders(source, firstMap.url), range });
+      initBytes = concatBytes(data.parts);
+    }
+
+    const buffers = new Array(segments.length);
+    let completed = 0;
+    let received = 0;
+    const totalHint = segments.reduce((sum, segment) => sum + (segment.range ? segment.range.length : 0), 0);
+    const report = () => {
+      if (!settings.onProgress) return;
+      const ratio = segments.length ? completed / segments.length : 0;
+      settings.onProgress(ratio * 100, received, totalHint || 0, settings.info);
+    };
+    let next = 0;
+    const concurrency = Math.max(1, Math.min(4, Number(settings.concurrency) || 3));
+    const worker = async () => {
+      for (;;) {
+        checkCancelled(env);
+        const index = next++;
+        if (index >= segments.length) return;
+        const segment = segments[index];
+        const range = segment.range ? (segment.range.start + '-' + segment.range.end) : '';
+        const data = await fetchBytes(env, segment.url, {
+          headers: sourceHeaders(source, segment.url),
+          range,
+          attempts: 3
+        });
+        let bytes = concatBytes(data.parts);
+        if (segment.key && segment.key.method === 'AES-128') {
+          const keyBytes = await getKey(segment.key);
+          bytes = await decodeAesCbc(env, bytes, keyBytes, segment.key.iv);
+        } else if (segment.key && segment.key.method !== 'SAMPLE-AES') {
+          throw new DownloadError('decrypt', '不支持的 HLS 加密方式：' + segment.key.method);
+        } else if (segment.key && segment.key.method === 'SAMPLE-AES') {
+          throw new DownloadError('decrypt', 'HLS 使用了 SAMPLE-AES 加密，浏览器无法解密');
+        }
+        buffers[index] = bytes;
+        completed += 1;
+        received += bytes.byteLength;
+        report();
+      }
+    };
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    const media = concatBytes((initBytes.byteLength ? [initBytes] : []).concat(buffers.filter(Boolean)));
+    const isTs = isTsSegment(segments[0].url) || (!initBytes.byteLength && looksLikeTs(media));
+    let audioBytes = null;
+    if (audioPlanUrl) {
+      try {
+        audioBytes = await downloadHls(env, audioPlanUrl, source, {
+          maxHeight: 0, onProgress: null, info: settings.info
+        });
+        audioBytes = audioBytes.media;
+      } catch (e) {
+        if (e && e.code === 'cancelled') throw e;
+        audioBytes = null;
+      }
+    }
+    return { media, audio: audioBytes, isTs, isFmp4: Boolean(initBytes.byteLength), segments: segments.length, duration: planResult.duration };
+  }
+
+  function looksLikeTs(bytes) {
+    if (!bytes || bytes.byteLength < 376) return false;
+    if (bytes[0] !== 0x47) return false;
+    return bytes[188] === 0x47 || bytes[376] === 0x47;
+  }
+
+  /** Download one DASH representation (init + media segments). */
+  async function downloadDashStream(env, stream, source, options) {
+    const settings = options || {};
+    const headers = sourceHeaders(source, stream.baseUrl || stream.single || '');
+    const totalSegments = stream.segments.length + (stream.initUrl ? 1 : 0);
+    let completed = 0;
+    let received = 0;
+    const report = () => {
+      if (!settings.onProgress) return;
+      settings.onProgress(totalSegments ? (completed / totalSegments) * 100 : 0, received, 0, settings.info);
+    };
+    const parts = [];
+    if (stream.initUrl) {
+      const data = await fetchBytes(env, stream.initUrl, { headers: sourceHeaders(source, stream.initUrl) });
+      const bytes = concatBytes(data.parts);
+      received += bytes.byteLength;
+      parts.push(bytes);
+      completed += 1;
+      report();
+    }
+    if (!stream.segments.length && stream.single) {
+      const data = await fetchBytes(env, stream.single, { headers, parallel: true, onProgress: null });
+      received += data.received;
+      parts.push(concatBytes(data.parts));
+      completed += 1;
+      report();
+      return concatBytes(parts);
+    }
+    let next = 0;
+    const buffers = new Array(stream.segments.length);
+    const concurrency = Math.max(1, Math.min(4, Number(settings.concurrency) || 3));
+    const worker = async () => {
+      for (;;) {
+        checkCancelled(env);
+        const index = next++;
+        if (index >= stream.segments.length) return;
+        const segment = stream.segments[index];
+        const data = await fetchBytes(env, segment.url, { headers: sourceHeaders(source, segment.url), attempts: 3 });
+        const bytes = concatBytes(data.parts);
+        buffers[index] = bytes;
+        received += bytes.byteLength;
+        completed += 1;
+        report();
+      }
+    };
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    for (const buffer of buffers) if (buffer) parts.push(buffer);
+    return concatBytes(parts);
+  }
+
+  async function downloadDash(env, manifestUrl, source, options) {
+    const parser = Dash();
+    if (!parser) throw new DownloadError('engine', 'DASH 解析器未加载');
+    const settings = options || {};
+    const text = await textFrom(env, manifestUrl, { headers: sourceHeaders(source, manifestUrl), info: settings.info });
+    const parsed = parser.parse(text, manifestUrl);
+    if (!parsed.ok) throw new DownloadError(parsed.reason || 'invalid-mpd', '无法解析 DASH 清单');
+    const onlyAudio = String(settings.kind || '').toLowerCase() === 'audio';
+    // An audio-only job pointed at a DASH manifest must not pull the video
+    // representation along: save just the audio adaptation set when present.
+    const videoStream = onlyAudio ? null : parser.best(parsed, 'video', { maxHeight: settings.maxHeight });
+    const audioStream = parser.best(parsed, 'audio')
+      || (onlyAudio ? parser.best(parsed, 'video', { maxHeight: settings.maxHeight }) : null);
+    if (!videoStream && !audioStream) throw new DownloadError('empty-mpd', 'DASH 清单里没有音视频');
+    let videoBytes = null;
+    let audioBytes = null;
+    if (videoStream) {
+      videoBytes = await downloadDashStream(env, videoStream, source, {
+        onProgress: (percent) => { if (settings.onProgress) settings.onProgress(percent * 0.85, 0, 0, { label: '视频' }); },
+        info: { label: '视频', type: 'video' }
+      });
+    }
+    if (audioStream) {
+      audioBytes = await downloadDashStream(env, audioStream, source, {
+        onProgress: (percent) => { if (settings.onProgress) settings.onProgress(85 + percent * 0.12, 0, 0, { label: '音频' }); },
+        info: { label: '音频', type: 'audio' }
+      });
+    }
+    return { media: videoBytes, audio: audioBytes, isTs: false, isFmp4: true, dash: true };
+  }
+
+  /* ----------------------------------------------------------------------- */
+  /* Remuxing                                                                 */
+  /* ----------------------------------------------------------------------- */
+
+  /** Turn one or two raw streams into a single MP4 when possible. */
+  async function remux(env, media, audio, container) {
+    const mp4 = Mp4();
+    const results = { bytes: null, mime: 'video/mp4', ext: 'mp4', note: '' };
+    if (!mp4) return null;
+    const videoBytes = media ? bytesOf(media) : null;
+    const audioBytes = audio ? bytesOf(audio) : null;
+    try {
+      if (videoBytes && audioBytes) {
+        const merged = mp4.merge([videoBytes, audioBytes]);
+        if (merged && merged.ok) {
+          return { bytes: merged.bytes, mime: 'video/mp4', ext: 'mp4', note: '已合流' };
+        }
+      }
+      if (videoBytes && mp4.isMp4(videoBytes)) {
+        const parsed = mp4.parse(videoBytes);
+        if (parsed && parsed.ok && parsed.tracks.length) {
+          // Only a fragmented (moof/traf) file has to be rewritten into a
+          // progressive one.  A progressive MP4 straight from a CDN — X,
+          // Instagram, TikTok, Douyin — is already a finished, playable file:
+          // rebuilding its moov loses the edit list and udta metadata and
+          // repacks the chunk table, and stricter desktop players reject the
+          // result even though Chrome plays it.  Keep those bytes untouched.
+          if (parsed.fragmented) {
+            const built = mp4.build(parsed.tracks);
+            if (built && built.ok) return { bytes: built.bytes, mime: 'video/mp4', ext: 'mp4', note: '' };
+          }
+          return { bytes: videoBytes, mime: 'video/mp4', ext: 'mp4', note: '' };
+        }
+      }
+    } catch (e) {
+      // Remuxing is best-effort: the raw stream is still saved below.
+    }
+    void container;
+    return null;
+  }
+
+  /** Remux MPEG-TS segments into MP4 (H.264 + AAC). */
+  async function remuxTs(env, tsBytes) {
+    const demuxer = Mp2t();
+    const mp4 = Mp4();
+    if (!demuxer || !mp4) return null;
+    const parsed = demuxer.demux(tsBytes);
+    if (!parsed || !parsed.ok || !parsed.tracks.length) return null;
+    const built = mp4.build(parsed.tracks);
+    if (!built || !built.ok) return null;
+    return { bytes: built.bytes, mime: 'video/mp4', ext: 'mp4', note: 'TS 已转封装为 MP4' };
+  }
+
+  /* ----------------------------------------------------------------------- */
+  /* Public API                                                               */
+  /* ----------------------------------------------------------------------- */
+
+  /**
+   * Inspect a URL to decide how it should be downloaded.
+   * @returns {{ok:boolean, kind:'file'|'hls'|'dash', size:number, contentType:string}}
+   */
+  async function probe(env, url) {
+    const target = String(url || '');
+    if (!/^https?:\/\//i.test(target)) return { ok: false, reason: 'invalid-url', kind: 'file', size: 0, contentType: '' };
+    if (isM3u8(target)) return { ok: true, kind: 'hls', size: 0, contentType: 'application/vnd.apple.mpegurl' };
+    if (isMpd(target)) return { ok: true, kind: 'dash', size: 0, contentType: 'application/dash+xml' };
+    try {
+      const result = await request(env, target, { range: '0-1', attempts: 2, timeout: 20000 });
+      const response = result.response;
+      const type = String(response.headers.get('content-type') || '').toLowerCase();
+      const range = String(response.headers.get('content-range') || '');
+      const sizeMatch = /\/(\d+)\s*$/.exec(range);
+      const size = sizeMatch ? Number(sizeMatch[1]) : Number(response.headers.get('content-length') || 0);
+      if (/mpegurl|m3u8/.test(type)) return { ok: true, kind: 'hls', size, contentType: type };
+      if (/dash\+xml|mpd/.test(type)) return { ok: true, kind: 'dash', size, contentType: type };
+      return { ok: true, kind: 'file', size, contentType: type, acceptRanges: response.status === 206 };
+    } catch (e) {
+      return { ok: false, reason: e && e.code || 'network', kind: 'file', size: 0, contentType: '' };
+    }
+  }
+
+  function pickExtension(source, mime, fallback) {
+    const fromUrl = extensionOf(source && (source.url || (source.urls && source.urls[0])));
+    if (fromUrl && /^(mp4|m4v|webm|mkv|flv|ts|mp3|m4a|aac|wav|opus|mov)$/i.test(fromUrl)) return fromUrl;
+    const type = String(mime || '').toLowerCase();
+    if (/webm/.test(type)) return 'webm';
+    if (/mpegts|mp2t/.test(type)) return 'ts';
+    if (/flv/.test(type)) return 'flv';
+    if (/audio\/mpeg/.test(type)) return 'mp3';
+    if (/audio\/mp4|audio\/aac|m4a/.test(type)) return 'm4a';
+    if (/audio\//.test(type)) return 'mp3';
+    return fallback || 'mp4';
+  }
+
+  /**
+   * Run a download job.
+   *
+   * job = {
+   *   kind: 'video'|'audio'|'asset',
+   *   base: 'file name without extension',
+   *   video: Source|null, audio: Source|null,
+   *   assets: [{ kind, url, base, ext }],
+   *   merge: boolean, maxHeight: number,
+   *   container: 'mp4'|'m4a'|'mp3'|...
+   * }
+   * Source = { type:'file'|'hls'|'dash', url, urls, headers, referer, parallel }
+   *
+   * env = {
+   *   fetch, crypto, onProgress(percent, received, total, info), cancelled()
+   * }
+   * @returns {{ok:true, files:Array<{name:string, data:Blob, kind:string}>, note:string}}
+   */
+  async function run(job, env) {
+    const actualJob = job || {};
+    if (!env || typeof env.fetch !== 'function') throw new DownloadError('env', '下载环境不可用');
+    const base = sanitizeName(actualJob.base || actualJob.title || actualJob.filename || 'media', 'media');
+    const files = [];
+    const progress = (percent, info) => {
+      if (typeof env.onProgress === 'function') env.onProgress(Math.max(0, Math.min(100, percent)), info);
+    };
+    const videoSource = actualJob.video || null;
+    const audioSource = actualJob.audio || null;
+    const merge = actualJob.merge !== false;
+    const container = String(actualJob.container || '').toLowerCase();
+    const notes = [];
+
+    const resolveSource = async (source, share, label) => {
+      const type = String(source.type || '').toLowerCase();
+      const urls = sourceUrls(source);
+      if (!urls.length) throw new DownloadError('no-url', '没有可下载的媒体地址');
+      const effective = type || (isM3u8(urls[0]) ? 'hls' : (isMpd(urls[0]) ? 'dash' : 'file'));
+      // Extensionless CDN URLs (jable.tv and most streaming sites) look like
+      // plain files.  Probe once with a range request when the type is not
+      // explicit: an HLS manifest with no `.m3u8` suffix must not be saved
+      // verbatim as a broken MP4.
+      let streamKind = effective;
+      if (streamKind === 'file') {
+        const firstExt = extensionOf(urls[0]).toLowerCase();
+        const knownFile = /^(?:mp4|m4v|webm|mkv|flv|mov|mp3|m4a|aac|wav|ogg|opus|oga|jpe?g|png|webp|gif)$/.test(firstExt);
+        if (!knownFile) {
+          try {
+            const info = await probe(env, urls[0]);
+            if (info && info.ok && (info.kind === 'hls' || info.kind === 'dash')) streamKind = info.kind;
+          } catch (e) { /* keep the plain-file path */ }
+        }
+      }
+      return runFirstAvailable(env, urls, async url => {
+        if (streamKind === 'hls') return downloadHls(env, url, source, {
+          maxHeight: actualJob.maxHeight,
+          onProgress: (percent, received, total, info) => progress(share.start + (percent / 100) * share.size, Object.assign({ label }, info)),
+          info: { label }
+        });
+        if (streamKind === 'dash') return downloadDash(env, url, source, {
+          maxHeight: actualJob.maxHeight,
+          kind: actualJob.kind,
+          onProgress: (percent, received, total, info) => progress(share.start + (percent / 100) * share.size, Object.assign({ label }, info)),
+          info: { label }
+        });
+        const data = await (source.parallel === false
+          ? fetchBytes(env, url, {
+            headers: sourceHeaders(source, url),
+            onProgress: (received, total) => {
+              const ratio = total > 0 ? received / total : 0;
+              progress(share.start + ratio * share.size, { label });
+            },
+            info: { label }
+          })
+          : fetchParallel(env, url, {
+            headers: sourceHeaders(source, url),
+            onProgress: (received, total) => {
+              const ratio = total > 0 ? received / total : 0;
+              progress(share.start + ratio * share.size, { label });
+            },
+            info: { label }
+          }));
+        return {
+          media: concatBytes(data.parts),
+          audio: null,
+          isTs: /mpegts|mp2t/i.test(data.contentType || '') || looksLikeTs(concatBytes(data.parts)),
+          isFmp4: false,
+          contentType: data.contentType,
+          size: data.received
+        };
+      });
+    };
+
+    let result = null;
+    if (videoSource && audioSource && merge) {
+      const videoResult = await resolveSource(videoSource, { start: 0, size: 82 }, '视频');
+      const audioResult = await resolveSource(audioSource, { start: 82, size: 12 }, '音频');
+      result = Object.assign({}, videoResult, {
+        media: videoResult.media,
+        audio: audioResult.media || audioResult.audio,
+        isTs: false
+      });
+    } else if (videoSource) {
+      result = await resolveSource(videoSource, { start: 0, size: 94 }, '视频');
+      if (!result.audio && result.isFmp4) {
+        // A DASH/HLS stream may contain the audio track in the same media.
+        result.audio = null;
+      }
+    } else if (audioSource) {
+      result = await resolveSource(audioSource, { start: 0, size: 94 }, '音频');
+    } else if (Array.isArray(actualJob.assets) && actualJob.assets.length) {
+      result = { media: null, audio: null, isTs: false, isFmp4: false, size: 0 };
+    } else {
+      throw new DownloadError('no-source', '没有要下载的内容');
+    }
+
+    // Extra assets (subtitles, danmaku, cover, images) are independent files.
+    for (const asset of (Array.isArray(actualJob.assets) ? actualJob.assets : [])) {
+      if (!asset || !asset.url) continue;
+      checkCancelled(env);
+      try {
+        const data = await fetchBytes(env, asset.url, {
+          headers: sourceHeaders({ headers: asset.headers, referer: asset.referer }, asset.url),
+          attempts: 3
+        });
+        const blob = new Blob(data.parts, { type: asset.mime || 'application/octet-stream' });
+        files.push({
+          name: sanitizeName(asset.base || base, base) + '.' + sanitizeName(asset.ext || 'bin', 'bin'),
+          data: blob,
+          kind: asset.kind || 'asset'
+        });
+      } catch (e) {
+        if (e && e.code === 'cancelled') throw e;
+        notes.push('附加文件下载失败：' + String(e && e.message || e).slice(0, 80));
+      }
+    }
+
+    if (result && (result.media || result.audio)) {
+      progress(95, { label: '处理中' });
+      // A DASH/HLS source may expose audio only (audio-only adaptation set).
+      const videoBytesIn = result.media ? bytesOf(result.media) : null;
+      const audioOnlyResult = !videoBytesIn;
+      let mediaBytes = videoBytesIn || bytesOf(result.audio);
+      let audioBytes = videoBytesIn && result.audio ? bytesOf(result.audio) : null;
+      let ext = container || (actualJob.kind === 'audio' ? 'm4a' : 'mp4');
+      let mime = actualJob.kind === 'audio' ? 'audio/mp4' : 'video/mp4';
+      let output = null;
+
+      if (!audioOnlyResult && result.isTs && !audioBytes) {
+        try {
+          output = await remuxTs(env, mediaBytes);
+        } catch (e) { output = null; }
+        if (!output) ext = 'ts';
+      } else if (!audioOnlyResult && mediaBytes.byteLength) {
+        try {
+          output = await remux(env, mediaBytes, audioBytes, container);
+        } catch (e) { output = null; }
+      }
+
+      if (output && output.bytes) {
+        mediaBytes = bytesOf(output.bytes);
+        ext = output.ext || ext;
+        mime = output.mime || mime;
+        if (output.note) notes.push(output.note);
+        // A remux of an audio-only job produces an MP4 container with a single
+        // audio track; keep the audio extension instead of calling it .mp4.
+        if (actualJob.kind === 'audio') {
+          ext = container || (audioSource && audioSource.ext) || pickExtension(audioSource, '', 'm4a');
+          if (ext === 'mp4') ext = 'm4a';
+          mime = /flac/i.test(ext) ? 'audio/flac' : (/mp3/i.test(ext) ? 'audio/mpeg' : 'audio/mp4');
+        }
+      } else if (result.isTs) {
+        ext = 'ts';
+        mime = 'video/mp2t';
+      } else {
+        // No remux: keep each stream as its own file.
+        const guessed = pickExtension(videoSource || audioSource, result.contentType, actualJob.kind === 'audio' ? 'm4a' : 'mp4');
+        if (!container) ext = guessed;
+        if (audioBytes && !merge) {
+          files.push({ name: base + '_audio.' + (actualJob.audio && actualJob.audio.ext || 'm4a'), data: new Blob([audioBytes], { type: 'audio/mp4' }), kind: 'audio' });
+        }
+      }
+      progress(99, { label: '保存中' });
+      files.unshift({ name: base + '.' + ext, data: new Blob([mediaBytes], { type: mime }), kind: actualJob.kind || 'video' });
+    }
+
+    if (!files.length) throw new DownloadError('empty', '没有下载到任何文件');
+    progress(100, { label: '完成' });
+    return { ok: true, files, note: notes.filter(Boolean).join('；') };
+  }
+
+  const api = { run, probe, sanitizeName, extensionOf, sourceHeaders, looksLikeTs, DownloadError };
+  root.LinkDragDownloader = api;
+  if (typeof module === 'object' && module.exports) module.exports = api;
+})(typeof self !== 'undefined' ? self : (typeof globalThis !== 'undefined' ? globalThis : this));

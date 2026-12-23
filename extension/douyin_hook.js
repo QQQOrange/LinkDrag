@@ -6,13 +6,32 @@
   if (window.__LPS_DOUYIN_MEDIA_HOOK__) return;
   window.__LPS_DOUYIN_MEDIA_HOOK__ = true;
   var seen = Object.create(null);
+  var hookToken = '';
   var lastApiAwemeId = '';
+  // Full aweme objects (with video.bit_rate renditions) captured from the
+  // page's own search/feed API responses.  site_hook.js reads the same global
+  // so a search-result clip can still be resolved by its exact aweme_id when
+  // it is missing from _ROUTER_DATA.
+  var awemeCache = Object.create(null);
+  var awemeCacheIds = [];
+  try { window.__LPS_DOUYIN_AWEME_CACHE__ = awemeCache; } catch (e) { /* ignore */ }
   var mseChunks = [];
   var mseBytes = 0;
+  // Video appends are large and continuous; a single shared cap used to evict
+  // the small audio SourceBuffer chunks before the user pressed "AI 总结",
+  // leaving MSE reconstruction with video-only fragments.  Keep independent
+  // budgets so audio survives regardless of video throughput.
+  var MSE_AUDIO_MAX_BYTES = 24 * 1024 * 1024;
+  var MSE_VIDEO_MAX_BYTES = 48 * 1024 * 1024;
   var mseSourceSeq = 0;
   var mseBufferSeq = 0;
   var mseBlobOwners = Object.create(null);
-  var MSE_MAX_BYTES = 72 * 1024 * 1024;
+  function setLastApiAwemeId(id) {
+    var value = String(id || '');
+    if (!/^\d{10,}$/.test(value)) return;
+    lastApiAwemeId = value;
+    try { window.__LPS_DOUYIN_LAST_AWEME_ID__ = value; } catch (e) { /* ignore */ }
+  }
   function cleanUrl(value) {
     return String(value || '').replace(/\\u002F/gi, '/').replace(/\\\//g, '/').replace(/&amp;/gi, '&');
   }
@@ -28,10 +47,10 @@
   function report(url) {
     url = cleanUrl(url);
     var idMatch = url.match(/[?&](?:aweme_id|item_id|group_id)=(\d{10,})/i);
-    if (idMatch) lastApiAwemeId = idMatch[1];
+    if (idMatch) setLastApiAwemeId(idMatch[1]);
     if (!isMediaUrl(url) || seen[url]) return;
     seen[url] = true;
-    try { window.postMessage({ source: 'LPS_DOUYIN_MEDIA', url: url }, '*'); } catch (e) { /* ignore */ }
+    try { window.postMessage({ source: 'LPS_DOUYIN_MEDIA', url: url, token: hookToken }, '*'); } catch (e) { /* ignore */ }
   }
   function scanText(text) {
     if (!text || typeof text !== 'string') return;
@@ -39,7 +58,7 @@
     // contain signed URLs are text and small; 2 MB is a generous ceiling.
     if (text.length > 2 * 1024 * 1024) return;
     var idMatch = text.match(/["']aweme_id["']\s*:\s*["']?(\d{10,})/i);
-    if (idMatch) lastApiAwemeId = idMatch[1];
+    if (idMatch) setLastApiAwemeId(idMatch[1]);
     var re = /https?:[^\s"'<>]+/g;
     var match;
     var count = 0;
@@ -48,14 +67,77 @@
       count++;
     }
   }
+  function storeAwemeDetail(id, detail) {
+    try {
+      if (!/^\d{10,}$/.test(String(id || '')) || !detail || typeof detail !== 'object' || !detail.video) return;
+      var previous = awemeCache[id];
+      if (previous && previous.video && Array.isArray(previous.video.bit_rate) && previous.video.bit_rate.length
+        && !(detail.video && Array.isArray(detail.video.bit_rate) && detail.video.bit_rate.length)) return;
+      if (!awemeCache[id]) {
+        awemeCacheIds.push(id);
+        if (awemeCacheIds.length > 40) {
+          var oldest = awemeCacheIds.shift();
+          try { delete awemeCache[oldest]; } catch (e) { /* ignore */ }
+        }
+      }
+      awemeCache[id] = detail;
+    } catch (e) { /* ignore */ }
+  }
+  function captureAwemeData(data, url) {
+    if (!data || typeof data !== 'object') return;
+    var source = String(url || '');
+    if (source && !/aweme|search|feed|general|webcast|item/i.test(source)) return;
+    var stack = [{ node: data, depth: 0 }];
+    var visited = 0;
+    while (stack.length && visited < 4000) {
+      var entry = stack.pop();
+      var node = entry.node;
+      if (!node || typeof node !== 'object' || entry.depth > 6) continue;
+      visited++;
+      if (Array.isArray(node)) {
+        for (var ai = 0; ai < node.length && ai < 80; ai++) stack.push({ node: node[ai], depth: entry.depth + 1 });
+        continue;
+      }
+      try {
+        var detail = node.aweme_detail && node.aweme_detail.video ? node.aweme_detail : node;
+        var id = String(detail.aweme_id || detail.awemeId || '');
+        if (/^\d{10,}$/.test(id) && detail.video && typeof detail.video === 'object') {
+          storeAwemeDetail(id, detail);
+        }
+      } catch (e) { /* ignore */ }
+      var keys = [];
+      try { keys = Object.keys(node); } catch (e) { keys = []; }
+      for (var ki = 0; ki < keys.length && ki < 120; ki++) {
+        if (!/^(aweme_info|aweme_detail|aweme_list|item_list|data|cards|awemeInfo|awemeDetail|awemeList|aweme|aweme_mix_info|mix_info)$/i.test(keys[ki])) continue;
+        var child = null;
+        try { child = node[keys[ki]]; } catch (e) { continue; }
+        if (child && typeof child === 'object') stack.push({ node: child, depth: entry.depth + 1 });
+      }
+    }
+  }
+  function captureAwemeJson(text, url) {
+    if (!text || typeof text !== 'string' || text.length < 32 || text.length > 2 * 1024 * 1024) return;
+    var trimmed = text.replace(/^\s+/, '');
+    if (trimmed.charAt(0) !== '{' && trimmed.charAt(0) !== '[') return;
+    if (trimmed.indexOf('aweme_id') < 0 && trimmed.indexOf('awemeId') < 0) return;
+    var data = null;
+    try { data = JSON.parse(trimmed); } catch (e) { return; }
+    captureAwemeData(data, url);
+  }
   window.addEventListener('message', function (event) {
     if (event.source !== window || !event.data) return;
+    if (event.data.source === 'LPS_HOOK_HELLO') {
+      if (typeof event.data.token === 'string' && event.data.token) hookToken = event.data.token;
+      return;
+    }
+    if (typeof event.data.token === 'string' && event.data.token) hookToken = event.data.token;
     if (event.data.source === 'LPS_DOUYIN_MEDIA_CLEAR') {
       seen = Object.create(null);
       return;
     }
     if (event.data.source === 'LPS_DOUYIN_MSE_REQUEST') {
       var requestId = event.data.id || '';
+      var mseToken = typeof event.data.token === 'string' && event.data.token ? event.data.token : hookToken;
       var requestedOwner = mseBlobOwners[String(event.data.blobUrl || '')] || 0;
       // Without an owner match we cannot prove these chunks belong to the
       // player the user clicked.  Return nothing rather than borrowing another
@@ -72,12 +154,13 @@
         window.postMessage({
           source: 'LPS_DOUYIN_MSE_RESULT',
           id: requestId,
+          token: mseToken,
           chunks: selected.map(function (chunk) {
             return { id: chunk.id, owner: chunk.owner, mime: chunk.mime, at: chunk.at, data: chunk.data };
           })
         }, '*');
       } catch (e) {
-        try { window.postMessage({ source: 'LPS_DOUYIN_MSE_RESULT', id: requestId, chunks: [] }, '*'); } catch (e2) { /* ignore */ }
+        try { window.postMessage({ source: 'LPS_DOUYIN_MSE_RESULT', id: requestId, token: mseToken, chunks: [] }, '*'); } catch (e2) { /* ignore */ }
       }
     }
   });
@@ -132,10 +215,23 @@
               copy = data.buffer.slice(data.byteOffset || 0, (data.byteOffset || 0) + (data.byteLength || 0));
             }
             if (copy && copy.byteLength) {
-              while (mseBytes + copy.byteLength > MSE_MAX_BYTES && mseChunks.length) {
-                mseBytes -= mseChunks.shift().data.byteLength;
+              var isAudioChunk = /audio/i.test(mime);
+              var chunkBudget = isAudioChunk ? MSE_AUDIO_MAX_BYTES : MSE_VIDEO_MAX_BYTES;
+              var sameKindBytes = 0;
+              for (var bi = 0; bi < mseChunks.length; bi++) {
+                if (/audio/i.test(String(mseChunks[bi].mime || '')) === isAudioChunk) sameKindBytes += mseChunks[bi].data.byteLength;
               }
-              if (mseBytes + copy.byteLength <= MSE_MAX_BYTES) {
+              while (sameKindBytes + copy.byteLength > chunkBudget) {
+                var dropIndex = -1;
+                for (var di = 0; di < mseChunks.length; di++) {
+                  if (/audio/i.test(String(mseChunks[di].mime || '')) === isAudioChunk) { dropIndex = di; break; }
+                }
+                if (dropIndex < 0) break;
+                sameKindBytes -= mseChunks[dropIndex].data.byteLength;
+                mseBytes -= mseChunks[dropIndex].data.byteLength;
+                mseChunks.splice(dropIndex, 1);
+              }
+              if (sameKindBytes + copy.byteLength <= chunkBudget) {
                 mseChunks.push({
                   id: this.__lpsMseId || 0,
                   owner: this.__lpsMseOwner || 0,
@@ -169,7 +265,10 @@
             var length = Number(response.headers && response.headers.get ? response.headers.get('content-length') || 0 : 0);
             if (length > 2 * 1024 * 1024) return;
             if (type && !/(json|text|javascript|ecmascript)/i.test(type)) return;
-            response.clone().text().then(scanText, function () {});
+            response.clone().text().then(function (text) {
+              scanText(text);
+              captureAwemeJson(text, url);
+            }, function () {});
           } catch (e) { /* ignore */ }
         }, function () {});
       } catch (e) { /* ignore */ }
@@ -182,12 +281,17 @@
     report(url);
     this.addEventListener('load', function () {
       try {
-        if (this.responseType && this.responseType !== 'text') return;
+        if (this.responseType && this.responseType !== 'text') {
+          if (this.responseType === 'json') captureAwemeData(this.response, this.__lpsUrl || '');
+          return;
+        }
         var type = String(this.getResponseHeader('content-type') || '');
         var length = Number(this.getResponseHeader('content-length') || 0);
         if (length > 2 * 1024 * 1024) return;
         if (type && !/(json|text|javascript|ecmascript)/i.test(type)) return;
-        scanText(this.responseText);
+        var responseText = this.responseText;
+        scanText(responseText);
+        captureAwemeJson(responseText, this.__lpsUrl || '');
       } catch (e) { /* ignore */ }
     });
     return originalOpen.apply(this, arguments);
@@ -277,7 +381,7 @@ function reset() {
 
 function write(e) {
     var a = "string" == typeof e ? function (e) {
-        n = encodeURIComponent(e)['replace'](/%([0-9A-F]{2})/g, (function (e, r) {
+        var n = encodeURIComponent(e)['replace'](/%([0-9A-F]{2})/g, (function (e, r) {
                 return String['fromCharCode']("0x" + r)
             }
         ))
@@ -409,6 +513,7 @@ function result_encrypt(long_str, num = null) {
 
     let result = "";
     let lound = 0;
+    let temp_int = 0;
     let long_int = get_long_int(lound, long_str);
     for (let i = 0; i < long_str.length / 3 * 4; i++) {
         if (Math.floor(i / 4) !== lound) {
@@ -839,8 +944,10 @@ function generate_a_bogus(url_search_params, user_agent) {
   window.addEventListener('message', function (event) {
     if (event.source !== window || !event.data || event.data.source !== 'LPS_DOUYIN_DETAIL') return;
     var requestId = event.data.id || '';
+    var detailToken = typeof event.data.token === 'string' && event.data.token ? event.data.token : hookToken;
+    if (event.data.token) hookToken = detailToken;
     function reply(payload) {
-      try { window.postMessage(Object.assign({ source: 'LPS_DOUYIN_DETAIL_RESULT', id: requestId }, payload), '*'); } catch (e) { /* ignore */ }
+      try { window.postMessage(Object.assign({ source: 'LPS_DOUYIN_DETAIL_RESULT', id: requestId, token: detailToken }, payload), '*'); } catch (e) { /* ignore */ }
     }
     try {
       var awemeId = lpsAwemeId(event.data.awemeId || '');
@@ -885,6 +992,7 @@ function generate_a_bogus(url_search_params, user_agent) {
           // for.  Echoing the request made mismatched detail responses look
           // valid and allowed the wrong clip to be accepted.
           var returnedId = String(detail.aweme_id || detail.awemeId || '');
+          storeAwemeDetail(returnedId, detail);
           reply({ ok: !!(urls.audio.length || urls.video.length), audio: urls.audio, video: urls.video, music: urls.music, title: String(detail.desc || document.title || ''), awemeId: returnedId, duration: Number(detail.video && detail.video.duration) || 0 });
         })
         .catch(function (error) { reply({ ok: false, detail: String(error && error.message || '详情请求失败') }); });
@@ -893,6 +1001,7 @@ function generate_a_bogus(url_search_params, user_agent) {
     }
   });
 
+  try { window.postMessage({ source: 'LPS_DOUYIN_HOOK_READY' }, '*'); } catch (e) { /* ignore */ }
 })();
 
 

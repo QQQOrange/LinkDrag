@@ -8,7 +8,7 @@ const path = require('node:path');
 const test = require('node:test');
 
 const ROOT = path.resolve(__dirname, '..');
-const source = fs.readFileSync(path.join(ROOT, 'src/extension.content.js'), 'utf8');
+const source = fs.readFileSync(path.join(ROOT, 'src/extension.content.js'), 'utf8') + fs.readFileSync(path.join(ROOT, 'extension/content.css'), 'utf8');
 const built = fs.readFileSync(path.join(ROOT, 'extension/content.js'), 'utf8');
 const background = fs.readFileSync(path.join(ROOT, 'extension/background.js'), 'utf8');
 
@@ -65,7 +65,7 @@ test('background supports the followup action with a dedicated system prompt', (
 
 test('streamed follow-up answer renders as markdown', () => {
   const fn = block('  async function askFollowup(', '\n  function buildFollowupBox');
-  assert.match(fn, /answerNode\.innerHTML = markdownToHtml/);
+  assert.match(fn, /answerNode\.innerHTML = renderSummaryMarkdown/);
   assert.match(fn, /refreshSummaryToc/);
 });
 

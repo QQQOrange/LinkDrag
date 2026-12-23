@@ -9,7 +9,7 @@ const path = require('node:path');
 const test = require('node:test');
 
 const ROOT = path.resolve(__dirname, '..');
-const source = fs.readFileSync(path.join(ROOT, 'src/extension.content.js'), 'utf8');
+const source = fs.readFileSync(path.join(ROOT, 'src/extension.content.js'), 'utf8') + fs.readFileSync(path.join(ROOT, 'extension/content.css'), 'utf8');
 function extract(name) {
   const start = source.indexOf('  function ' + name + '(');
   assert.ok(start >= 0, name);
@@ -34,6 +34,7 @@ const code = [
   'imageOriginalVariant',
   'imageOriginalVariants',
   'imageUrlsFromHtml',
+  'videoShellRect',
   'isVideoSummaryEligible'
 ].map((name, index) => index === 0 ? name : extract(name)).join('\n');
 const api = new Function(code + '\nreturn { selectionIntersectsElement, imageOriginalVariants, imageUrlsFromHtml, isVideoSummaryEligible };')();
@@ -53,7 +54,9 @@ test('selection detection only matches text inside the selected range', () => {
 test('selected-text drags are excluded from drop previews', () => {
   assert.match(source, /window\.__LPS_TEXT_DRAG__ = false/);
   assert.match(source, /if \(!previewSource \|\| selectionTouchesEvent\(event\)\) \{[\s\S]*?__LPS_TEXT_DRAG__ = true/);
-  assert.match(source, /target\.closest\('a\[href\],img'\)/);
+  // v5.3.37: only links start a preview drag.
+  assert.match(source, /target\.closest\('a\[href\]'\)/);
+  assert.doesNotMatch(source, /target\.closest\('a\[href\],img'\)/);
   assert.match(source, /function hasUrlPayload\(dt\) \{\s*if \(!dt \|\| window\.__LPS_TEXT_DRAG__\) return false/);
   assert.match(source, /if \(window\.__LPS_TEXT_DRAG__\) \{[\s\S]*?return;/);
 });
@@ -105,7 +108,7 @@ test('video AI eligibility ignores comment/notification videos and tiny players'
 test('the AI button only appears for an eligible hovered/current player', () => {
   assert.doesNotMatch(source, /showVideoAI\(videos\[0\]\)/);
   assert.match(source, /if \(!isVideoSummaryEligible\(video\)\) \{ hideVideoAI\(\); return; \}/);
-  assert.match(source, /if \(!videoAICurrent\) return;/);
+  assert.match(source, /const hovered = videoAtCorner\(event\.clientX, event\.clientY\);/);
   assert.match(source, /button\.style\.left = '-9999px'/);
   assert.match(source, /stable < 3/);
   assert.match(source, /videoAIShowToken\+\+/);

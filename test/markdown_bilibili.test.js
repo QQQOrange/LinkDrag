@@ -9,6 +9,7 @@ const test = require('node:test');
 
 const ROOT = path.resolve(__dirname, '..');
 const source = fs.readFileSync(path.join(ROOT, 'src/extension.content.js'), 'utf8');
+const markdownSource = fs.readFileSync(path.join(ROOT, 'extension/markdown.js'), 'utf8');
 const background = fs.readFileSync(path.join(ROOT, 'extension/background.js'), 'utf8');
 const hook = fs.readFileSync(path.join(ROOT, 'extension/douyin_hook.js'), 'utf8');
 
@@ -21,7 +22,9 @@ function extract(name) {
   return source.slice(start, end).trimEnd();
 }
 
-const api = new Function(extract('markdownToHtml') + '\nreturn markdownToHtml;')();
+const markdownStart = markdownSource.indexOf('function markdownToHtml(source) {');
+const markdownEnd = markdownSource.indexOf('/* __LPS_MARKDOWN_END__ */');
+const api = new Function(markdownSource.slice(markdownStart, markdownEnd) + '\nreturn markdownToHtml;')();
 
 test('markdown renders GitHub-style tables with alignment', () => {
   const html = api('| 指标 | 数值 |\n|:---|---:|\n| 时长 | 12:30 |\n| 大小 | 42MB |');

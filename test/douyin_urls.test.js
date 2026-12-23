@@ -38,7 +38,7 @@ const code = [
 ].map((name, index) => index === 0 ? name : extract(name)).join('\n');
 global.location = { hostname: 'www.douyin.com', href: 'https://www.douyin.com/?recommend=1' };
 global.window = { URL, innerHeight: 900 };
-const api = new Function(code + '\nreturn { pushDouyinUrl, collectDouyinAudioUrls, collectDouyinUrls, douyinAwemeIdFromUrl, douyinUrlMatchesAweme, douyinDurationSeconds, douyinUrlParam, douyinAudioTrackForVideo, awemeIdFromVideo, selectMediaCandidate };')();
+const api = new Function(code + '\nreturn { pushDouyinUrl, collectDouyinAudioUrls, collectDouyinUrls, douyinAwemeIdFromUrl, douyinUrlMatchesAweme, douyinDurationSeconds, douyinUrlParam, douyinAudioTracksForVideo, douyinAudioTrackForVideo, awemeIdFromVideo, selectMediaCandidate };')();
 
 test('collects music.play_url object and string forms', () => {
   const out = [];
@@ -163,6 +163,9 @@ test('paired Douyin audio requests are bound by the current request log token', 
     ]
   };
   assert.equal(api.douyinAudioTrackForVideo({ currentSrc: current }), 'https://v26-web.douyinvod.com/video/tos/cn/media-audio-und-mp4a/?l=LOG-123');
+  // A blob/MediaSource player exposes no `l` token: recent audio requests may
+  // belong to neighbouring feed clips and must not be paired with it.
+  assert.deepEqual(api.douyinAudioTracksForVideo({ currentSrc: 'blob:https://www.douyin.com/current' }), []);
   delete global.window.performance;
   assert.equal(api.douyinAudioTrackForVideo({ currentSrc: current }), '');
 });
@@ -175,9 +178,84 @@ test('the video branch tries the bound audio-only track before giving up', () =>
   assert.match(source, /payload\.kind === 'audio' && \(payload\.url \|\| payload\.transcript\)/);
 });
 
+test('Douyin MSE videos skip the dead blob fetch and have a pipeline watchdog', () => {
+  // Douyin never runs the generic "download the video and decode it" step: the
+  // MSE chunks are local and the detail API exposes a small muxed rendition,
+  // both far faster than fetching a full-quality MP4 (which used to burn a
+  // 3-minute timeout first).
+  assert.match(source, /if \(!audio && !audioTranscript && !isDouyinPage\) \{/);
+  assert.match(source, /正在读取抖音 MSE 音轨分片/);
+  assert.match(source, /state\.runToken = \(Number\(state\.runToken\) \|\| 0\) \+ 1/);
+  assert.match(source, /音视频总结超时（5 分钟）/);
+});
+
+test('long videos prefer background transcription and cap local capture', () => {
+  assert.match(source, /const directAudio = await requestDescriptorTranscript\(item, expectedDuration, 1\)/);
+  assert.match(source, /正在优先读取独立音轨/);
+  assert.match(source, /远程转写未成功/);
+  assert.match(source, /Math\.min\(180000/);
+  assert.match(source, /正在本地解码\/采集视频音轨/);
+});
+
 test('long audio candidates are transcribed in the offscreen worker before in-page decoding', () => {
-  assert.match(source, /const remote = await requestRemoteTranscript\(audioEntry\)/);
+  assert.match(source, /const remote = await requestRemoteTranscript\(audioEntry, seconds =>/);
   assert.match(source, /audioTranscript = remote\.text/);
   assert.match(source, /payload = \{ kind: 'audio', transcript: audioTranscript, returnTranscript: true/);
-  assert.match(source, /远程转写超过 900 秒没有返回/);
+  assert.match(source, /const limitMs = Math\.max\(5000, Number\(timeoutMs\) \|\| 180000\)/);
+  assert.match(source, /远程转写超过 ' \+ Math\.round\(limitMs \/ 1000\) \+ ' 秒没有返回/);
+});
+
+test('aweme ids fall back to the unique video link inside a search card', () => {
+  const id = '7696555682748796223';
+  const link = { getAttribute: name => (name === 'href' ? `/video/${id}` : null), href: `https://www.douyin.com/video/${id}` };
+  const card = {
+    getAttribute: () => null, attributes: [], className: '', outerHTML: '<div class="search-card"></div>',
+    parentElement: null,
+    querySelectorAll: selector => (selector === 'video' ? [video] : [link])
+  };
+  const video = {
+    poster: '', currentSrc: 'blob:https://www.douyin.com/current', src: '',
+    getAttribute: () => null, attributes: [], className: '', outerHTML: '<video></video>',
+    parentElement: card
+  };
+  assert.equal(api.awemeIdFromVideo(video), id);
+});
+
+test('a shared list container never lends a neighbouring search result id', () => {
+  const otherId = '7696555682748796999';
+  const ownId = '7696555682748796223';
+  const links = [
+    { getAttribute: () => `/video/${otherId}` },
+    { getAttribute: () => `/video/${ownId}` }
+  ];
+  const otherVideo = { poster: '', currentSrc: '', src: '', parentElement: null };
+  const container = {
+    getAttribute: () => null, attributes: [], className: '', outerHTML: '<ul class="search-list"></ul>',
+    parentElement: null,
+    querySelectorAll: selector => (selector === 'video' ? [video, otherVideo] : links)
+  };
+  const video = {
+    poster: '', currentSrc: 'blob:https://www.douyin.com/current', src: '',
+    getAttribute: () => null, attributes: [], className: '', outerHTML: '<video></video>',
+    parentElement: container
+  };
+  assert.equal(api.awemeIdFromVideo(video), '');
+});
+
+test('a card with links to different clips is not guessed', () => {
+  const links = [
+    { getAttribute: () => '/video/7696555682748796223' },
+    { getAttribute: () => '/video/7696555682748796999' }
+  ];
+  const card = {
+    getAttribute: () => null, attributes: [], className: '', outerHTML: '<div class="mixed-card"></div>',
+    parentElement: null,
+    querySelectorAll: selector => (selector === 'video' ? [video] : links)
+  };
+  const video = {
+    poster: '', currentSrc: 'blob:https://www.douyin.com/current', src: '',
+    getAttribute: () => null, attributes: [], className: '', outerHTML: '<video></video>',
+    parentElement: card
+  };
+  assert.equal(api.awemeIdFromVideo(video), '');
 });

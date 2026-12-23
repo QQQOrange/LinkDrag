@@ -29,7 +29,7 @@ test('subtitle probes are bounded and Douyin skips the empty subtitle wait', () 
 
 test('long ASR work uses bounded parallelism while preserving chunk order', () => {
   const offscreen = read('extension/offscreen.js');
-  assert.match(offscreen, /const concurrency = Math\.min\(2, totalChunks\)/);
+  assert.match(offscreen, /const concurrency = Math\.min\(3, totalChunks\)/);
   assert.match(offscreen, /Promise\.all\(Array\.from\(\{ length: concurrency \}/);
   assert.match(offscreen, /const parts = new Array\(totalChunks\)/);
   assert.match(offscreen, /parts\[index\] = one\.text/);

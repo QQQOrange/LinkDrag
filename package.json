@@ -1,0 +1,15 @@
+{
+  "name": "linkdrag",
+  "version": "5.3.58",
+  "private": true,
+  "description": "LinkDrag — Chromium MV3 extension: in-place link preview, image preview, AI page/media summaries and video downloads.",
+  "scripts": {
+    "build": "python tools/build_content.py",
+    "check": "python tools/build_content.py --check",
+    "test": "node tools/run_tests.js",
+    "verify": "python tools/build_content.py --check && node tools/run_tests.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

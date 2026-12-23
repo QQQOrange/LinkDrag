@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "LinkDrag",
   "short_name": "LinkDrag",
-  "version": "1.1.23",
-  "description": "LinkDrag — drag, hover, long-press or Alt+click links to preview pages in place; drag images to view originals; AI page/media summaries and SRT export.",
+  "version": "5.3.58",
+  "description": "LinkDrag — preview links in place, view original images, AI page/media summaries, and download videos from Bilibili, YouTube, Douyin, Kuaishou, Xiaohongshu, Xigua, TikTok, Instagram and X with real quality selection.",
   "minimum_chrome_version": "120",
   "author": "FOX / QQQOrange / 完全体 (extension port)",
   "permissions": [
@@ -18,7 +18,8 @@
     "downloads",
     "declarativeNetRequest",
     "webRequest",
-    "notifications"
+    "notifications",
+    "activeTab"
   ],
   "host_permissions": [
     "<all_urls>"
@@ -66,7 +67,22 @@
         "file:///*"
       ],
       "js": [
-        "content.js"
+        "markdown.js",
+        "ai-prompts.js",
+        "content.js",
+        "ai-summary-format.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*",
+        "file:///*"
+      ],
+      "js": [
+        "frame_bridge.js"
       ],
       "run_at": "document_start",
       "all_frames": true,
@@ -110,6 +126,33 @@
       "run_at": "document_start",
       "all_frames": true,
       "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://*.bilibili.com/*",
+        "http://*.bilibili.com/*",
+        "https://*.youtube.com/*",
+        "http://*.youtube.com/*",
+        "https://youtu.be/*",
+        "https://*.douyin.com/*",
+        "https://*.iesdouyin.com/*",
+        "https://*.kuaishou.com/*",
+        "https://*.gifshow.com/*",
+        "https://*.xiaohongshu.com/*",
+        "https://*.ixigua.com/*",
+        "https://*.tiktok.com/*",
+        "https://*.instagram.com/*",
+        "https://*.x.com/*",
+        "https://*.twitter.com/*",
+        "https://*.facebook.com/*",
+        "https://*.fb.watch/*"
+      ],
+      "js": [
+        "site_hook.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": false,
+      "world": "MAIN"
     }
   ],
   "declarative_net_request": {
@@ -120,5 +163,15 @@
         "path": "rules.json"
       }
     ]
-  }
+  },
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "content.css"
+      ],
+      "matches": [
+        "<all_urls>"
+      ]
+    }
+  ]
 }

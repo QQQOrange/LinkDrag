@@ -7,6 +7,7 @@
   var seen = Object.create(null);
   var seenCount = 0;
   var observedTimedTextUrls = [];
+  var hookToken = '';
   function recordTimedText(url) {
     try {
       var raw = String(url || '');
@@ -62,6 +63,60 @@
       return { c: client.clientName || 'WEB', cver: client.clientVersion || '', hl: client.hl || '' };
     } catch (e) { return { c: 'WEB', cver: '', hl: '' }; }
   }
+  function ytCurrentVideoId() {
+    try {
+      var query = new URLSearchParams(location.search).get('v');
+      if (query) return query;
+    } catch (e0) { /* ignore */ }
+    try {
+      if (/youtu\.be$/i.test(String(location.hostname || ''))) {
+        var short = String(location.pathname || '').match(/^\/([\w-]{6,})/);
+        if (short) return short[1];
+      }
+      var path = String(location.pathname || '').match(/\/(?:shorts|live|embed|v)\/([\w-]{6,})/);
+      if (path) return path[1];
+    } catch (e1) { /* ignore */ }
+    return '';
+  }
+  /**
+   * YouTube is a SPA: after navigating to another video,
+   * `window.ytInitialPlayerResponse` still describes the first video.  Prefer
+   * the live player response and reject any response naming another video.
+   */
+  function ytCurrentPlayerResponse() {
+    var currentId = ytCurrentVideoId();
+    var candidates = [];
+    try {
+      var player = document.getElementById('movie_player');
+      if (player && typeof player.getPlayerResponse === 'function') candidates.push(player.getPlayerResponse());
+    } catch (e0) { /* ignore */ }
+    try { if (window.ytInitialPlayerResponse) candidates.push(window.ytInitialPlayerResponse); } catch (e1) { /* ignore */ }
+    try {
+      if (window.ytplayer && window.ytplayer.config && window.ytplayer.config.args) {
+        var raw = window.ytplayer.config.args.player_response;
+        candidates.push(typeof raw === 'string' ? JSON.parse(raw) : raw);
+      }
+    } catch (e2) { /* ignore */ }
+    for (var i = 0; i < candidates.length; i++) {
+      var response = candidates[i];
+      if (!response) continue;
+      var id = String((response.videoDetails && response.videoDetails.videoId) || '');
+      if (currentId && id && id !== currentId) continue;
+      return response;
+    }
+    return null;
+  }
+  function ytDataMatchesPage(data, currentId) {
+    if (!data) return false;
+    if (!currentId) return true;
+    var id = '';
+    try {
+      var endpoint = data.currentVideoEndpoint && data.currentVideoEndpoint.watchEndpoint;
+      id = String((endpoint && endpoint.videoId) || '');
+    } catch (e) { id = ''; }
+    return !id || id === currentId;
+  }
+
   function observedTimedText(language) {
     var videoId = new URL(location.href).searchParams.get('v') || '';
     var urls = observedTimedTextUrls.slice().reverse();
@@ -76,8 +131,8 @@
     var observed = observedTimedText(track.languageCode || '');
     if (observed) base = observed;
     var u = new URL(base, location.href);
-    var videoId = new URL(location.href).searchParams.get('v') || '';
-    u.searchParams.set('v', videoId);
+    var videoId = ytCurrentVideoId();
+    if (videoId) u.searchParams.set('v', videoId);
     u.searchParams.set('lang', track.languageCode || '');
     u.searchParams.set('fmt', 'json3');
     var sourceParams = new URL(track.baseUrl || base, location.href).searchParams;
@@ -92,7 +147,7 @@
   function ytSleep(ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); }
   async function forceYtTimedText(track) {
     var player = document.getElementById('movie_player');
-    var response = window.ytInitialPlayerResponse || (player && player.getPlayerResponse ? player.getPlayerResponse() : null);
+    var response = ytCurrentPlayerResponse();
     var rawTracks = response && response.captions && response.captions.playerCaptionsTracklistRenderer && response.captions.playerCaptionsTracklistRenderer.captionTracks;
     if (!player || !Array.isArray(rawTracks)) return '';
     var raw = rawTracks.find(function (item) { return item.languageCode === track.languageCode; });
@@ -123,7 +178,7 @@
     seen[url] = true;
     seenCount++;
     if (seenCount > 1000) { seen = Object.create(null); seenCount = 0; }
-    try { window.postMessage({ source: 'LPS_MEDIA_URL', url: url }, '*'); } catch (e) { /* ignore */ }
+    try { window.postMessage({ source: 'LPS_MEDIA_URL', url: url, token: hookToken }, '*'); } catch (e) { /* ignore */ }
   }
   function scanText(text) {
     if (!text || typeof text !== 'string') return;
@@ -134,23 +189,27 @@
   }
   window.addEventListener('message', async function (event) {
     if (event.source !== window || !event.data) return;
+    if (event.data.source === 'LPS_HOOK_HELLO') {
+      if (typeof event.data.token === 'string' && event.data.token) hookToken = event.data.token;
+      return;
+    }
     if (event.data.source === 'LPS_MEDIA_URL_CLEAR') {
       seen = Object.create(null);
       seenCount = 0;
       return;
     }
     if (event.data.source !== 'LPS_BILI_RESOLVE' && event.data.source !== 'LPS_BILI_SUBTITLE' && event.data.source !== 'LPS_YT_SUBTITLE' && event.data.source !== 'LPS_YT_AUDIO' && event.data.source !== 'LPS_YT_TRANSCRIPT') return;
+    if (typeof event.data.token === 'string' && event.data.token) hookToken = event.data.token;
     var requestId = event.data.id || '';
+    // Every reply echoes the request token (and captured-media pushes reuse the
+    // session token from HELLO) so the content script drops forged messages.
+    var requestToken = typeof event.data.token === 'string' && event.data.token ? event.data.token : hookToken;
     function reply(url, detail) {
-      try { window.postMessage({ source: 'LPS_BILI_AUDIO_RESULT', id: requestId, url: url || '', detail: detail || '' }, '*'); } catch (e) { /* ignore */ }
+      try { window.postMessage({ source: 'LPS_BILI_AUDIO_RESULT', id: requestId, token: requestToken, url: url || '', detail: detail || '' }, '*'); } catch (e) { /* ignore */ }
     }
     if (event.data.source === 'LPS_YT_AUDIO') {
       try {
-        var audioPlayer = window.ytInitialPlayerResponse || null;
-        if (!audioPlayer) {
-          var audioEl = document.getElementById('movie_player');
-          if (audioEl && typeof audioEl.getPlayerResponse === 'function') audioPlayer = audioEl.getPlayerResponse();
-        }
+        var audioPlayer = ytCurrentPlayerResponse();
         var audioFormats = audioPlayer && audioPlayer.streamingData
           ? (Array.isArray(audioPlayer.streamingData.adaptiveFormats) ? audioPlayer.streamingData.adaptiveFormats : (Array.isArray(audioPlayer.streamingData.formats) ? audioPlayer.streamingData.formats : []))
           : [];
@@ -168,23 +227,15 @@
             } catch (e6) { audioUrl = ''; }
           }
         }
-        window.postMessage({ source: 'LPS_YT_AUDIO_RESULT', id: requestId, ok: !!audioUrl, url: audioUrl }, '*');
+        window.postMessage({ source: 'LPS_YT_AUDIO_RESULT', id: requestId, token: requestToken, ok: !!audioUrl, url: audioUrl }, '*');
       } catch (e) {
-        try { window.postMessage({ source: 'LPS_YT_AUDIO_RESULT', id: requestId, ok: false, url: '' }, '*'); } catch (e2) { /* ignore */ }
+        try { window.postMessage({ source: 'LPS_YT_AUDIO_RESULT', id: requestId, token: requestToken, ok: false, url: '' }, '*'); } catch (e2) { /* ignore */ }
       }
       return;
     }
     if (event.data.source === 'LPS_YT_SUBTITLE') {
       try {
-        var ytPlayer = window.ytInitialPlayerResponse || null;
-        if (!ytPlayer) {
-          var playerEl = document.getElementById('movie_player');
-          if (playerEl && typeof playerEl.getPlayerResponse === 'function') ytPlayer = playerEl.getPlayerResponse();
-        }
-        if (!ytPlayer && window.ytplayer && window.ytplayer.config && window.ytplayer.config.args) {
-          ytPlayer = window.ytplayer.config.args.player_response || null;
-          if (typeof ytPlayer === 'string') { try { ytPlayer = JSON.parse(ytPlayer); } catch (e7) { ytPlayer = null; } }
-        }
+        var ytPlayer = ytCurrentPlayerResponse();
         var ytRenderer = ytPlayer && ytPlayer.captions && ytPlayer.captions.playerCaptionsTracklistRenderer;
         var ytTracks = ytRenderer && Array.isArray(ytRenderer.captionTracks) ? ytRenderer.captionTracks.slice() : [];
         var ytOrder = ['zh-Hans', 'zh-CN', 'zh', 'zh-Hant', 'en', 'en-orig'];
@@ -196,6 +247,7 @@
         };
         ytTracks.sort(function (a, b) { return ytScore(a) - ytScore(b); });
         var ytText = '';
+        var ytCues = [];
         var ytTried = [];
         // Chrono also uses the player's native textTracks before HTTP requests.
         try {
@@ -207,9 +259,15 @@
             if (nativeTrack) {
               var oldMode = nativeTrack.mode;
               nativeTrack.mode = 'hidden';
-              var nativeLines = Array.prototype.map.call(nativeTrack.cues || [], function (cue) { return String(cue && cue.text || '').trim(); }).filter(Boolean);
+              var nativeCues = Array.prototype.map.call(nativeTrack.cues || [], function (cue) {
+                var start = Number(cue && cue.startTime) || 0;
+                var end = Number(cue && cue.endTime) || (start + 2);
+                return { start: start, end: Math.max(start + 0.2, end), text: String(cue && cue.text || '').replace(/\s+/g, ' ').trim() };
+              }).filter(function (cue) { return cue.text; });
+              var nativeLines = nativeCues.map(function (cue) { return cue.text; });
               nativeTrack.mode = oldMode;
               ytText = nativeLines.join('\n').trim();
+              if (nativeCues.length) ytCues = nativeCues;
             }
           }
         } catch (e11) { /* ignore */ }
@@ -233,16 +291,27 @@
               try { ytPayload = JSON.parse(rawYt); } catch (e9) { ytPayload = null; }
               var ytEvents = ytPayload && Array.isArray(ytPayload.events) ? ytPayload.events : [];
               var ytLines = [];
+              var ytEventCues = [];
               ytEvents.forEach(function (ev) {
                 if (ev && Array.isArray(ev.segs)) {
                   var line = ev.segs.map(function (seg) { return seg && seg.utf8 ? seg.utf8 : ''; }).join('');
-                  if (line.trim()) ytLines.push(line);
+                  if (line.trim()) {
+                    ytLines.push(line);
+                    if (Number.isFinite(Number(ev.tStartMs))) {
+                      var evStart = Math.max(0, Number(ev.tStartMs) / 1000);
+                      ytEventCues.push({
+                        start: evStart,
+                        end: evStart + Math.max(0.2, (Number(ev.dDurationMs) || 2000) / 1000),
+                        text: line.replace(/\s+/g, ' ').trim()
+                      });
+                    }
+                  }
                 } else if (ev && ev.t && String(ev.t).trim()) {
                   ytLines.push(String(ev.t));
                 }
               });
               ytText = ytLines.join('\n').trim();
-              if (ytText) break;
+              if (ytText) { ytCues = ytEventCues; break; }
             } catch (e10) { /* try next */ }
           }
           if (ytText) break;
@@ -257,25 +326,42 @@
               try { forcedJson = JSON.parse(forcedRaw); } catch (e12) { forcedJson = null; }
               var forcedEvents = forcedJson && Array.isArray(forcedJson.events) ? forcedJson.events : [];
               var forcedLines = [];
+              var forcedCues = [];
               forcedEvents.forEach(function (ev) {
                 if (ev && Array.isArray(ev.segs)) {
                   var forcedLine = ev.segs.map(function (seg) { return seg && seg.utf8 ? seg.utf8 : ''; }).join('');
-                  if (forcedLine.trim()) forcedLines.push(forcedLine);
+                  if (forcedLine.trim()) {
+                    forcedLines.push(forcedLine);
+                    if (Number.isFinite(Number(ev.tStartMs))) {
+                      var forcedStart = Math.max(0, Number(ev.tStartMs) / 1000);
+                      forcedCues.push({
+                        start: forcedStart,
+                        end: forcedStart + Math.max(0.2, (Number(ev.dDurationMs) || 2000) / 1000),
+                        text: forcedLine.replace(/\s+/g, ' ').trim()
+                      });
+                    }
+                  }
                 } else if (ev && ev.t && String(ev.t).trim()) forcedLines.push(String(ev.t));
               });
               ytText = forcedLines.join('\n').trim();
+              if (ytText && forcedCues.length) ytCues = forcedCues;
             }
           } catch (e13) { /* ignore */ }
         }
-        window.postMessage({ source: 'LPS_YT_SUBTITLE_RESULT', id: requestId, ok: !!ytText, text: ytText, detail: ytText ? '' : 'no caption tracks', tried: ytTried.length }, '*');
+        window.postMessage({ source: 'LPS_YT_SUBTITLE_RESULT', id: requestId, token: requestToken, ok: !!ytText, text: ytText, cues: ytCues, detail: ytText ? '' : 'no caption tracks', tried: ytTried.length }, '*');
       } catch (e) {
-        try { window.postMessage({ source: 'LPS_YT_SUBTITLE_RESULT', id: requestId, ok: false, text: '', detail: String(e) }, '*'); } catch (e2) { /* ignore */ }
+        try { window.postMessage({ source: 'LPS_YT_SUBTITLE_RESULT', id: requestId, token: requestToken, ok: false, text: '', detail: String(e) }, '*'); } catch (e2) { /* ignore */ }
       }
       return;
     }
     if (event.data.source === 'LPS_YT_TRANSCRIPT') {
       try {
+        var ytCurrentId = ytCurrentVideoId();
         var ytData = window.ytInitialData;
+        if (!ytDataMatchesPage(ytData, ytCurrentId)) {
+          window.postMessage({ source: 'LPS_YT_TRANSCRIPT_RESULT', id: requestId, token: requestToken, ok: false, detail: 'stale ytInitialData' }, '*');
+          return;
+        }
         var ytToken = '';
         var findToken = function (node) {
           if (!node || typeof node !== 'object' || ytToken) return;
@@ -292,31 +378,42 @@
           for (var k in node) if (Object.prototype.hasOwnProperty.call(node, k)) findToken(node[k]);
         };
         findToken(ytData);
-        if (!ytToken) { window.postMessage({ source: 'LPS_YT_TRANSCRIPT_RESULT', id: requestId, ok: false, detail: 'no transcript panel' }, '*'); return; }
+        if (!ytToken) { window.postMessage({ source: 'LPS_YT_TRANSCRIPT_RESULT', id: requestId, token: requestToken, ok: false, detail: 'no transcript panel' }, '*'); return; }
         var ytKey = window.ytcfg && window.ytcfg.get ? window.ytcfg.get('INNERTUBE_API_KEY') : '';
         var ytContext = window.ytcfg && window.ytcfg.get ? window.ytcfg.get('INNERTUBE_CONTEXT') : null;
-        if (!ytKey || !ytContext) { window.postMessage({ source: 'LPS_YT_TRANSCRIPT_RESULT', id: requestId, ok: false, detail: 'no ytcfg' }, '*'); return; }
+        if (!ytKey || !ytContext) { window.postMessage({ source: 'LPS_YT_TRANSCRIPT_RESULT', id: requestId, token: requestToken, ok: false, detail: 'no ytcfg' }, '*'); return; }
         var ytRes = await fetch('https://www.youtube.com/youtubei/v1/get_transcript?key=' + encodeURIComponent(ytKey), {
           method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ context: ytContext, params: ytToken })
         });
-        if (!ytRes.ok) { window.postMessage({ source: 'LPS_YT_TRANSCRIPT_RESULT', id: requestId, ok: false, detail: 'HTTP ' + ytRes.status }, '*'); return; }
+        if (!ytRes.ok) { window.postMessage({ source: 'LPS_YT_TRANSCRIPT_RESULT', id: requestId, token: requestToken, ok: false, detail: 'HTTP ' + ytRes.status }, '*'); return; }
         var ytJson = await ytRes.json();
         var ytLines = [];
+        var ytTranscriptCues = [];
         var collectYt = function (node) {
           if (!node || typeof node !== 'object') return;
           if (node.transcriptSegmentRenderer) {
-            var snippet = node.transcriptSegmentRenderer.snippet || {};
+            var segment = node.transcriptSegmentRenderer;
+            var snippet = segment.snippet || {};
             var runs = Array.isArray(snippet.runs) ? snippet.runs : [];
             var line = runs.map(function (run) { return run && run.text ? run.text : ''; }).join('');
-            if (line.trim()) ytLines.push(line);
+            if (line.trim()) {
+              ytLines.push(line);
+              var segStartMs = Number(segment.startMs);
+              if (Number.isFinite(segStartMs) && segStartMs >= 0) {
+                var segStart = segStartMs / 1000;
+                var segEndMs = Number(segment.endMs);
+                var segEnd = Number.isFinite(segEndMs) && segEndMs > segStartMs ? segEndMs / 1000 : segStart + Math.max(2, line.length * 0.18);
+                ytTranscriptCues.push({ start: segStart, end: Math.max(segStart + 0.2, segEnd), text: line.replace(/\s+/g, ' ').trim() });
+              }
+            }
           }
           for (var yk in node) if (Object.prototype.hasOwnProperty.call(node, yk)) collectYt(node[yk]);
         };
         collectYt(ytJson);
-        window.postMessage({ source: 'LPS_YT_TRANSCRIPT_RESULT', id: requestId, ok: true, text: ytLines.join('\n') }, '*');
+        window.postMessage({ source: 'LPS_YT_TRANSCRIPT_RESULT', id: requestId, token: requestToken, ok: true, text: ytLines.join('\n'), cues: ytTranscriptCues }, '*');
       } catch (e) {
-        try { window.postMessage({ source: 'LPS_YT_TRANSCRIPT_RESULT', id: requestId, ok: false, detail: String(e) }, '*'); } catch (e2) { /* ignore */ }
+        try { window.postMessage({ source: 'LPS_YT_TRANSCRIPT_RESULT', id: requestId, token: requestToken, ok: false, detail: String(e) }, '*'); } catch (e2) { /* ignore */ }
       }
       return;
     }
@@ -368,9 +465,9 @@
             }
           }
         } catch (e4) { /* text fetch can fall back to content fetch */ }
-        try { window.postMessage({ source: 'LPS_BILI_SUBTITLE_RESULT', id: requestId, subtitles: subs, text: subText, cues: subCues, data: subData }, '*'); } catch (e) { /* ignore */ }
+        try { window.postMessage({ source: 'LPS_BILI_SUBTITLE_RESULT', id: requestId, token: requestToken, subtitles: subs, text: subText, cues: subCues, data: subData }, '*'); } catch (e) { /* ignore */ }
       } catch (e) {
-        try { window.postMessage({ source: 'LPS_BILI_SUBTITLE_RESULT', id: requestId, subtitles: [], detail: String(e) }, '*'); } catch (e2) { /* ignore */ }
+        try { window.postMessage({ source: 'LPS_BILI_SUBTITLE_RESULT', id: requestId, token: requestToken, subtitles: [], detail: String(e) }, '*'); } catch (e2) { /* ignore */ }
       }
       return;
     }
@@ -438,4 +535,5 @@
     report(this.__lpsMediaUrl || '');
     return originalSend.apply(this, arguments);
   };
+  try { window.postMessage({ source: 'LPS_MEDIA_HOOK_READY' }, '*'); } catch (e) { /* ignore */ }
 })();

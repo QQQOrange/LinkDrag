@@ -8,7 +8,7 @@ const path = require('node:path');
 const test = require('node:test');
 
 const ROOT = path.resolve(__dirname, '..');
-const source = fs.readFileSync(path.join(ROOT, 'src', 'extension.content.js'), 'utf8');
+const source = fs.readFileSync(path.join(ROOT, 'src', 'extension.content.js'), 'utf8') + fs.readFileSync(path.join(ROOT, 'extension/content.css'), 'utf8');
 
 test('auto theme samples UI surfaces and excludes media stages', () => {
   assert.match(source, /UI_COLOR_SELECTORS/);

@@ -35,13 +35,12 @@ const DEFAULT_AI_CONFIG = {
   mediaEndpoint: 'https://api.siliconflow.cn/v1/audio/transcriptions'
 };
 const aiStreamControllers = new WeakMap();
-try { importScripts('hls.js'); } catch (e) { /* parser unavailable */ }
 
 const CONTEXT_MENU_IDS = ['ldp-preview-link', 'ldp-preview-image', 'ldp-preview-selection', 'ldp-open-settings'];
 const MAX_FETCH_BYTES = 12 * 1024 * 1024;
 const capturedMediaByTab = new Map();
-/** Tab currently receiving proxy-download progress (set per download). */
-let lastDownloadTabId = -1;
+/** Last chrome.tabs.captureVisibleTab time (rate limit is 2 calls/second). */
+let lastCaptureAt = 0;
 const MEDIA_REQUEST_RE = /(douyinvod|video\/tos|aweme\/v1\/play|mime_type=video|mime_type=audio|\.mp4(?:$|\?)|\.m4s(?:$|\?)|\.flv(?:$|\?)|\.mp3(?:$|\?)|\.m4a(?:$|\?)|\.webm(?:$|\?)|\.ts(?:$|\?)|\.aac(?:$|\?)|\.m3u8(?:$|\?)|\.mpd(?:$|\?))/i;
 const HLS_REQUEST_RE = /\.m3u8(?:$|\?)|[?&](?:format|type)=m3u8/i;
 const DASH_REQUEST_RE = /\.mpd(?:$|\?)/i;
@@ -55,8 +54,13 @@ function classifyCapturedMedia(url, contentType) {
   const type = String(contentType || '').toLowerCase();
   if (HLS_REQUEST_RE.test(target) || /mpegurl/.test(type)) return 'hls';
   if (DASH_REQUEST_RE.test(target) || /dash\+xml/.test(type)) return 'dash';
+  // HLS/DASH segments and keys are pieces of a stream, not standalone files.
+  // Returning them as `video` used to make the newest `.ts` segment win over
+  // the playlist that actually describes the whole video.
+  if (/\.(?:ts|m4s|key)(?:$|\?)/i.test(target)
+    || /(?:^|\/)(?:init|seg|segment|chunk|frag|part)[-_]?\d*\.(?:mp4|m4s|ts)(?:$|\?)/i.test(target)) return 'segment';
   if (/^audio\//.test(type) || /\.(?:mp3|m4a|aac|oga|opus|wav)(?:$|\?)/i.test(target)) return 'audio';
-  if (/^video\//.test(type) || /\.(?:mp4|m4s|flv|webm|mov|mkv|ts)(?:$|\?)/i.test(target)) return 'video';
+  if (/^video\//.test(type) || /\.(?:mp4|flv|webm|mov|mkv)(?:$|\?)/i.test(target)) return 'video';
   return '';
 }
 // MV3 workers are evicted aggressively, which used to wipe the in-memory
@@ -65,17 +69,27 @@ function classifyCapturedMedia(url, contentType) {
 // browser closes) so the data survives a worker restart.
 const CAPTURE_STORE_PREFIX = 'ldp:capturedMedia:';
 let capturePersistTimer = 0;
+const dirtyCaptureTabs = new Set();
 function scheduleCapturePersist(tabId) {
+  if (Number.isInteger(tabId) && tabId >= 0) dirtyCaptureTabs.add(tabId);
   if (capturePersistTimer) return;
   capturePersistTimer = setTimeout(() => {
     capturePersistTimer = 0;
+    const dirty = Array.from(dirtyCaptureTabs);
+    dirtyCaptureTabs.clear();
+    if (!dirty.length) return;
     try {
       const payload = {};
-      for (const [id, list] of capturedMediaByTab) {
-        if (!list || !list.length) continue;
-        payload[CAPTURE_STORE_PREFIX + id] = list.slice(0, 32);
+      const removals = [];
+      for (const id of dirty) {
+        const list = capturedMediaByTab.get(id);
+        if (Array.isArray(list) && list.length) payload[CAPTURE_STORE_PREFIX + id] = list.slice(0, 32);
+        else removals.push(CAPTURE_STORE_PREFIX + id);
       }
-      if (chrome.storage && chrome.storage.session) chrome.storage.session.set(payload).catch(() => {});
+      const storage = chrome.storage && chrome.storage.session;
+      if (!storage) return;
+      if (Object.keys(payload).length) storage.set(payload).catch(() => {});
+      if (removals.length) storage.remove(removals).catch(() => {});
     } catch (e) { /* ignore */ }
   }, 700);
 }
@@ -105,6 +119,9 @@ try {
 function rememberCapturedMedia(tabId, url, requestType, contentType) {
   if (tabId < 0 || !/^https?:\/\//i.test(String(url || ''))) return;
   const kind = classifyCapturedMedia(url, contentType);
+  // Segments would flood the 32-entry list and evict the playlist / file that
+  // the user actually wants to download, so they are never remembered.
+  if (kind === 'segment') return;
   const list = capturedMediaByTab.get(tabId) || [];
   const existing = list.find(entry => entry && entry.url === url);
   if (existing) {
@@ -124,6 +141,23 @@ function rememberCapturedMedia(tabId, url, requestType, contentType) {
   capturedMediaByTab.set(tabId, list);
   scheduleCapturePersist(tabId);
 }
+function clearCapturedMedia(tabId) {
+  if (!Number.isInteger(tabId)) return;
+  capturedMediaByTab.delete(tabId);
+  dirtyCaptureTabs.delete(tabId);
+  try {
+    if (chrome.storage && chrome.storage.session) chrome.storage.session.remove(CAPTURE_STORE_PREFIX + tabId).catch(() => {});
+  } catch (e) { /* ignore */ }
+}
+try {
+  if (chrome.tabs && chrome.tabs.onRemoved) {
+    chrome.tabs.onRemoved.addListener(tabId => {
+      clearCapturedMedia(tabId);
+      disableHeaderSniffing(tabId);
+      try { removeTabRefererRule(tabId); } catch (e) { /* ignore */ }
+    });
+  }
+} catch (e) { /* ignore */ }
 if (chrome.webRequest && chrome.webRequest.onBeforeRequest) {
   chrome.webRequest.onBeforeRequest.addListener(details => {
     try {
@@ -134,9 +168,21 @@ if (chrome.webRequest && chrome.webRequest.onBeforeRequest) {
 }
 // Content-type sniffing: catches CDN URLs that carry no file extension, which is
 // how most modern Chinese video sites serve their streams.
-if (chrome.webRequest && chrome.webRequest.onHeadersReceived) {
-  chrome.webRequest.onHeadersReceived.addListener(details => {
+//
+// Reading response headers for every request on every tab is expensive, so the
+// header listener is attached per tab on demand: the content script asks for
+// it as soon as a media element appears (`ldp:enableSniffing`) or when a
+// summary / download dialog starts, and navigation / tab close removes it
+// again.  URL-shaped media requests are still captured globally by the cheap
+// regex listener above.
+const headerSniffers = new Map(); // tabId -> listener
+function enableHeaderSniffing(tabId) {
+  if (!Number.isInteger(tabId) || tabId < 0) return false;
+  if (headerSniffers.has(tabId)) return true;
+  if (!chrome.webRequest || !chrome.webRequest.onHeadersReceived) return false;
+  const listener = details => {
     try {
+      if (details.tabId !== tabId) return;
       const headers = details.responseHeaders || [];
       let contentType = '';
       for (const header of headers) {
@@ -145,10 +191,231 @@ if (chrome.webRequest && chrome.webRequest.onHeadersReceived) {
         break;
       }
       if (!contentType) return;
-      if (!/^(?:video|audio)\//i.test(contentType) && !/mpegurl/i.test(contentType)) return;
-      rememberCapturedMedia(details.tabId, details.url, details.type, contentType);
+      if (!/^(?:video|audio)\//i.test(contentType) && !/mpegurl/i.test(contentType) && !/dash\+xml/i.test(contentType)) return;
+      rememberCapturedMedia(tabId, details.url, details.type, contentType);
     } catch (e) { /* ignore */ }
-  }, { urls: ['<all_urls>'], types: ['media', 'xmlhttprequest', 'other'] }, ['responseHeaders']);
+  };
+  try {
+    chrome.webRequest.onHeadersReceived.addListener(
+      listener,
+      { tabId, urls: ['<all_urls>'], types: ['media', 'xmlhttprequest', 'other'] },
+      ['responseHeaders']
+    );
+    headerSniffers.set(tabId, listener);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+function disableHeaderSniffing(tabId) {
+  const listener = headerSniffers.get(tabId);
+  if (!listener) return;
+  headerSniffers.delete(tabId);
+  try {
+    if (chrome.webRequest && chrome.webRequest.onHeadersReceived) {
+      chrome.webRequest.onHeadersReceived.removeListener(listener);
+    }
+  } catch (e) { /* ignore */ }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Dynamic per-tab Referer rules for arbitrary sites                          */
+/* ------------------------------------------------------------------------- */
+
+// Chromium silently drops forbidden `Referer`/`Origin` values passed to
+// fetch(), so a CDN that enforces hotlink protection rejects playlist, key and
+// segment requests coming from the extension's offscreen document.  Static
+// rules.json covers the known platforms only (and must stay that way); these
+// session rules are created on demand for the page a download starts from and
+// removed when the tab navigates away or closes.
+const tabRefererRules = new Map(); // tabId -> { id, origin, domains, key }
+// Deterministic per-tab rule id: survives worker restarts, so navigation /
+// close can remove the rule without relying on in-memory state.
+function refererRuleId(tabId) {
+  return 20000 + (Math.abs(Number(tabId) || 0) % 8000);
+}
+
+/** Registrable-ish domain used for DNR `requestDomains` (matches subdomains). */
+function siteDomain(host) {
+  const value = String(host || '').toLowerCase().replace(/:\d+$/, '').replace(/^\.+|\.+$/g, '');
+  if (!value) return '';
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(value) || value.indexOf(':') >= 0) return value;
+  const parts = value.split('.');
+  if (parts.length <= 2) return value;
+  const last = parts[parts.length - 1];
+  const second = parts[parts.length - 2];
+  // Two-label public suffixes (ccTLD registries such as com.cn / co.uk).  The
+  // old single rule only recognised a few ccTLD prefixes and mis-grouped
+  // unrelated sites (e.g. every `*.com.cn` site shared one storage bucket and
+  // one Referer rule).  Kept inside the function so it can be sliced out for
+  // unit tests without module-level state.
+  const multiLabelSuffix = {
+    'co.uk': 1, 'org.uk': 1, 'ac.uk': 1, 'gov.uk': 1, 'me.uk': 1, 'net.uk': 1, 'ltd.uk': 1, 'plc.uk': 1,
+    'com.cn': 1, 'net.cn': 1, 'org.cn': 1, 'gov.cn': 1, 'edu.cn': 1, 'ac.cn': 1,
+    'com.hk': 1, 'org.hk': 1, 'edu.hk': 1, 'gov.hk': 1, 'net.hk': 1, 'idv.hk': 1,
+    'com.tw': 1, 'org.tw': 1, 'edu.tw': 1, 'gov.tw': 1, 'net.tw': 1, 'idv.tw': 1,
+    'com.mo': 1, 'org.mo': 1, 'edu.mo': 1, 'gov.mo': 1, 'net.mo': 1,
+    'co.jp': 1, 'ne.jp': 1, 'or.jp': 1, 'ac.jp': 1, 'go.jp': 1, 'ed.jp': 1, 'gr.jp': 1, 'lg.jp': 1,
+    'co.kr': 1, 'or.kr': 1, 'ne.kr': 1, 're.kr': 1, 'go.kr': 1, 'ac.kr': 1, 'pe.kr': 1,
+    'com.au': 1, 'net.au': 1, 'org.au': 1, 'edu.au': 1, 'gov.au': 1, 'asn.au': 1, 'id.au': 1,
+    'co.nz': 1, 'net.nz': 1, 'org.nz': 1, 'govt.nz': 1, 'ac.nz': 1, 'school.nz': 1,
+    'com.sg': 1, 'net.sg': 1, 'org.sg': 1, 'edu.sg': 1, 'gov.sg': 1, 'per.sg': 1,
+    'com.my': 1, 'net.my': 1, 'org.my': 1, 'edu.my': 1, 'gov.my': 1,
+    'co.id': 1, 'or.id': 1, 'ac.id': 1, 'go.id': 1, 'web.id': 1, 'my.id': 1, 'biz.id': 1,
+    'co.th': 1, 'or.th': 1, 'ac.th': 1, 'go.th': 1, 'in.th': 1, 'mi.th': 1,
+    'com.vn': 1, 'net.vn': 1, 'org.vn': 1, 'edu.vn': 1, 'gov.vn': 1, 'info.vn': 1, 'biz.vn': 1,
+    'com.ph': 1, 'net.ph': 1, 'org.ph': 1, 'edu.ph': 1, 'gov.ph': 1,
+    'com.br': 1, 'net.br': 1, 'org.br': 1, 'gov.br': 1, 'edu.br': 1, 'ind.br': 1,
+    'com.mx': 1, 'org.mx': 1, 'gob.mx': 1, 'edu.mx': 1, 'net.mx': 1,
+    'com.ar': 1, 'org.ar': 1, 'gob.ar': 1, 'edu.ar': 1, 'net.ar': 1,
+    'com.co': 1, 'org.co': 1, 'gov.co': 1, 'edu.co': 1, 'net.co': 1,
+    'com.pe': 1, 'org.pe': 1, 'gob.pe': 1, 'edu.pe': 1, 'net.pe': 1,
+    'com.tr': 1, 'org.tr': 1, 'gov.tr': 1, 'edu.tr': 1, 'net.tr': 1, 'gen.tr': 1,
+    'co.za': 1, 'org.za': 1, 'gov.za': 1, 'ac.za': 1, 'net.za': 1,
+    'com.eg': 1, 'org.eg': 1, 'gov.eg': 1, 'edu.eg': 1, 'net.eg': 1,
+    'com.ng': 1, 'org.ng': 1, 'gov.ng': 1, 'edu.ng': 1, 'net.ng': 1,
+    'com.pk': 1, 'org.pk': 1, 'gov.pk': 1, 'edu.pk': 1, 'net.pk': 1,
+    'co.in': 1, 'net.in': 1, 'org.in': 1, 'gen.in': 1, 'firm.in': 1, 'ind.in': 1, 'ac.in': 1, 'edu.in': 1, 'res.in': 1, 'gov.in': 1, 'mil.in': 1,
+    'com.sa': 1, 'org.sa': 1, 'gov.sa': 1, 'edu.sa': 1, 'net.sa': 1,
+    'com.ua': 1, 'org.ua': 1, 'gov.ua': 1, 'edu.ua': 1, 'net.ua': 1, 'in.ua': 1, 'kiev.ua': 1,
+    'com.pl': 1, 'net.pl': 1, 'org.pl': 1, 'edu.pl': 1, 'gov.pl': 1, 'info.pl': 1,
+    'com.ru': 1, 'net.ru': 1, 'org.ru': 1, 'pp.ru': 1, 'spb.ru': 1, 'msk.ru': 1,
+    'com.es': 1, 'nom.es': 1, 'org.es': 1, 'gob.es': 1, 'edu.es': 1,
+    'com.fr': 1, 'asso.fr': 1, 'nom.fr': 1, 'prd.fr': 1, 'gouv.fr': 1, 'tm.fr': 1,
+    'com.pt': 1, 'org.pt': 1, 'gov.pt': 1, 'edu.pt': 1, 'net.pt': 1,
+    'com.gr': 1, 'org.gr': 1, 'gov.gr': 1, 'edu.gr': 1, 'net.gr': 1,
+    'co.il': 1, 'org.il': 1, 'gov.il': 1, 'ac.il': 1, 'net.il': 1, 'muni.il': 1,
+    'com.hr': 1, 'from.hr': 1, 'iz.hr': 1, 'org.hr': 1, 'net.hr': 1,
+    'com.hu': 1, 'org.hu': 1, 'gov.hu': 1, 'edu.hu': 1, 'net.hu': 1,
+    'com.ro': 1, 'org.ro': 1, 'gov.ro': 1, 'edu.ro': 1, 'net.ro': 1, 'tm.ro': 1,
+    'com.bg': 1, 'org.bg': 1, 'gov.bg': 1, 'edu.bg': 1, 'net.bg': 1,
+    'com.ch': 1, 'org.ch': 1, 'gov.ch': 1, 'edu.ch': 1, 'net.ch': 1,
+    'co.at': 1, 'or.at': 1, 'gv.at': 1, 'ac.at': 1,
+    'com.be': 1, 'org.be': 1, 'gov.be': 1, 'edu.be': 1, 'net.be': 1, 'ac.be': 1,
+    'com.gh': 1, 'com.ke': 1, 'co.ke': 1, 'or.ke': 1, 'go.ke': 1, 'ac.ke': 1,
+    'com.tn': 1, 'com.dz': 1, 'com.ma': 1, 'co.ma': 1,
+    'com.ec': 1, 'com.uy': 1, 'com.py': 1, 'com.ve': 1, 'com.bo': 1, 'com.gt': 1, 'com.do': 1, 'com.pr': 1,
+    'co.cr': 1, 'co.ve': 1, 'com.pa': 1, 'com.sv': 1, 'com.ni': 1,
+    'com.bd': 1, 'com.np': 1, 'com.lk': 1, 'com.mm': 1, 'com.kh': 1, 'com.la': 1
+  };
+  const suffix = parts.slice(-2).join('.');
+  if (multiLabelSuffix[suffix]) return parts.slice(-3).join('.');
+  if (last.length === 2 && /^(?:com|co|net|org|gov|ac|edu|or|ne|go)$/.test(second)) return parts.slice(-3).join('.');
+  return parts.slice(-2).join('.');
+}
+
+function pageOriginOf(url) {
+  try {
+    const parsed = new URL(String(url || ''));
+    if (!/^https?:$/i.test(parsed.protocol)) return '';
+    return parsed.origin;
+  } catch (e) { return ''; }
+}
+
+function buildRefererRule(ruleId, origin, domains, extensionId) {
+  return {
+    id: ruleId,
+    priority: 5,
+    action: {
+      type: 'modifyHeaders',
+      requestHeaders: [{ header: 'Referer', operation: 'set', value: String(origin || '').replace(/\/+$/, '') + '/' }]
+    },
+    condition: {
+      // No initiatorDomains filter: requests come from the offscreen document
+      // (chrome-extension://<id>), the service worker and chrome.downloads, and
+      // not every one of those reports the extension as its initiator.  The
+      // rule is scoped by requestDomains to the domains of the page that
+      // started the download and only touches media request types.
+      requestDomains: domains.slice(),
+      resourceTypes: ['xmlhttprequest', 'other', 'media']
+    }
+  };
+}
+
+/** Rebuild the rule record from session storage after a worker restart. */
+async function readExistingRefererRule(tabId, ruleId) {
+  try {
+    const dnr = chrome.declarativeNetRequest;
+    if (!dnr || typeof dnr.getSessionRules !== 'function') return null;
+    const rules = await dnr.getSessionRules();
+    const rule = (Array.isArray(rules) ? rules : []).find(item => item && Number(item.id) === ruleId);
+    if (!rule || !rule.condition || !Array.isArray(rule.condition.requestDomains)) return null;
+    if (!rule.action || !Array.isArray(rule.action.requestHeaders)) return null;
+    const referer = rule.action.requestHeaders.find(header => header && String(header.header || '').toLowerCase() === 'referer');
+    const origin = referer ? pageOriginOf(String(referer.value || '')) : '';
+    if (!origin) return null;
+    const domains = rule.condition.requestDomains.slice();
+    return { id: ruleId, origin, domains, key: origin + '|' + domains.join(',') };
+  } catch (e) { return null; }
+}
+
+async function ensureTabRefererRule(tabId, pageUrl, extraUrls) {
+  try {
+    if (!Number.isInteger(tabId) || tabId < 0) return false;
+    const dnr = chrome.declarativeNetRequest;
+    if (!dnr || typeof dnr.updateSessionRules !== 'function') return false;
+    const origin = pageOriginOf(pageUrl);
+    if (!origin) return false;
+    const domains = new Set();
+    const collect = value => {
+      try {
+        const parsed = new URL(String(value || ''));
+        if (!/^https?:$/i.test(parsed.protocol)) return;
+        const domain = siteDomain(parsed.hostname);
+        if (domain) domains.add(domain);
+      } catch (e) { /* ignore */ }
+    };
+    collect(pageUrl);
+    for (const value of (Array.isArray(extraUrls) ? extraUrls : [])) collect(value);
+    if (!domains.size) return false;
+    const id = refererRuleId(tabId);
+    let existing = tabRefererRules.get(tabId) || null;
+    if (!existing) {
+      existing = await readExistingRefererRule(tabId, id);
+      if (existing) tabRefererRules.set(tabId, existing);
+    }
+    let merged = Array.from(domains);
+    if (existing && existing.origin === origin) merged = Array.from(new Set(existing.domains.concat(merged)));
+    merged = merged.sort().slice(0, 32);
+    const key = origin + '|' + merged.join(',');
+    if (existing && existing.key === key) return true;
+    if (existing) {
+      try { await dnr.updateSessionRules({ removeRuleIds: [id] }); } catch (e) { /* ignore */ }
+      tabRefererRules.delete(tabId);
+    }
+    const rule = buildRefererRule(id, origin, merged, chrome.runtime.id);
+    await dnr.updateSessionRules({ addRules: [rule] });
+    tabRefererRules.set(tabId, { id, origin, domains: merged, key });
+    return true;
+  } catch (e) { return false; }
+}
+
+async function removeTabRefererRule(tabId) {
+  if (!Number.isInteger(tabId) || tabId < 0) return;
+  tabRefererRules.delete(tabId);
+  try {
+    const dnr = chrome.declarativeNetRequest;
+    if (dnr && typeof dnr.updateSessionRules === 'function') {
+      // Removing an id that does not exist is a no-op; using the computed id
+      // lets a freshly restarted worker clean up a previous worker's rule.
+      await dnr.updateSessionRules({ removeRuleIds: [refererRuleId(tabId)] });
+    }
+  } catch (e) { /* ignore */ }
+}
+
+function collectJobUrls(job) {
+  const urls = [];
+  const add = source => {
+    if (!source || typeof source !== 'object') return;
+    if (source.url) urls.push(String(source.url));
+    for (const item of (Array.isArray(source.urls) ? source.urls : [])) urls.push(String(item));
+  };
+  if (job && typeof job === 'object') {
+    add(job.video);
+    add(job.audio);
+    for (const asset of (Array.isArray(job.assets) ? job.assets : [])) add(asset);
+  }
+  return urls;
 }
 
 function storageGet(keys) {
@@ -471,12 +738,32 @@ function removeAllMenus() {
 function createMenu(props) {
   return new Promise(resolve => {
     try {
-      chrome.contextMenus.create(props, () => {
+      // Every entry uses the extension's own icon, so the right-click menu is
+      // branded the same way as the toolbar button instead of showing a blank
+      // or page-derived glyph.
+      chrome.contextMenus.create(Object.assign({
+        icons: { 16: 'icons/16.png', 32: 'icons/32.png' }
+      }, props), () => {
         try { void chrome.runtime.lastError; } catch (e) { /* ignore */ }
         resolve();
       });
     } catch (e) { resolve(); }
   });
+}
+
+/** Keep the toolbar action on the extension's own artwork. */
+function applyActionIcon() {
+  try {
+    if (!chrome.action || !chrome.action.setIcon) return;
+    chrome.action.setIcon({
+      path: {
+        16: 'icons/16.png',
+        32: 'icons/32.png',
+        48: 'icons/48.png',
+        128: 'icons/128.png'
+      }
+    }, () => { try { void chrome.runtime.lastError; } catch (e) { /* ignore */ } });
+  } catch (e) { /* ignore */ }
 }
 
 async function rebuildContextMenus() {
@@ -551,7 +838,7 @@ async function injectContent(tabId) {
     try {
       chrome.scripting.executeScript({
         target: { tabId, allFrames: false },
-        files: ['content.js']
+        files: ['markdown.js', 'ai-prompts.js', 'content.js', 'ai-summary-format.js']
       }, () => {
         const err = chrome.runtime.lastError;
         resolve(!err);
@@ -816,75 +1103,6 @@ async function fetchMediaBytes(url, timeoutMs, referer) {
   }
 }
 
-/**
- * Resolve an HLS playlist into the concrete list of media segments.
- * Master playlists are followed to the best (largest bandwidth) variant so a
- * real download gets real quality instead of the audio rendition.
- */
-/**
- * Resolve an MPEG-DASH manifest into concrete stream URLs.
- * DASH keeps video and audio apart, so the caller gets one entry per kind and
- * saves them as two files (a browser cannot mux them; ffmpeg-based tools do).
- */
-async function resolveDashManifest(url) {
-  const parser = (typeof self !== 'undefined' && self.LinkDragHls) || (typeof LinkDragHls !== 'undefined' ? LinkDragHls : null);
-  const target = String(url || '');
-  if (!isPublicHttpUrl(target)) return { ok: false, reason: 'invalid-url' };
-  if (!parser || typeof parser.parseDash !== 'function') return { ok: false, reason: 'no-parser' };
-  let text = '';
-  try {
-    const res = await fetch(target, { credentials: 'include', redirect: 'follow' });
-    if (!res.ok) return { ok: false, reason: 'http', detail: '清单 HTTP ' + res.status };
-    text = await res.text();
-  } catch (e) {
-    return { ok: false, reason: 'cors', detail: '清单跨域读取失败' };
-  }
-  const parsed = parser.parseDash(text, target);
-  if (!parsed.ok) return { ok: false, reason: parsed.reason || 'invalid-mpd', detail: '无法解析 DASH 清单' };
-  const describe = entry => entry && entry.best ? {
-    url: entry.best.url,
-    height: entry.best.height,
-    width: entry.best.width,
-    bandwidth: entry.best.bandwidth,
-    mimeType: entry.mimeType
-  } : null;
-  return { ok: true, video: describe(parsed.video), audio: describe(parsed.audio), target };
-}
-
-async function resolveHlsSegments(url, depth) {
-  const parser = (typeof self !== 'undefined' && self.LinkDragHls) || (typeof LinkDragHls !== 'undefined' ? LinkDragHls : null);
-  const target = String(url || '');
-  if (!isPublicHttpUrl(target)) return { ok: false, reason: 'invalid-url' };
-  if (!parser) return { ok: false, reason: 'no-parser', detail: 'HLS 解析器未加载' };
-  if ((Number(depth) || 0) >= 3) return { ok: false, reason: 'invalid-hls', detail: 'HLS 播放列表嵌套过深' };
-  let playlist = '';
-  try {
-    const res = await fetch(target, { credentials: 'include', redirect: 'follow' });
-    if (!res.ok) return { ok: false, reason: 'http', detail: '播放列表 HTTP ' + res.status };
-    playlist = await res.text();
-  } catch (e) {
-    return { ok: false, reason: 'cors', detail: '播放列表跨域读取失败' };
-  }
-  const parsed = parser.parse(playlist, target);
-  if (!parsed.ok) return { ok: false, reason: parsed.reason || 'invalid-hls', detail: parsed.reason === 'empty-hls' ? '播放列表里没有可用内容' : '不是有效的 M3U8 播放列表' };
-  if (parsed.kind === 'master') {
-    // Follow the best variant so the download gets real quality.
-    const best = parser.bestVariant(parsed);
-    if (!best) return { ok: false, reason: 'empty-hls', detail: '主播放列表没有可用的码率' };
-    return resolveHlsSegments(best, (Number(depth) || 0) + 1);
-  }
-  return {
-    ok: true,
-    segments: parsed.segments,
-    count: parsed.segments.length,
-    duration: parsed.duration,
-    encrypted: parsed.encrypted,
-    keyMethod: parsed.keyMethod,
-    live: parsed.live,
-    target
-  };
-}
-
 async function fetchHlsDataUrl(url, depth) {
   const target = String(url || '');
   if (!isPublicHttpUrl(target)) return { ok: false, reason: 'invalid-url' };
@@ -1132,6 +1350,129 @@ async function resolveKuaishou(input) {
   }
 }
 
+/**
+ * X/Twitter public metadata for one status.
+ *
+ * `cdn.syndication.twimg.com/tweet-result` is the endpoint x.com's own embed
+ * widget uses.  It only answers when `token` is derived from the status id
+ * (`((id / 1e15) * PI).toString(36)` with zeros and the dot stripped) and it
+ * sends `Access-Control-Allow-Origin: https://platform.twitter.com`, so a page
+ * context fetch can never read it — hence the request lives in the worker,
+ * where the extension's host permissions bypass CORS.
+ */
+function twitterSyndicationToken(statusId) {
+  const id = Number(String(statusId || '').replace(/\D/g, ''));
+  if (!Number.isFinite(id) || id <= 0) return '';
+  return ((id / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
+}
+
+async function resolveTwitter(input) {
+  const raw = String(input || '').trim();
+  const statusId = (/\/status(?:es)?\/(\d{6,})/.exec(raw) || /^(\d{6,})$/.exec(raw) || [])[1] || '';
+  if (!statusId) return { ok: false, reason: 'invalid-url', detail: '无法识别推文 ID' };
+  const token = twitterSyndicationToken(statusId);
+  const cache = globalThis.__ldpTwitterCache || (globalThis.__ldpTwitterCache = new Map());
+  const cached = cache.get(statusId);
+  if (cached && cached.value && Date.now() - cached.at < 180000) {
+    return Object.assign({}, cached.value, { variants: (cached.value.variants || []).map(item => Object.assign({}, item)) });
+  }
+  const endpoint = 'https://cdn.syndication.twimg.com/tweet-result?id=' + encodeURIComponent(statusId)
+    + '&lang=en&token=' + encodeURIComponent(token);
+  const extractVariants = data => {
+    const variants = [];
+    const seen = new Set();
+    const pushInfo = info => {
+      if (!info || !Array.isArray(info.variants)) return;
+      for (const variant of info.variants) {
+        const url = String((variant && variant.url) || '');
+        if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
+        seen.add(url);
+        variants.push({
+          url,
+          type: String((variant && variant.content_type) || (/\.m3u8(?:$|\?)/i.test(url) ? 'application/x-mpegURL' : 'video/mp4')),
+          bitrate: Number(variant && variant.bitrate) || 0
+        });
+      }
+    };
+    const media = item => {
+      if (!item || typeof item !== 'object') return;
+      if (item.video_info) pushInfo(item.video_info);
+      if (item.videoInfo) pushInfo(item.videoInfo);
+    };
+    const walk = (tweet, depth) => {
+      if (!tweet || typeof tweet !== 'object' || depth > 4) return;
+      if (Array.isArray(tweet.mediaDetails)) tweet.mediaDetails.forEach(media);
+      if (tweet.extended_entities && Array.isArray(tweet.extended_entities.media)) tweet.extended_entities.media.forEach(media);
+      if (tweet.entities && Array.isArray(tweet.entities.media)) tweet.entities.media.forEach(media);
+      if (tweet.quoted_tweet) walk(tweet.quoted_tweet, depth + 1);
+      if (tweet.quotedTweet) walk(tweet.quotedTweet, depth + 1);
+    };
+    walk(data, 0);
+    return variants;
+  };
+  // The public endpoint intermittently answers 429/403 or an empty body, and
+  // X video tweets are the most affected.  Retry with a short backoff, a
+  // per-request timeout and a final cache-busted attempt; successful replies
+  // are cached briefly so reopening the dialog is instant.
+  let last = { ok: false, reason: 'network', detail: '' };
+  const attempts = 3;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const url = attempt === attempts - 1 && attempt > 0 ? endpoint + '&t=' + Date.now().toString(36) : endpoint;
+    let controller = null;
+    let timer = 0;
+    try {
+      if (typeof AbortController === 'function') {
+        controller = new AbortController();
+        timer = setTimeout(() => { try { controller.abort(); } catch (e) { /* ignore */ } }, 4000);
+      }
+      const init = { credentials: 'omit', headers: { Accept: 'application/json' }, cache: 'no-store' };
+      if (controller) init.signal = controller.signal;
+      const response = await fetch(url, init);
+      const status = Number(response && response.status) || (response && response.ok ? 200 : 0);
+      if (!response || !response.ok) {
+        last = { ok: false, reason: 'http', detail: 'X HTTP ' + status };
+        if (status === 400 || status === 404) break;
+      } else {
+        let data = null;
+        if (typeof response.text === 'function') {
+          const body = await response.text();
+          if (body && body.trim()) { try { data = JSON.parse(body); } catch (e) { data = null; } }
+        } else if (typeof response.json === 'function') {
+          try { data = await response.json(); } catch (e) { data = null; }
+        }
+        if (!data || typeof data !== 'object' || Array.isArray(data)
+          || (!data.text && !data.user && !data.mediaDetails && !data.quoted_tweet && !data.entities && !data.extended_entities)) {
+          last = { ok: false, reason: 'empty', detail: 'X 返回了空响应' };
+        } else {
+          const variants = extractVariants(data);
+          if (!variants.length && !data.text && !data.user) {
+            last = { ok: false, reason: 'empty', detail: 'X 返回了空响应' };
+          } else {
+            const reply = {
+              ok: true,
+              id: statusId,
+              title: String(data.text || '').trim(),
+              author: String((data.user && data.user.name) || '').trim(),
+              screenName: String((data.user && data.user.screen_name) || '').trim(),
+              cover: (Array.isArray(data.mediaDetails) && data.mediaDetails[0] && data.mediaDetails[0].media_url_https) || '',
+              duration: Math.round((Number(data.video && data.video.durationMs) || 0) / 1000),
+              variants
+            };
+            if (variants.length) cache.set(statusId, { at: Date.now(), value: reply });
+            return reply;
+          }
+        }
+      }
+    } catch (e) {
+      last = { ok: false, reason: 'network', detail: e && e.message ? String(e.message).slice(0, 180) : '' };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (attempt < attempts - 1) await new Promise(resolve => setTimeout(resolve, 350 * (attempt + 1)));
+  }
+  return last;
+}
+
 function waitForTabComplete(tabId, timeoutMs) {
   return new Promise(resolve => {
     let done = false;
@@ -1362,13 +1703,24 @@ async function transcribeRemoteAudio(request) {
   const ready = await ensureOffscreen();
   if (!ready) return { ok: false, reason: 'offscreen-unavailable', detail: '浏览器不支持离线音频解码' };
   return new Promise(resolve => {
+    let settled = false;
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    // Long videos need time to download, decode and finish three parallel ASR
+    // chunks; 210 s cut off legitimate direct-audio extractions.  The content
+    // script still enforces its own shorter timeout per call site.
+    const timer = setTimeout(() => finish({ ok: false, reason: 'timeout', detail: '离线音频转写超过 300 秒没有返回' }), 300000);
     try {
       chrome.runtime.sendMessage({ target: 'ldp-offscreen', type: 'transcribe', request }, response => {
         try { void chrome.runtime.lastError; } catch (e) { /* ignore */ }
-        resolve(response || { ok: false, reason: 'network', detail: '离线音频转写没有返回' });
+        finish(response || { ok: false, reason: 'network', detail: '离线音频转写没有返回' });
       });
     } catch (e) {
-      resolve({ ok: false, reason: 'network', detail: e && e.message ? e.message : '离线音频转写失败' });
+      finish({ ok: false, reason: 'network', detail: e && e.message ? e.message : '离线音频转写失败' });
     }
   });
 }
@@ -1492,7 +1844,13 @@ async function mediaSummary(request) {
   if (kind === 'audio' && request.transcript) {
     const transcript = String(request.transcript || '').trim();
     if (!transcript) return { ok: false, reason: 'empty-asr', detail: '音频转写结果为空' };
-    if (request.returnTranscript) return { ok: true, transcript, model: 'ASR', kind };
+    if (request.returnTranscript) return {
+      ok: true, transcript, model: 'ASR', kind,
+      cues: Array.isArray(request.cues) ? request.cues : [],
+      duration: Number(request.duration) || 0,
+      chunks: Number(request.chunks) || 0,
+      fallback: 'asr'
+    };
     const summarized = await summarizeTranscribedAudio(transcript, request);
     return summarized && summarized.ok
       ? { ok: true, text: summarized.text, model: 'ASR + ' + (summarized.model || 'AI'), kind, fallback: 'asr' }
@@ -1541,7 +1899,19 @@ async function mediaSummary(request) {
     await Promise.all(Array.from({ length: workers }, runChunk));
     if (!asrFailure && transcriptParts.length) {
       const transcript = transcriptParts.join('\n');
-      if (request.returnTranscript) return { ok: true, transcript, model: 'ASR', kind, mime, size: dataUrl.length, fallback: 'asr' };
+      if (request.returnTranscript) return {
+        ok: true, transcript, model: 'ASR', kind, mime, size: dataUrl.length, fallback: 'asr',
+        // Chunk texts and their span let the content script place sentences on
+        // the video timeline; without them ASR summaries had no timed cues.
+        parts: transcriptParts,
+        // A single part means the whole file was uploaded as one chunk (the
+        // url fallback): its span is the real duration, not the nominal 300 s
+        // chunk size, otherwise a 12-minute transcript squeezed into 5 minutes.
+        chunkSeconds: transcriptParts.length === 1 && Number(request.duration) > 0
+          ? Number(request.duration)
+          : Math.max(30, Number(request.chunkSeconds) || 300),
+        duration: Number(request.duration) || 0
+      };
       const summarized = await summarizeTranscribedAudio(transcript, request);
       if (summarized && summarized.ok) {
         return { ok: true, text: summarized.text, model: 'ASR + ' + (summarized.model || 'AI'), kind, mime, size: dataUrl.length, fallback: 'asr' };
@@ -1574,7 +1944,7 @@ async function mediaSummary(request) {
         model: chatModel,
         messages: [{ role: 'user', content }],
         temperature: 0.2,
-        max_tokens: 2200,
+        max_tokens: Math.max(512, Math.min(8192, Number(request.maxTokens) || 4096)),
         stream: false
       }),
       signal: controller.signal
@@ -1652,8 +2022,16 @@ async function fetchPage(url, timeoutMs) {  const target = normalizeUrl(url);
 function aiPrompt(request) {
   const title = String(request.title || '').slice(0, 300);
   const url = String(request.url || '').slice(0, 1000);
-  const text = String(request.text || '').slice(0, 22000);
   const action = String(request.action || 'summary');
+  // The content script sends up to 26000 characters of line-timestamped
+  // subtitles.  Clipping them to 22000 here silently dropped the tail of the
+  // video while the prompt still demanded a timestamp on every section, so the
+  // model had to guess times for the last part of the video.  The non-streaming
+  // video fallback (action 'summary' + timestamps) carries the same transcript
+  // and needs the same budget.
+  const videoTranscriptTask = action === 'video' || (action === 'summary' && request.timestamps);
+  const textLimit = videoTranscriptTask ? 40000 : 22000;
+  const text = String(request.text || '').slice(0, textLimit);
   const sys = action === 'video'
     ? '你是 LinkDrag 的视频内容助手。只根据提供的视频字幕/转写文本回答，不要编造字幕没有的信息。用简体中文输出结构化 Markdown 笔记。'
     : action === 'followup'
@@ -1671,12 +2049,9 @@ function aiPrompt(request) {
 【输入说明】
 文本来自自动语音识别，可能有错别字、标点缺失、口语重复，请自行理解修正；若带时间戳，请利用它定位关键内容。
 
-【请依次输出】
-1. 一句话概括：不超过 30 字，说明视频核心内容。
-2. 内容概要：200–400 字，讲清主题、讲述者的主要观点，以及支撑观点的论据、案例或数据。
-3. 关键要点：3–7 条，每条一句话，按视频出现顺序排列，句末标注时间戳（如 [03:12]）。
-4. 结论：视频给出的结论、建议或号召；若无，写“视频未给出明确结论”。
-5. 观看价值：这个视频适合谁看，看完能获得什么。
+【输出顺序与结构】
+1. 总体概括（放在最前面）：先用一段约 200 字（180–220 字）的完整段落概括整个视频的核心主题、主要观点和结论。这一段不要加标题、不要用列表、不要写时间戳。
+2. 分段细则（紧接在总体概括之后）：用 Markdown 的 ## 二级标题按视频时间顺序分节，完整呈现带时间戳的细则。每个 ## 二级标题、每个独立段落和每个要点（列表项）的开头用 [mm:ss] 标注对应时间，句首标注时间戳（如 [03:12]）；时间只能放在标题或段落的最前面，不要写在句子或段落中间；时间必须直接照抄转写文本行首出现过的 [mm:ss]，不要自行换算、改写或编造。不要省略或合并后面的时间段，确保分段细则的时间戳覆盖视频从开头到结尾的完整时长。
 
 【要求】
 - 只依据我提供的文本，不引入外部信息，不推测未提及的画面内容。
@@ -1684,7 +2059,8 @@ function aiPrompt(request) {
 - 使用书面化中文，去除口语废话，不要逐句复述原文。
 
 字幕如下：`;
-    user = videoPrompt + '\n\n【字幕原文开始】\n' + text + '\n【字幕原文结束】\n\n视频标题：' + title + '\n视频网址：' + url;
+    const timeRule = request.timestamps ? '\n\n【时间标注】字幕每行开头的 [mm:ss] 表示该句在视频中的时间。请在开头的总体概括之后，用 ## 二级标题分节呈现带时间戳的分段细则，并在每个二级标题（##）、每个独立段落和每个要点（列表项）的开头用 [mm:ss] 标注对应时间，句首标注时间戳（如 [03:12]）；时间只能放在标题或段落的最前面，不要写在句子或段落中间，也不要写进开头的总体概括段；时间必须直接照抄字幕行首出现过的 [mm:ss]，不要自行换算、改写或编造；分段细则的时间戳必须覆盖视频从开头到结尾的完整时长，不要只标到前几分钟。' : '';
+    user = videoPrompt + (request.style || '') + timeRule + '\n\n【字幕原文开始】\n' + text + '\n【字幕原文结束】\n\n视频标题：' + title + '\n视频网址：' + url;
   } else if (action === 'followup') {
     // 追问：优先依据刚生成的总结回答，同时带上原始字幕/正文，
     // 这样「总结里没展开的细节」也能被回答，而不是被上下文截断。
@@ -1702,7 +2078,7 @@ function aiPrompt(request) {
       + '\n用户问题：' + question + '\n\n标题：' + title + '\n网址：' + url;
   } else {
     const summaryPrompt = String(request.summaryPrompt || '').trim();
-    user = (summaryPrompt || '请总结下面网页正文的核心观点、关键事实和结论，控制在简洁的要点中。')
+    user = ((summaryPrompt || '请总结下面网页正文的核心观点、关键事实和结论，控制在简洁的要点中。') + (request.style || ''))
       + '\n\n标题：' + title + '\n网址：' + url + '\n\n正文：\n' + text;
   }
   return { system: sys, user };
@@ -1762,7 +2138,9 @@ async function listModels(request) {
   const url = modelsUrl(endpoint);
   if (!url) return { ok: false, reason: 'invalid-url' };
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 25000);
+  // 40s: long enough for a busy vision model, short enough to retry instead of
+  // hanging.  The progress card shows elapsed seconds meanwhile.
+  const timer = setTimeout(() => controller.abort(), 40000);
   try {
     const headers = { 'Accept': 'application/json' };
     if (key) headers.Authorization = 'Bearer ' + key;
@@ -1919,74 +2297,568 @@ async function streamAI(request, port) {
     aiStreamControllers.delete(port);
     try { port.postMessage({ type: 'done', elapsed: (Date.now() - startedAt) / 1000, model, usage: usage || null, chars: full.length }); } catch (e) { /* disconnected */ }
   };
+  // Output budget: 1400 tokens cut a 30-minute video summary in half.  The
+  // model simply ran out of room mid-sentence with finish_reason="length".
+  const maxTokens = Math.max(512, Math.min(8192, Number(request.maxTokens) || 4096));
+  const MAX_CONTINUATIONS = 2;
+  const messagesFor = turn => {
+    if (turn === 0) return [
+      { role: 'system', content: prompt.system },
+      { role: 'user', content: prompt.user }
+    ];
+    return [
+      { role: 'system', content: prompt.system },
+      { role: 'user', content: prompt.user },
+      { role: 'assistant', content: full.slice(-6000) },
+      { role: 'user', content: '请接着上面中断的地方继续写完，不要重复已经输出的内容，也不要重新开头。' }
+    ];
+  };
+  // Providers sometimes restart a sentence after a continuation; drop the
+  // repeated head so the reader does not see the same lines twice.
+  const appendDelta = text => {
+    if (!text) return;
+    if (!full) { sendDelta(text); return; }
+    const max = Math.min(240, full.length, text.length);
+    for (let size = max; size >= 12; size -= 1) {
+      if (full.slice(-size) === text.slice(0, size)) { sendDelta(text.slice(size)); return; }
+    }
+    sendDelta(text);
+  };
   try {
-    const headers = { 'Content-Type': 'application/json', 'Accept': 'text/event-stream, application/json' };
-    if (key) headers.Authorization = 'Bearer ' + key;
+    for (let turn = 0; turn <= MAX_CONTINUATIONS; turn += 1) {
+      const headers = { 'Content-Type': 'application/json', 'Accept': 'text/event-stream, application/json' };
+      if (key) headers.Authorization = 'Bearer ' + key;
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        signal: controller.signal,
+        body: JSON.stringify({
+          model,
+          messages: messagesFor(turn),
+          temperature: 0.2,
+          max_tokens: maxTokens,
+          stream: true
+        })
+      });
+      if (!res.ok) {
+        const raw = await res.text();
+        if (turn > 0 && full) break;   // keep what we already streamed
+        stopTimers();
+        fail('http', 'HTTP ' + res.status + (raw ? '：' + raw.slice(0, 240) : ''));
+        return;
+      }
+      const ctype = String(res.headers.get('content-type') || '');
+      if (!res.body || !/text\/event-stream/i.test(ctype)) {
+        const raw = await res.text();
+        let data = null;
+        try { data = JSON.parse(raw); } catch (e) { data = null; }
+        const text = responseText(data);
+        if (!text) {
+          if (turn > 0 && full) break;
+          stopTimers();
+          fail('invalid-response', '接口没有返回可读文本');
+          return;
+        }
+        appendDelta(text);
+        finish(data && data.usage);
+        return;
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let usage = null;
+      let finishReason = '';
+      const handleLine = line => {
+        const value = String(line || '').trim();
+        if (!value.startsWith('data:')) return;
+        const payload = value.slice(5).trim();
+        if (!payload || payload === '[DONE]') return;
+        let data = null;
+        try { data = JSON.parse(payload); } catch (e) { return; }
+        if (data && data.usage) usage = data.usage;
+        const choice = data && Array.isArray(data.choices) ? data.choices[0] : null;
+        if (choice && choice.finish_reason) finishReason = String(choice.finish_reason);
+        appendDelta(deltaText(data));
+      };
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() || '';
+        for (const line of lines) handleLine(line);
+      }
+      buffer += decoder.decode();
+      for (const line of buffer.split(/\r?\n/)) handleLine(line);
+      if (finishReason === 'length' && turn < MAX_CONTINUATIONS) {
+        try { port.postMessage({ type: 'notice', text: '输出达到长度上限，正在自动续写…' }); } catch (e) { /* disconnected */ }
+        armTimer();
+        continue;
+      }
+      stopTimers();
+      if (!sent) { fail('invalid-response', '接口没有返回可读文本'); return; }
+      finish(usage);
+      return;
+    }
+    stopTimers();
+    if (!sent) { fail('invalid-response', '接口没有返回可读文本'); return; }
+    finish(null);
+  } catch (e) {
+    stopTimers();
+    if (e && e.name === 'AbortError') fail('timeout', '流式输出已 120 秒没有新内容');
+    else fail('network', e && e.message ? String(e.message).slice(0, 180) : '');
+  }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Image OCR                                                                  */
+/* ------------------------------------------------------------------------- */
+
+const DEFAULT_OCR_CONFIG = {
+  provider: 'siliconflow',
+  siliconflowEndpoint: 'https://api.siliconflow.cn/v1/chat/completions',
+  siliconflowKey: '',
+  siliconflowModel: 'Qwen/Qwen2.5-VL-32B-Instruct',
+  baiduKey: '',
+  baiduSecret: '',
+  baiduEndpoint: 'https://aip.baidubce.com',
+  baiduVersion: 'general',
+  customEndpoint: '',
+  customKey: '',
+  customModel: ''
+};
+
+const OCR_PROMPT = [
+  '你是 OCR 引擎。识别图片里的所有文字，逐行输出。',
+  '只输出一个 JSON 数组，不要解释、不要代码块，格式：',
+  '[{"text":"识别到的这一行文字","box":[x,y,w,h]}]',
+  'box 是这一行在整张图里的归一化坐标：x/y 为左上角，w/h 为宽高，取值 0~1，保留三位小数。',
+  '按从上到下的阅读顺序排列；看不清的行不要编造。'
+].join('\n');
+
+/**
+ * PaddleOCR-style answers give a quad: [[x1,y1],[x2,y2],[x3,y3],[x4,y4]].
+ * The referenced article converts it to a box with points[0] and points[2];
+ * here we take the true min/max so rotated lines still land correctly.
+ */
+function quadToBox(value) {
+  if (!Array.isArray(value)) return null;
+  // [[x,y],[x,y],[x,y],[x,y]] or [x,y,x,y,x,y,x,y]
+  const points = [];
+  if (value.length >= 4 && Array.isArray(value[0])) {
+    for (const point of value) {
+      if (!Array.isArray(point) || point.length < 2) return null;
+      points.push([Number(point[0]), Number(point[1])]);
+    }
+  } else if (value.length >= 8 && value.every(item => Number.isFinite(Number(item)))) {
+    for (let index = 0; index + 1 < value.length; index += 2) {
+      points.push([Number(value[index]), Number(value[index + 1])]);
+    }
+  } else {
+    return null;
+  }
+  if (points.length < 4) return null;
+  if (points.some(point => !Number.isFinite(point[0]) || !Number.isFinite(point[1]))) return null;
+  const xs = points.map(point => point[0]);
+  const ys = points.map(point => point[1]);
+  const left = Math.min(...xs);
+  const top = Math.min(...ys);
+  return [left, top, Math.max(...xs) - left, Math.max(...ys) - top];
+}
+
+/** Extract the first JSON array from a model answer (tolerates code fences). */
+function parseOcrJson(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return [];
+  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const body = fenced ? fenced[1] : raw;
+  const start = body.indexOf('[');
+  const end = body.lastIndexOf(']');
+  if (start < 0 || end <= start) return [];
+  let data = null;
+  try { data = JSON.parse(body.slice(start, end + 1)); } catch (e) { return []; }
+  if (data && !Array.isArray(data)) {
+    data = data.lines || data.regions || data.blocks || data.items || data.result || null;
+  }
+  if (!Array.isArray(data)) return [];
+  const blocks = [];
+  for (const item of data) {
+    if (!item) continue;
+    const text = String(item.text || item.words || '').trim();
+    if (!text) continue;
+    let box = item.box || item.bbox || item.location || item.rect || item.polygon || item.points
+      || item.quad || null;
+    // A quad (PaddleOCR / some VLMs) is converted to its bounding box.
+    if (Array.isArray(box) && box.length && Array.isArray(box[0])) {
+      box = quadToBox(box) || box;
+    } else if (Array.isArray(box) && box.length >= 8) {
+      box = quadToBox(box) || box;
+    }
+    if (!box && [item.x, item.y, item.width != null ? item.width : item.w, item.height != null ? item.height : item.h].every(v => v != null)) {
+      box = [item.x, item.y, item.width != null ? item.width : item.w, item.height != null ? item.height : item.h];
+    }
+    if (box && !Array.isArray(box) && typeof box === 'object') {
+      box = [
+        Number(box.left != null ? box.left : box.x),
+        Number(box.top != null ? box.top : box.y),
+        Number(box.width != null ? box.width : box.w),
+        Number(box.height != null ? box.height : box.h)
+      ];
+    }
+    if (!Array.isArray(box) || box.length < 4) continue;
+    const nums = box.slice(0, 4).map(value => Number(value));
+    if (nums.some(value => !Number.isFinite(value))) continue;
+    blocks.push({ text, box: nums });
+  }
+  return blocks;
+}
+
+/** Scale boxes to 0..1 whatever unit the provider used. */
+function normalizeOcrBlocks(blocks, width, height) {
+  const w = Number(width) > 0 ? Number(width) : 0;
+  const h = Number(height) > 0 ? Number(height) : 0;
+  const maxValue = blocks.reduce((max, block) => Math.max(max, ...block.box), 0);
+  const looksPixel = maxValue > 1.5;
+  // Providers answer in pixels; the picture size is normally known, but a lazy
+  // <img> can report 0×0.  Fall back to the extent of the boxes themselves so a
+  // Baidu result is never thrown away as "no coordinates".
+  const extentW = blocks.reduce((max, block) => Math.max(max, block.box[0] + block.box[2]), 0);
+  const extentH = blocks.reduce((max, block) => Math.max(max, block.box[1] + block.box[3]), 0);
+  const scaleW = w || extentW;
+  const scaleH = h || extentH;
+  const out = [];
+  for (const block of blocks) {
+    let [x, y, bw, bh] = block.box;
+    if (looksPixel) {
+      if (!scaleW || !scaleH) continue;
+      x /= scaleW; y /= scaleH; bw /= scaleW; bh /= scaleH;
+    }
+    const clamp01 = value => Math.max(0, Math.min(1, value));
+    const item = {
+      text: block.text,
+      x: clamp01(x),
+      y: clamp01(y),
+      w: clamp01(bw),
+      h: clamp01(bh)
+    };
+    if (item.w <= 0.002 || item.h <= 0.002) continue;
+    out.push(item);
+  }
+  return out.sort((a, b) => (a.y - b.y) || (a.x - b.x));
+}
+
+async function ocrViaVision(dataUrl, config) {
+  const endpoint = normalizeUrl(config.endpoint);
+  if (!endpoint) return { ok: false, reason: 'missing-endpoint' };
+  const model = String(config.model || DEFAULT_OCR_CONFIG.siliconflowModel).slice(0, 120);
+  const headers = { 'Content-Type': 'application/json', 'Accept': 'application/json' };
+  if (config.key) headers.Authorization = 'Bearer ' + config.key;
+  const controller = new AbortController();
+  // Vision models on large pictures can take a while, but a minute of silence
+  // means the request is stuck: fail fast so the caller can retry smaller.
+  const timer = setTimeout(() => controller.abort(), 25000);
+  try {
     const res = await fetch(endpoint, {
       method: 'POST',
       headers,
       signal: controller.signal,
       body: JSON.stringify({
         model,
-        messages: [
-          { role: 'system', content: prompt.system },
-          { role: 'user', content: prompt.user }
-        ],
-        temperature: 0.2,
-        max_tokens: 1400,
-        stream: true
+        temperature: 0,
+        max_tokens: 4000,
+        messages: [{
+          role: 'user',
+          content: [
+            { type: 'text', text: OCR_PROMPT },
+            { type: 'image_url', image_url: { url: dataUrl } }
+          ]
+        }]
       })
     });
-    if (!res.ok) {
-      const raw = await res.text();
-      stopTimers();
-      fail('http', 'HTTP ' + res.status + (raw ? '：' + raw.slice(0, 240) : ''));
-      return;
+    const raw = await res.text();
+    if (!res.ok) return { ok: false, reason: 'http', detail: 'HTTP ' + res.status + (raw ? '：' + raw.slice(0, 240) : '') };
+    let data = null;
+    try { data = JSON.parse(raw); } catch (e) { data = null; }
+    const text = responseText(data);
+    if (!text) return { ok: false, reason: 'empty', detail: '模型没有返回内容' };
+    const blocks = parseOcrJson(text);
+    if (blocks.length) return { ok: true, blocks, raw: String(text).slice(0, 2000), model };
+    // Some models answer with prose instead of JSON: ask once more, harder.
+    const retried = await requestOcrJson(dataUrl, config, true);
+    if (retried && retried.length) {
+      return { ok: true, blocks: retried, raw: String(text).slice(0, 2000), model, retried: true };
     }
-    const ctype = String(res.headers.get('content-type') || '');
-    if (!res.body || !/text\/event-stream/i.test(ctype)) {
+    return { ok: true, blocks: [], raw: String(text).slice(0, 2000), model };
+  } catch (e) {
+    return { ok: false, reason: e && e.name === 'AbortError' ? 'timeout' : 'network', detail: e && e.message ? String(e.message).slice(0, 200) : '' };
+  } finally { clearTimeout(timer); }
+}
+
+/** Readable text for the Baidu OCR error codes people actually hit. */
+const BAIDU_ERRORS = {
+  6: '没有该接口权限，请检查应用是否开通「通用文字识别」',
+  17: '今日调用量已用尽',
+  18: 'QPS 超限，请稍后重试',
+  19: '请求总量超限',
+  100: 'Access Token 无效',
+  110: 'Access Token 已过期',
+  111: 'Access Token 校验失败',
+  216201: '图片尺寸或体积超出限制（最长边 ≤ 4096px、base64 ≤ 4MB）',
+  216202: '图片尺寸过小（短边需 ≥ 15px）',
+  216630: '识别失败，请换一张更清晰的图片',
+  282000: '百度服务端内部错误，请稍后重试'
+};
+
+function baiduErrorText(code, fallback) {
+  const key = String(code == null ? '' : code);
+  const mapped = BAIDU_ERRORS[key] || BAIDU_ERRORS[Number(key)];
+  if (mapped) return mapped + (fallback ? '（' + fallback + '）' : '');
+  return String(fallback || key || '未知错误');
+}
+
+async function ocrViaBaidu(dataUrl, config) {
+  const key = String(config.baiduKey || '').trim();
+  const secret = String(config.baiduSecret || '').trim();
+  if (!key || !secret) return { ok: false, reason: 'missing-config', detail: '百度 OCR 需要 API Key 与 Secret Key' };
+  const base64 = String(dataUrl).replace(/^data:[^;]+;base64,/, '');
+  // Configurable so the flow can be pointed at a mirror (or a test server).
+  const base = String(config.baiduEndpoint || 'https://aip.baidubce.com').replace(/\/+$/, '');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 60000);
+  try {
+    const tokenRes = await fetch(base + '/oauth/2.0/token?grant_type=client_credentials&client_id='
+      + encodeURIComponent(key) + '&client_secret=' + encodeURIComponent(secret), { method: 'POST', signal: controller.signal });
+    const tokenRaw = await tokenRes.text();
+    let tokenData = null;
+    try { tokenData = JSON.parse(tokenRaw); } catch (e) { tokenData = null; }
+    const token = tokenData && tokenData.access_token;
+    if (!token) return { ok: false, reason: 'baidu-token', detail: String(tokenRaw).slice(0, 200) };
+    const body = new URLSearchParams();
+    body.set('image', base64);
+    body.set('language_type', 'CHN_ENG');
+    body.set('detect_direction', 'true');
+    body.set('paragraph', 'false');
+    // `general_basic` returns words WITHOUT location; `general` adds the box —
+    // without it every line collapses into one lump.
+    const versionPath = { general: '/general', accurate: '/accurate', general_basic: '/general_basic' }[String(config.baiduVersion || 'general')]
+      || '/general';
+    const res = await fetch(base + '/rest/2.0/ocr/v1' + versionPath + '?access_token=' + encodeURIComponent(token), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+      signal: controller.signal
+    });
+    const raw = await res.text();
+    let data = null;
+    try { data = JSON.parse(raw); } catch (e) { data = null; }
+    if (!res.ok || !data) return { ok: false, reason: 'http', detail: 'HTTP ' + res.status + (raw ? '：' + raw.slice(0, 240) : '') };
+    if (data.error_code) {
+      const detail = baiduErrorText(data.error_code, data.error_msg);
+      // 6 = 无权限：the app may only have the basic OCR permission.
+      if (String(data.error_code) === '6' || /permission/i.test(String(data.error_msg || ''))) {
+        const basic = await fetch(base + '/rest/2.0/ocr/v1/general_basic?access_token=' + encodeURIComponent(token), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: body.toString(),
+          signal: controller.signal
+        });
+        const basicRaw = await basic.text();
+        let basicData = null;
+        try { basicData = JSON.parse(basicRaw); } catch (e) { basicData = null; }
+        if (basicData && !basicData.error_code) {
+          const wordsBasic = Array.isArray(basicData.words_result) ? basicData.words_result : [];
+          return {
+            ok: true,
+            blocks: wordsBasic.map(item => ({ text: String(item && item.words || '').trim(), box: [0, 0, 0, 0] })).filter(item => item.text),
+            raw: basicRaw.slice(0, 2000),
+            model: 'baidu-ocr-basic',
+            noGeometry: true
+          };
+        }
+      }
+      return { ok: false, reason: 'baidu-error', detail };
+    }
+    const words = Array.isArray(data.words_result) ? data.words_result : [];
+    const blocks = words.map(item => {
+      const location = item && item.location;
+      let box = location
+        ? [Number(location.left) || 0, Number(location.top) || 0,
+          Number(location.width) || 0, Number(location.height) || 0]
+        : null;
+      if (!box && item && Array.isArray(item.polygon)) {
+        box = quadToBox(item.polygon.map(point => [Number(point.x) || 0, Number(point.y) || 0]));
+      }
+      return { text: String(item && item.words || '').trim(), box: box || [0, 0, 0, 0] };
+    }).filter(item => item.text);
+    return { ok: true, blocks, raw: raw.slice(0, 2000), model: 'baidu-ocr' };
+  } catch (e) {
+    return { ok: false, reason: e && e.name === 'AbortError' ? 'timeout' : 'network', detail: e && e.message ? String(e.message).slice(0, 200) : '' };
+  } finally { clearTimeout(timer); }
+}
+
+async function testOcrConfig(config) {
+  const cfg = Object.assign({}, DEFAULT_OCR_CONFIG, config || {});
+  const provider = String(cfg.provider || 'siliconflow').toLowerCase();
+  if (provider === 'baidu') {
+    const key = String(cfg.baiduKey || '').trim();
+    const secret = String(cfg.baiduSecret || '').trim();
+    if (!key || !secret) return { ok: false, reason: 'missing-key', detail: '请先填写百度 API Key 与 Secret Key' };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    try {
+      const base = String(cfg.baiduEndpoint || 'https://aip.baidubce.com').replace(/\/+$/, '');
+      const res = await fetch(base + '/oauth/2.0/token?grant_type=client_credentials&client_id='
+        + encodeURIComponent(key) + '&client_secret=' + encodeURIComponent(secret), { method: 'POST', signal: controller.signal });
       const raw = await res.text();
       let data = null;
       try { data = JSON.parse(raw); } catch (e) { data = null; }
-      const text = responseText(data);
-      if (!text) { stopTimers(); fail('invalid-response', '接口没有返回可读文本'); return; }
-      sendDelta(text);
-      finish(data && data.usage);
-      return;
-    }
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let usage = null;
-    const handleLine = line => {
-      const value = String(line || '').trim();
-      if (!value.startsWith('data:')) return;
-      const payload = value.slice(5).trim();
-      if (!payload) return;
-      if (payload === '[DONE]') return;
-      let data = null;
-      try { data = JSON.parse(payload); } catch (e) { return; }
-      if (data && data.usage) usage = data.usage;
-      sendDelta(deltaText(data));
-    };
-    while (true) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      buffer += decoder.decode(chunk.value, { stream: true });
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() || '';
-      for (const line of lines) handleLine(line);
-    }
-    buffer += decoder.decode();
-    for (const line of buffer.split(/\r?\n/)) handleLine(line);
-    stopTimers();
-    if (!sent) { fail('invalid-response', '接口没有返回可读文本'); return; }
-    finish(usage);
-  } catch (e) {
-    stopTimers();
-    if (e && e.name === 'AbortError') fail('timeout', '流式输出已 120 秒没有新内容');
-    else fail('network', e && e.message ? String(e.message).slice(0, 180) : '');
+      if (data && data.access_token) return { ok: true, provider, model: 'baidu-ocr', text: '百度 OCR 授权成功' };
+      const code = data && data.error;
+      return {
+        ok: false,
+        reason: 'baidu-token',
+        detail: (code === 'invalid_client' ? 'API Key 或 Secret Key 不正确' : String((data && (data.error_description || data.error)) || raw)).slice(0, 220)
+      };
+    } catch (e) {
+      return { ok: false, reason: e && e.name === 'AbortError' ? 'timeout' : 'network', detail: String((e && e.message) || '') };
+    } finally { clearTimeout(timer); }
   }
+  const endpoint = provider === 'custom' ? cfg.customEndpoint : (cfg.siliconflowEndpoint || DEFAULT_OCR_CONFIG.siliconflowEndpoint);
+  const key = provider === 'custom' ? cfg.customKey : cfg.siliconflowKey;
+  const model = provider === 'custom' ? cfg.customModel : cfg.siliconflowModel;
+  return testAIConnection({ endpoint, apiKey: key, model });
+}
+
+/** Detect the real image type from magic bytes (servers lie about content-type). */
+function sniffImageMime(bytes) {
+  if (!bytes || bytes.length < 12) return '';
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return 'image/gif';
+  if (bytes[0] === 0x42 && bytes[1] === 0x4d) return 'image/bmp';
+  if (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image/webp';
+  return '';
+}
+
+/** Accept data: URLs that carry image bytes even when the declared type is wrong. */
+function coerceImageDataUrl(value) {
+  const raw = String(value || '');
+  if (/^data:image\//i.test(raw)) return raw;
+  const match = raw.match(/^data:[^;,]*;base64,([\s\S]*)$/i);
+  if (!match) return '';
+  try {
+    const head = atob(match[1].slice(0, 96).replace(/[^A-Za-z0-9+/=]/g, ''));
+    const bytes = [];
+    for (let index = 0; index < head.length; index += 1) bytes.push(head.charCodeAt(index));
+    const mime = sniffImageMime(bytes);
+    return mime ? 'data:' + mime + ';base64,' + match[1] : '';
+  } catch (e) { return ''; }
+}
+
+/** Second pass with a hard "JSON only" instruction. */
+async function requestOcrJson(dataUrl, config, strict) {
+  const endpoint = normalizeUrl(config.endpoint);
+  if (!endpoint) return [];
+  const headers = { 'Content-Type': 'application/json', 'Accept': 'application/json' };
+  if (config.key) headers.Authorization = 'Bearer ' + config.key;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 90000);
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      signal: controller.signal,
+      body: JSON.stringify({
+        model: String(config.model || DEFAULT_OCR_CONFIG.siliconflowModel).slice(0, 120),
+        temperature: 0,
+        max_tokens: 4000,
+        messages: [{
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: strict
+                ? '只输出一个 JSON 数组，不要任何解释、不要代码块标记。格式严格为：'
+                  + '[{"text":"这一行的文字","box":[x,y,w,h]}]，坐标是相对整图的 0~1 小数。没有文字就输出 []。'
+                : OCR_PROMPT
+            },
+            { type: 'image_url', image_url: { url: dataUrl } }
+          ]
+        }]
+      })
+    });
+    if (!res.ok) return [];
+    const raw = await res.text();
+    let data = null;
+    try { data = JSON.parse(raw); } catch (e) { return []; }
+    return parseOcrJson(responseText(data));
+  } catch (e) {
+    return [];
+  } finally { clearTimeout(timer); }
+}
+
+async function runOcr(request) {
+  const config = Object.assign({}, DEFAULT_OCR_CONFIG, request && request.config ? request.config : {});
+  const dataUrl = coerceImageDataUrl(request && request.imageDataUrl);
+  if (!dataUrl) return { ok: false, reason: 'bad-image', detail: '拿到的数据不是图片' };
+  const provider = String(config.provider || 'siliconflow').toLowerCase();
+  let result;
+  if (provider === 'baidu') {
+    result = await ocrViaBaidu(dataUrl, config);
+  } else if (provider === 'custom') {
+    result = await ocrViaVision(dataUrl, {
+      endpoint: config.customEndpoint,
+      key: config.customKey,
+      model: config.customModel
+    });
+  } else {
+    result = await ocrViaVision(dataUrl, {
+      endpoint: config.siliconflowEndpoint || DEFAULT_OCR_CONFIG.siliconflowEndpoint,
+      key: config.siliconflowKey,
+      model: config.siliconflowModel
+    });
+  }
+  if (!result.ok) return result;
+  const width = Number(request && request.width) || 0;
+  const height = Number(request && request.height) || 0;
+  const normalized = normalizeOcrBlocks(result.blocks || [], width, height);
+  const noGeometry = !!result.noGeometry || !normalized.length;
+  return {
+    ok: true,
+    provider,
+    model: result.model || '',
+    blocks: normalized,
+    // When the provider gives words but no boxes, hand the caller the raw
+    // lines so the window can still list them one per row.
+    linesOnly: noGeometry ? (result.blocks || []).map(item => String(item.text || '')).filter(Boolean) : [],
+    raw: result.raw || '',
+    noGeometry
+  };
+}
+
+async function fetchImageAsDataUrl(url) {
+  const target = normalizeUrl(url);
+  if (!target || !/^https?:/i.test(target)) return { ok: false, reason: 'invalid' };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25000);
+  try {
+    const res = await fetch(target, { signal: controller.signal, credentials: 'omit', headers: { Accept: 'image/*' } });
+    if (!res.ok) return { ok: false, reason: 'http', detail: 'HTTP ' + res.status };
+    const type = String(res.headers.get('content-type') || '').split(';')[0] || 'image/png';
+    if (!/^image\//i.test(type)) return { ok: false, reason: 'not-image', detail: type };
+    const buffer = await res.arrayBuffer();
+    if (buffer.byteLength > 12 * 1024 * 1024) return { ok: false, reason: 'too-large' };
+    const bytes = new Uint8Array(buffer);
+    let binary = '';
+    const chunk = 0x8000;
+    for (let index = 0; index < bytes.length; index += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(index, index + chunk));
+    }
+    return { ok: true, dataUrl: 'data:' + type + ';base64,' + btoa(binary), type };
+  } catch (e) {
+    return { ok: false, reason: e && e.name === 'AbortError' ? 'timeout' : 'network' };
+  } finally { clearTimeout(timer); }
 }
 
 async function aiChat(request) {
@@ -2016,7 +2888,7 @@ async function aiChat(request) {
           { role: 'user', content: prompt.user }
         ],
         temperature: 0.2,
-        max_tokens: 1400,
+        max_tokens: Math.max(512, Math.min(8192, Number(request.maxTokens) || 4096)),
         stream: false
       })
     });
@@ -2052,6 +2924,792 @@ async function aiChat(request) {
 /* Messages                                                                   */
 /* ------------------------------------------------------------------------- */
 
+/* ------------------------------------------------------------------------- */
+/* Download jobs                                                              */
+/* ------------------------------------------------------------------------- */
+
+/** jobId -> { tabId, startedAt, cancelled } */
+const downloadJobs = new Map();
+
+function downloadEvent(tabId, payload) {
+  if (!Number.isInteger(tabId) || tabId < 0) return;
+  try {
+    chrome.tabs.sendMessage(tabId, Object.assign({ namespace: NAMESPACE, type: 'ldp:downloadEvent' }, payload), { frameId: 0 }, () => {
+      try { void chrome.runtime.lastError; } catch (e) { /* tab closed */ }
+    });
+  } catch (e) { /* tab closed */ }
+}
+
+function offscreenRequest(message, timeoutMs) {
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = value => { if (settled) return; settled = true; clearTimeout(timer); resolve(value); };
+    const timer = setTimeout(() => finish({ ok: false, reason: 'timeout', detail: '后台下载通道无响应' }), Math.max(5000, Number(timeoutMs) || 30000));
+    try {
+      chrome.runtime.sendMessage(Object.assign({ target: 'ldp-offscreen' }, message), response => {
+        try { void chrome.runtime.lastError; } catch (e) { /* ignore */ }
+        finish(response || { ok: false, reason: 'no-response' });
+      });
+    } catch (e) {
+      finish({ ok: false, reason: 'exception', detail: String(e && e.message || e) });
+    }
+  });
+}
+
+/** Blob URLs handed to chrome.downloads, keyed by download id. */
+const downloadObjectUrls = new Map();
+
+function releaseObjectUrl(url) {
+  const target = String(url || '');
+  if (!target) return;
+  try {
+    chrome.runtime.sendMessage({ target: 'ldp-offscreen', type: 'revoke', url: target }, () => {
+      try { void chrome.runtime.lastError; } catch (e) { /* ignore */ }
+    });
+  } catch (e) { /* ignore */ }
+}
+
+function rememberDownloadObjectUrl(downloadId, objectUrl) {
+  if (!Number.isInteger(downloadId) || !objectUrl) return;
+  downloadObjectUrls.set(downloadId, objectUrl);
+  // Survives a service-worker restart between starting the download and its
+  // completion event, so the blob URL is still released afterwards.
+  try {
+    chrome.storage.session.set({ ['ldp:dlurl:' + downloadId]: { url: objectUrl, at: Date.now() } }).catch(() => {});
+  } catch (e) { /* session storage is best-effort */ }
+}
+
+async function takeDownloadObjectUrl(downloadId) {
+  let url = downloadObjectUrls.get(downloadId) || '';
+  downloadObjectUrls.delete(downloadId);
+  const key = 'ldp:dlurl:' + downloadId;
+  if (!url) {
+    try {
+      const stored = await chrome.storage.session.get(key);
+      const entry = stored && stored[key];
+      url = typeof entry === 'string' ? entry : String((entry && entry.url) || '');
+    } catch (e) { url = ''; }
+  }
+  try { await chrome.storage.session.remove(key); } catch (e) { /* ignore */ }
+  return url;
+}
+
+// Only free a blob URL once the browser has finished reading it.  Revoking right
+// after downloads.download() is called can truncate large files that are still
+// being copied out of the offscreen document's blob store.
+if (chrome.downloads && chrome.downloads.onChanged && typeof chrome.downloads.onChanged.addListener === 'function') {
+  chrome.downloads.onChanged.addListener(delta => {
+    if (!delta || !Number.isInteger(delta.id)) return;
+    const state = delta.state && delta.state.current;
+    if (state !== 'complete' && state !== 'interrupted') return;
+    takeDownloadObjectUrl(delta.id).then(url => { if (url) releaseObjectUrl(url); });
+  });
+}
+
+/**
+ * File names we asked the browser to use, keyed by source URL.
+ *
+ * `chrome.downloads.download({ filename })` is ignored as soon as ANY
+ * extension listens to downloads.onDeterminingFilename, and download managers
+ * (IDM Integration Module and friends) answer that event with an empty
+ * suggestion that wipes our name: blob URLs then get saved as `<uuid>.mp4`.
+ * Engine files therefore go through an `<a download>` click in the offscreen
+ * document — the `download` attribute becomes the download's suggested
+ * filename, which the browser keeps using even when another extension
+ * overrides the filename with nothing.  For downloads still started through
+ * chrome.downloads.download() we answer onDeterminingFilename with this name
+ * as well, so a competitor without a suggestion cannot rename them.
+ */
+const pendingDownloadNames = new Map();
+const PENDING_DOWNLOAD_NAME_TTL = 60 * 1000;
+
+function rememberDownloadName(url, filename) {
+  const key = String(url || '');
+  const name = String(filename || '').trim();
+  if (!key || !name) return;
+  const now = Date.now();
+  for (const [urlKey, entry] of pendingDownloadNames) {
+    if (now - Number((entry && entry.at) || 0) > PENDING_DOWNLOAD_NAME_TTL) pendingDownloadNames.delete(urlKey);
+  }
+  pendingDownloadNames.set(key, { filename: name, at: now });
+}
+
+// Anchor downloads do not hand their download id back to the caller, so bind
+// the blob URL to the id as soon as the download appears.  This is also what
+// lets the onChanged listener above revoke the URL when the save finishes.
+if (chrome.downloads && chrome.downloads.onCreated && typeof chrome.downloads.onCreated.addListener === 'function') {
+  chrome.downloads.onCreated.addListener(item => {
+    if (!item || !Number.isInteger(item.id)) return;
+    const url = String(item.url || '');
+    if (!url) return;
+    if (pendingDownloadNames.has(url)) rememberDownloadObjectUrl(item.id, url);
+  });
+}
+
+if (chrome.downloads && chrome.downloads.onDeterminingFilename && typeof chrome.downloads.onDeterminingFilename.addListener === 'function') {
+  chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+    const url = String((item && (item.url || item.finalUrl)) || '');
+    const pending = url ? pendingDownloadNames.get(url) : null;
+    if (!pending) return;
+    pendingDownloadNames.delete(url);
+    if (item && Number.isInteger(item.id)) rememberDownloadObjectUrl(item.id, url);
+    try {
+      // conflictAction keeps the browser's "(1)" suffix for duplicate names.
+      suggest({ filename: pending.filename, conflictAction: 'uniquify' });
+    } catch (e) {
+      try { suggest(); } catch (e2) { /* ignore */ }
+    }
+  });
+}
+
+async function saveDownloadUrl(objectUrl, filename) {
+  const name = String(filename || '').trim() || 'media';
+  try {
+    rememberDownloadName(objectUrl, name);
+    // Preferred path: <a download> click inside the offscreen document (the
+    // origin that owns the blob URL).
+    const viaAnchor = await offscreenRequest({ type: 'anchorDownload', url: objectUrl, filename: name }, 5000);
+    if (viaAnchor && viaAnchor.ok) return { ok: true, id: null };
+  } catch (e) { /* fall back to the downloads API */ }
+  // Offscreen document unavailable (e.g. worker restarted long after the job):
+  // use the downloads API; rememberDownloadName() already covers the name.
+  return new Promise(resolve => {
+    try {
+      chrome.downloads.download({
+        url: objectUrl,
+        filename: name,
+        saveAs: false,
+        conflictAction: 'uniquify'
+      }, id => {
+        const error = chrome.runtime.lastError;
+        if (id) {
+          rememberDownloadObjectUrl(id, objectUrl);
+          resolve({ ok: true, id });
+        } else {
+          resolve({ ok: false, detail: error && error.message ? String(error.message).slice(0, 160) : '' });
+        }
+      });
+    } catch (e) {
+      resolve({ ok: false, detail: String(e && e.message || e).slice(0, 160) });
+    }
+  });
+}
+
+/* ------------------------------------------------------------------------- */
+/* Download history + native save hand-off                                    */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Saving no longer uses a LinkDrag-branded popup.  The page asks for the
+ * Windows folder picker (File System Access API) directly in its own click
+ * handler, keeps the directory handle, and streams the finished blobs from
+ * the offscreen document into the chosen folder chunk by chunk.  This worker
+ * only coordinates the hand-off: it parks the pending save in session
+ * storage, tells the page the files are ready, and records the final result
+ * in the persistent download history.  When the picker is unavailable (or
+ * the job was started programmatically) the old offscreen `<a download>` path
+ * still saves into the browser's downloads folder so nothing regresses.
+ */
+const DOWNLOAD_HISTORY_KEY = 'ldp:downloadHistory';
+const DOWNLOAD_HISTORY_LIMIT = 200;
+const NATIVE_SAVE_PREFIX = 'ldp:native:';
+const nativeSavePending = new Map();
+
+function sanitizeHistoryJob(job) {
+  if (!job || typeof job !== 'object') return null;
+  try {
+    const clone = JSON.parse(JSON.stringify(job));
+    if (!clone || typeof clone !== 'object') return null;
+    if (JSON.stringify(clone).length > 60000) return null;
+    return clone;
+  } catch (e) { return null; }
+}
+
+function historyFilesMeta(files) {
+  return (Array.isArray(files) ? files : []).filter(file => file && file.name).slice(0, 32).map(file => ({
+    name: String(file.name).slice(0, 240),
+    size: Math.max(0, Number(file.size) || 0),
+    kind: String(file.kind || 'file').slice(0, 24),
+    sha256: String(file.sha256 || '').slice(0, 128)
+  }));
+}
+
+async function loadDownloadHistory() {
+  try {
+    if (!chrome.storage || !chrome.storage.local) return [];
+    const stored = await chrome.storage.local.get(DOWNLOAD_HISTORY_KEY);
+    const list = stored && stored[DOWNLOAD_HISTORY_KEY];
+    return Array.isArray(list) ? list.filter(entry => entry && typeof entry === 'object' && entry.id) : [];
+  } catch (e) { return []; }
+}
+
+async function saveDownloadHistory(list) {
+  try {
+    if (!chrome.storage || !chrome.storage.local) return false;
+    await chrome.storage.local.set({
+      [DOWNLOAD_HISTORY_KEY]: (Array.isArray(list) ? list : []).slice(0, DOWNLOAD_HISTORY_LIMIT)
+    });
+    return true;
+  } catch (e) { return false; }
+}
+
+async function appendDownloadHistory(record) {
+  if (!record || typeof record !== 'object') return null;
+  const folderInput = record.folder && typeof record.folder === 'object' ? record.folder : {};
+  const entry = {
+    id: String(record.id || ('dlh-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7))),
+    jobId: String(record.jobId || '').slice(0, 120),
+    title: String(record.title || '下载视频').slice(0, 200),
+    pageUrl: String(record.pageUrl || '').slice(0, 2000),
+    qualityId: String(record.qualityId || '').slice(0, 60),
+    qualityLabel: String(record.qualityLabel || '').slice(0, 80),
+    note: String(record.note || '').slice(0, 120),
+    createdAt: Number(record.createdAt) || Date.now(),
+    finishedAt: Date.now(),
+    files: historyFilesMeta(record.files),
+    folder: {
+      kind: String(folderInput.kind || '') === 'custom' ? 'custom' : 'downloads',
+      name: String(folderInput.name || '').slice(0, 120)
+        || (String(folderInput.kind || '') === 'custom' ? '所选文件夹' : '下载文件夹')
+    },
+    job: sanitizeHistoryJob(record.job)
+  };
+  if (!entry.files.length) return null;
+  try {
+    const list = await loadDownloadHistory();
+    const next = list.filter(item => !(entry.jobId && item.jobId === entry.jobId));
+    next.unshift(entry);
+    await saveDownloadHistory(next);
+  } catch (e) { /* history is best-effort */ }
+  return entry;
+}
+
+function historyRecordFrom(jobId, job, info, note, files, folder, createdAt) {
+  const meta = info || {};
+  const list = Array.isArray(files) ? files : [];
+  const first = list[0] || {};
+  return {
+    jobId: String(jobId || ''),
+    title: String(meta.title || first.name || (job && job.base) || '下载视频').replace(/\.[a-z0-9]{1,6}$/i, '').slice(0, 200),
+    pageUrl: String(meta.pageUrl || '').slice(0, 2000),
+    qualityId: String(meta.qualityId || '').slice(0, 60),
+    qualityLabel: String(meta.qualityLabel || '').slice(0, 80),
+    note: String(note || ''),
+    createdAt: Number(createdAt) || Date.now(),
+    files: list,
+    folder: folder || { kind: 'downloads', name: '下载文件夹' },
+    job: job
+  };
+}
+
+function beginNativePickerSave(jobId, tabId, files, note, info, job) {
+  const pending = {
+    jobId: String(jobId),
+    tabId: Number.isInteger(tabId) ? tabId : -1,
+    note: String(note || ''),
+    createdAt: Date.now(),
+    meta: info || { title: '', qualityId: '', qualityLabel: '', pageUrl: '', qualities: [] },
+    job: sanitizeHistoryJob(job),
+    files: (Array.isArray(files) ? files : []).filter(file => file && file.name).map((file, index) => ({
+      index: index,
+      name: String(file.name || 'media'),
+      size: Math.max(0, Number(file.size) || 0),
+      kind: String(file.kind || 'file').slice(0, 24),
+      sha256: String(file.sha256 || '')
+    }))
+  };
+  nativeSavePending.set(pending.jobId, pending);
+  try {
+    if (chrome.storage && chrome.storage.session) {
+      chrome.storage.session.set({ [NATIVE_SAVE_PREFIX + pending.jobId]: pending }).catch(() => {});
+    }
+  } catch (e) { /* session storage is best-effort */ }
+  downloadEvent(pending.tabId, {
+    event: 'ready',
+    jobId: pending.jobId,
+    files: pending.files.map(file => ({
+      index: file.index, name: file.name, size: file.size, kind: file.kind, sha256: file.sha256
+    })),
+    note: pending.note,
+    title: String((pending.meta && pending.meta.title) || '')
+  });
+  return true;
+}
+
+async function handleSaveFinished(message, sender) {
+  const jobId = String((message && message.jobId) || '');
+  if (!jobId) return { ok: false, reason: 'no-job' };
+  const key = NATIVE_SAVE_PREFIX + jobId;
+  let pending = nativeSavePending.get(jobId) || null;
+  try {
+    if (chrome.storage && chrome.storage.session) {
+      const got = await chrome.storage.session.get(key);
+      if (got && got[key]) pending = got[key];
+    }
+  } catch (e) { /* fall back to memory */ }
+  if (!pending || pending.settled) return { ok: false, reason: 'not-found' };
+  pending.settled = true;
+  nativeSavePending.delete(jobId);
+  try { if (chrome.storage && chrome.storage.session) await chrome.storage.session.remove(key); } catch (e) { /* ignore */ }
+  const tabId = Number.isInteger(pending.tabId) ? pending.tabId
+    : (sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : -1);
+  const note = String(pending.note || '');
+  if (message.ok) {
+    const incoming = new Map();
+    for (const entry of (Array.isArray(message.files) ? message.files : [])) {
+      incoming.set(Number(entry && entry.index) || 0, entry);
+    }
+    const saved = [];
+    (Array.isArray(pending.files) ? pending.files : []).forEach((file, index) => {
+      const entry = incoming.get(index) || incoming.get(Number(file.index) || index);
+      const finalName = String((entry && entry.name) || file.name || 'media');
+      saved.push({
+        name: finalName,
+        id: null,
+        kind: String(file.kind || 'file'),
+        size: Math.max(0, Number((entry && entry.size) || file.size) || 0),
+        sha256: String(file.sha256 || '')
+      });
+    });
+    const folderInput = message.folder && typeof message.folder === 'object' ? message.folder : {};
+    const folder = {
+      kind: String(folderInput.kind || '') === 'custom' ? 'custom' : 'downloads',
+      name: String(folderInput.name || '').slice(0, 120)
+        || (String(folderInput.kind || '') === 'custom' ? '所选文件夹' : '下载文件夹')
+    };
+    await appendDownloadHistory(historyRecordFrom(
+      jobId, pending.job || null, pending.meta || {}, note,
+      saved.map(file => ({ name: file.name, size: file.size, kind: file.kind, sha256: file.sha256 })),
+      folder, pending.createdAt
+    ));
+    downloadEvent(tabId, { event: 'done', jobId, files: saved, note, percent: 100, label: '完成', folder });
+  } else if (message.cancelled) {
+    downloadEvent(tabId, { event: 'cancelled', jobId, reason: 'cancelled', message: '已取消保存' });
+  } else {
+    downloadEvent(tabId, {
+      event: 'error', jobId, reason: String(message.reason || 'save-failed'),
+      message: String(message.message || '保存失败').slice(0, 200)
+    });
+  }
+  try {
+    if (typeof offscreenRequest === 'function') offscreenRequest({ type: 'releaseDownloadResult', jobId }, 5000);
+  } catch (e) { /* ignore */ }
+  return { ok: true };
+}
+
+async function recordAutoSaveHistory(jobId, job, info, note, savedFiles, createdAt) {
+  const okFiles = (Array.isArray(savedFiles) ? savedFiles : []).filter(file => file && file.name && !file.error);
+  if (!okFiles.length) return null;
+  return appendDownloadHistory(historyRecordFrom(
+    jobId, job, info, note, okFiles, { kind: 'downloads', name: '下载文件夹' }, createdAt
+  ));
+}
+
+/** Open the original page for a history re-download whose direct URLs expired. */
+async function requestHistoryRedownload(message) {
+  const url = String((message && message.url) || '');
+  const record = message && message.record && typeof message.record === 'object' ? message.record : null;
+  if (!/^https?:\/\//i.test(url)) return { ok: false, reason: 'invalid-url' };
+  if (!record) return { ok: false, reason: 'no-record' };
+  return new Promise(resolve => {
+    try {
+      chrome.tabs.create({ url: url, active: true }, tab => {
+        const err = chrome.runtime.lastError;
+        if (err || !tab || !Number.isInteger(tab.id)) { resolve({ ok: false, reason: 'open-failed' }); return; }
+        try {
+          if (chrome.storage && chrome.storage.session) {
+            chrome.storage.session.set({ ['ldp:redl:' + tab.id]: { record: record, at: Date.now() } }).catch(() => {});
+          }
+        } catch (e) { /* ignore */ }
+        resolve({ ok: true, tabId: tab.id });
+      });
+    } catch (e) { resolve({ ok: false, reason: 'exception' }); }
+  });
+}
+
+const pendingHistoryDelivery = new Set();
+function maybeDeliverPendingHistoryRedownload(tabId) {
+  if (!Number.isInteger(tabId) || tabId < 0) return;
+  const key = 'ldp:redl:' + tabId;
+  if (pendingHistoryDelivery.has(tabId)) return;
+  pendingHistoryDelivery.add(tabId);
+  (async () => {
+    try {
+      if (!chrome.storage || !chrome.storage.session) return;
+      const got = await chrome.storage.session.get(key);
+      const entry = got && got[key];
+      if (!entry || !entry.record) return;
+      if (Date.now() - Number(entry.at || 0) > 15 * 60 * 1000) {
+        try { await chrome.storage.session.remove(key); } catch (e) { /* ignore */ }
+        return;
+      }
+      // The content script may not be ready the instant the tab reports
+      // "complete" (SPA boot, deferred script).  Retry a few times and only
+      // drop the pending record once the page has actually acknowledged it.
+      const delays = [700, 1600, 3200, 5500];
+      for (const delay of delays) {
+        await new Promise(resolve => setTimeout(resolve, delay));
+        const delivered = await new Promise(resolve => {
+          try {
+            chrome.tabs.sendMessage(tabId, {
+              namespace: NAMESPACE, type: 'ldp:historyAutoRedownload', record: entry.record
+            }, { frameId: 0 }, response => {
+              const error = chrome.runtime.lastError;
+              resolve(!error && !!(response && response.ok));
+            });
+          } catch (e) { resolve(false); }
+        });
+        if (delivered) {
+          try { await chrome.storage.session.remove(key); } catch (e) { /* ignore */ }
+          return;
+        }
+      }
+    } catch (e) { /* ignore */ }
+    finally { pendingHistoryDelivery.delete(tabId); }
+  })();
+}
+
+/**
+ * Save the files an offscreen job produced and tell the page it finished.
+ *
+ * This runs both from the `downloadJob` response and from the standalone
+ * `downloadFilesReady` message the offscreen document sends after it finishes.
+ * The second path matters for multi-minute downloads: an MV3 worker can be
+ * restarted while a job is running, in which case the promise that awaited the
+ * offscreen RPC is gone, but the message still wakes a fresh worker and saves
+ * the file.  A per-job marker in session storage keeps the two paths from
+ * saving the same file twice.
+ */
+const finalizingDownloads = new Set();
+
+/**
+ * Keep only the small amount of page metadata the save dialog needs: the
+ * video title, which quality produced this file (so the dialog can highlight
+ * it and let the user switch) and the list of qualities that were offered.
+ */
+function normalizeDownloadMeta(meta) {
+  const source = meta && typeof meta === 'object' ? meta : {};
+  const qualities = (Array.isArray(source.qualities) ? source.qualities : [])
+    .filter(item => item && typeof item === 'object' && item.id)
+    .slice(0, 40)
+    .map(item => ({
+      id: String(item.id).slice(0, 60),
+      label: String(item.label || item.id).slice(0, 80),
+      kind: String(item.kind || 'video').slice(0, 16),
+      height: Math.max(0, Number(item.height) || 0),
+      codec: String(item.codec || '').slice(0, 24),
+      ext: String(item.ext || '').slice(0, 8)
+    }));
+  return {
+    title: String(source.title || '').slice(0, 300),
+    qualityId: String(source.qualityId || '').slice(0, 60),
+    qualityLabel: String(source.qualityLabel || '').slice(0, 80),
+    pageUrl: String(source.pageUrl || '').slice(0, 2000),
+    qualities: qualities
+  };
+}
+
+async function finalizeDownload(jobId, files, note, tabIdHint) {
+  if (!jobId || finalizingDownloads.has(jobId)) return false;
+  finalizingDownloads.add(jobId);
+  // Snapshot the job's tab and metadata synchronously, before any await: both
+  // the RPC response and the autonomous `downloadFilesReady` message call this
+  // function, and the losing call must still see the tab id and meta even if
+  // the winner's caller has already deleted the in-memory job / marker.
+  let tabId = Number.isInteger(tabIdHint) ? tabIdHint : -1;
+  let meta = null;
+  let saveMode = 'downloads';
+  let jobSnapshot = null;
+  const activeJob = downloadJobs.get(jobId);
+  if (activeJob) {
+    if (tabId < 0) tabId = activeJob.tabId;
+    if (activeJob.meta) meta = activeJob.meta;
+    if (activeJob.saveMode === 'picker') saveMode = 'picker';
+    if (activeJob.job) jobSnapshot = activeJob.job;
+  }
+  const marker = 'ldp:dldone:' + jobId;
+  try {
+    const stored = await chrome.storage.session.get(marker);
+    if (stored && stored[marker]) { finalizingDownloads.delete(jobId); return false; }
+    await chrome.storage.session.set({ [marker]: Date.now() });
+  } catch (e) { /* session storage is best-effort */ }
+  if (tabId < 0 || !meta || saveMode === 'downloads') {
+    try {
+      const key = 'ldp:dljob:' + jobId;
+      const stored = await chrome.storage.session.get(key);
+      const entry = stored && stored[key];
+      if (entry) {
+        if (tabId < 0 && Number.isInteger(entry.tabId)) tabId = entry.tabId;
+        if (!meta && entry.meta) meta = entry.meta;
+        if (entry.saveMode === 'picker') saveMode = 'picker';
+        if (!jobSnapshot && entry.job) jobSnapshot = entry.job;
+      }
+    } catch (e) { /* ignore */ }
+  }
+  const info = typeof normalizeDownloadMeta === 'function' ? normalizeDownloadMeta(meta) : null;
+  const saved = [];
+  const list = Array.isArray(files) ? files : [];
+  const saveable = list.filter(file => file && file.objectUrl);
+  if (saveable.length && saveMode === 'picker' && tabId >= 0 && typeof beginNativePickerSave === 'function') {
+    // The page holds the Windows folder handle chosen in its click handler and
+    // streams the blobs from the offscreen document itself.  Wait for its
+    // `ldp:saveFinished` message (which may arrive after a worker restart).
+    beginNativePickerSave(jobId, tabId, list, note, info, jobSnapshot);
+    try { await chrome.storage.session.remove('ldp:dljob:' + jobId); } catch (e) { /* ignore */ }
+    return true;
+  }
+  const historyStartedAt = (activeJob && Number(activeJob.startedAt)) || Date.now();
+  for (let index = 0; index < list.length; index++) {
+    const file = list[index] || {};
+    if (!file.objectUrl) continue;
+    downloadEvent(tabId, {
+      event: 'progress',
+      jobId,
+      percent: 96 + Math.round((index / Math.max(1, list.length)) * 4),
+      label: list.length > 1 ? ('保存 ' + (index + 1) + '/' + list.length) : '保存中'
+    });
+    const write = await saveDownloadUrl(file.objectUrl, String(file.name || 'media'));
+    // On success the blob URL is released by the downloads.onChanged listener
+    // once the browser finishes reading it; if the download could not even be
+    // started there is nothing to wait for, so free it immediately.
+    if (!write.ok) releaseObjectUrl(file.objectUrl);
+    if (write.ok) saved.push({ name: file.name, id: write.id, sha256: String(file.sha256 || ''), size: Math.max(0, Number(file.size) || 0), kind: String(file.kind || 'file') });
+    else saved.push({ name: file.name, error: write.detail || 'saved-failed', sha256: String(file.sha256 || '') });
+  }
+  try {
+    if (typeof recordAutoSaveHistory === 'function') {
+      await recordAutoSaveHistory(jobId, jobSnapshot, info, note, saved, historyStartedAt);
+    }
+  } catch (e) { /* history is best-effort */ }
+  downloadEvent(tabId, {
+    event: 'done',
+    jobId,
+    files: saved.map(file => ({ name: file.name, id: file.id, error: file.error, sha256: file.sha256 })),
+    note: String(note || ''),
+    percent: 100,
+    label: '完成'
+  });
+  try {
+    await chrome.storage.session.remove('ldp:dljob:' + jobId);
+  } catch (e) { /* ignore */ }
+  // `ldp:dldone:<jobId>` stays behind on purpose: the RPC response and the
+  // autonomous `downloadFilesReady` message can arrive seconds apart, and the
+  // done marker is what stops the second one from saving a duplicate file.
+  // Old markers are pruned when the worker starts.
+  return true;
+}
+
+/** Drop done-markers from previous sessions so session storage stays small. */
+async function pruneDownloadMarkers() {
+  try {
+    const all = await chrome.storage.session.get(null);
+    const stale = Object.keys(all || {}).filter(key => key.startsWith('ldp:dldone:')
+      && Date.now() - Number(all[key] || 0) > 24 * 60 * 60 * 1000);
+    // Object-URL hand-offs from long-gone downloads (worker was restarted and
+    // the completion event was missed) are freed here.  Recent ones are left
+    // alone: the download may still be in progress.
+    const staleUrls = Object.keys(all || {}).filter(key => key.startsWith('ldp:dlurl:')
+      && Date.now() - Number((all[key] && all[key].at) || 0) > 24 * 60 * 60 * 1000);
+    for (const key of staleUrls) releaseObjectUrl(String((all[key] && all[key].url) || ''));
+    // Abandoned native-save hand-offs (tab closed or worker died before the
+    // page reported back) and stale history re-download tickets.
+    const staleNative = Object.keys(all || {}).filter(key => (key.startsWith(NATIVE_SAVE_PREFIX) || key.startsWith('ldp:redl:'))
+      && Date.now() - Number((all[key] && (all[key].createdAt || all[key].at)) || 0) > 24 * 60 * 60 * 1000);
+    for (const key of staleNative) {
+      if (key.startsWith(NATIVE_SAVE_PREFIX)) {
+        try {
+          offscreenRequest({ type: 'releaseDownloadResult', jobId: key.slice(NATIVE_SAVE_PREFIX.length) }, 5000);
+        } catch (e) { /* ignore */ }
+      }
+    }
+    if (stale.length || staleUrls.length || staleNative.length) {
+      await chrome.storage.session.remove(stale.concat(staleUrls, staleNative));
+    }
+  } catch (e) { /* ignore */ }
+}
+
+async function startDownloadJob(jobId, tabId, job, pageUrl, meta) {
+  const info = normalizeDownloadMeta(Object.assign({ pageUrl: String(pageUrl || '') }, meta || {}));
+  let targetPage = String(pageUrl || info.pageUrl || '');
+  if (!targetPage && tabId >= 0 && chrome.tabs && typeof chrome.tabs.get === 'function') {
+    try {
+      targetPage = await new Promise(resolve => {
+        try { chrome.tabs.get(tabId).then(tab => resolve(tab && tab.url ? tab.url : ''), () => resolve('')); } catch (e) { resolve(''); }
+      });
+    } catch (e) { /* ignore */ }
+  }
+  const rawMeta = meta && typeof meta === 'object' ? meta : {};
+  const saveMode = rawMeta.saveMode === 'picker' ? 'picker' : 'downloads';
+  const jobSnapshot = saveMode === 'picker' ? sanitizeHistoryJob(job) : null;
+  const state = { tabId, startedAt: Date.now(), cancelled: false, pageUrl: targetPage, meta: info, saveMode, job: jobSnapshot };
+  downloadJobs.set(jobId, state);
+  try {
+    await chrome.storage.session.set({
+      ['ldp:dljob:' + jobId]: {
+        tabId, startedAt: state.startedAt, pageUrl: targetPage, meta: info,
+        saveMode: state.saveMode, job: jobSnapshot
+      }
+    });
+  } catch (e) { /* session storage is best-effort */ }
+  // The engine runs in the offscreen document (extension origin).  Give its
+  // playlist / key / segment requests the page's Referer so hotlink-protected
+  // CDNs on arbitrary sites accept them.  Further CDN hosts discovered while
+  // parsing the playlist extend the same rule through prepareMediaRequest.
+  try {
+    if (tabId >= 0) await ensureTabRefererRule(tabId, targetPage, collectJobUrls(job));
+  } catch (e) { /* best-effort */ }
+  downloadEvent(tabId, { event: 'start', jobId, label: '准备中' });
+  let result = null;
+  try {
+    const ready = await ensureOffscreen();
+    if (!ready) throw new Error('无法建立后台下载通道');
+    for (let attempt = 0; attempt < 4; attempt++) {
+      result = await offscreenRequest({ type: 'downloadJob', jobId, request: { job } }, 30 * 60 * 1000);
+      if (!result || result.ok || (result.reason && result.reason !== 'timeout' && result.reason !== 'no-response')) break;
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+    if (!result || !result.ok) {
+      const cancelled = state.cancelled || (result && result.cancelled);
+      downloadEvent(tabId, {
+        event: cancelled ? 'cancelled' : 'error',
+        jobId,
+        reason: cancelled ? 'cancelled' : String((result && result.reason) || 'failed'),
+        message: cancelled ? '下载已取消' : String((result && result.detail) || '下载失败')
+      });
+      return;
+    }
+    await finalizeDownload(jobId, result.files, result.note, tabId);
+  } catch (error) {
+    downloadEvent(tabId, {
+      event: 'error',
+      jobId,
+      reason: 'exception',
+      message: String((error && error.message) || error || '下载失败').slice(0, 200)
+    });
+  } finally {
+    downloadJobs.delete(jobId);
+    try { await chrome.storage.session.remove('ldp:dljob:' + jobId); } catch (e) { /* ignore */ }
+  }
+}
+
+/**
+ * Offscreen → worker channel.
+ *
+ * The offscreen document reports download progress here.  This listener must
+ * be separate from the namespace-guarded content-script bridge below: the
+ * offscreen document is an extension context without a sender tab and does not
+ * prefix messages with the page namespace.  Keeping the old branch inside the
+ * namespace listener meant progress messages were silently dropped.
+ */
+const contentInjectionTabs = new Map();
+async function ensureContentInjected(tabId) {
+  if (!Number.isInteger(tabId) || tabId < 0) return false;
+  if (contentInjectionTabs.has(tabId)) return true;
+  try {
+    await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, files: ['markdown.js', 'ai-prompts.js', 'content.js', 'ai-summary-format.js'] });
+    contentInjectionTabs.set(tabId, Date.now());
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || typeof message !== 'object') return false;
+  // Only this extension's own scripts / pages may drive privileged helpers.
+  if (!sender || sender.id !== chrome.runtime.id) return false;
+  if (message.type === 'captureStop') {
+    const captureId = String(message.captureId || '');
+    if (captureId) fullPageCaptureCancelled.add(captureId);
+    else if (fullPageCaptureActive) fullPageCaptureCancelled.add(fullPageCaptureActive.captureId);
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (message.type === 'ldp:ensure-content') {
+    const tabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : -1;
+    ensureContentInjected(tabId).then(ok => sendResponse({ ok: !!ok }));
+    return true;
+  }
+  if (message.type === 'ldp:replay-message') {
+    const tabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : -1;
+    const payload = message.message;
+    if (tabId < 0 || !payload || typeof payload !== 'object') { sendResponse({ ok: false }); return false; }
+    ensureContentInjected(tabId).then(() => {
+      setTimeout(() => {
+        try {
+          chrome.tabs.sendMessage(tabId, Object.assign({}, payload, { __ldpReplay: true }), { frameId: 0 }, () => {
+            try { void chrome.runtime.lastError; } catch (e) { /* ignore */ }
+          });
+        } catch (e) { /* ignore */ }
+      }, 420);
+      sendResponse({ ok: true });
+    });
+    return true;
+  }
+  return false;
+});
+
+chrome.tabs.onRemoved.addListener(tabId => { contentInjectionTabs.delete(tabId); });
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || message.target !== 'ldp-background') return false;
+  if (sender && sender.id && sender.id !== chrome.runtime.id) return false;
+  if (message.type === 'downloadHeartbeat') { sendResponse({ ok: true }); return false; }
+  if (message.type === 'prepareMediaRequest') {
+    // The offscreen engine discovered another host (segment CDN, key server):
+    // extend the tab's Referer rule before its fetch goes out.
+    const jobId = String(message.jobId || '');
+    const reqUrl = String(message.url || '');
+    (async () => {
+      try {
+        let job = downloadJobs.get(jobId);
+        if (!job) {
+          const key = 'ldp:dljob:' + jobId;
+          const stored = await chrome.storage.session.get(key);
+          const marker = stored && stored[key];
+          if (marker && Number.isInteger(marker.tabId)) job = { tabId: marker.tabId, pageUrl: String(marker.pageUrl || '') };
+        }
+        if (job && job.tabId >= 0 && job.pageUrl && /^https?:\/\//i.test(reqUrl)) {
+          await ensureTabRefererRule(job.tabId, job.pageUrl, [reqUrl]);
+        }
+      } catch (e) { /* best-effort */ }
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
+  if (message.type === 'downloadFilesReady') {
+    finalizeDownload(String(message.jobId || ''), message.files, message.note, Number.isInteger(message.tabId) ? message.tabId : -1)
+      .then(done => sendResponse({ ok: !!done }), () => sendResponse({ ok: false }));
+    return true;
+  }
+  if (message.type === 'downloadFailed') {
+    const jobId = String(message.jobId || '');
+    const job = downloadJobs.get(jobId);
+    downloadEvent(job ? job.tabId : -1, {
+      event: message.cancelled ? 'cancelled' : 'error',
+      jobId,
+      reason: String(message.reason || 'failed'),
+      message: String(message.message || '下载失败')
+    });
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (message.type !== 'downloadProgress') return false;
+  const jobId = String(message.jobId || '');
+  const job = jobId ? downloadJobs.get(jobId) : null;
+  const tabId = job ? job.tabId : -1;
+  downloadEvent(tabId, {
+    event: 'progress',
+    jobId,
+    percent: Math.max(0, Math.min(100, Number(message.percent) || 0)),
+    label: String(message.label || ''),
+    received: Number(message.received) || 0,
+    total: Number(message.total) || 0
+  });
+  sendResponse({ ok: true });
+  return false;
+});
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== 'object' || message.namespace !== NAMESPACE) return false;
   // Only this extension's own content scripts / pages may use the privileged
@@ -2059,6 +3717,51 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // host-permission fetches and downloads.
   if (!sender || sender.id !== chrome.runtime.id) return false;
   const type = String(message.type || '');
+
+  if (type === 'ldp:saveFinished') {
+    handleSaveFinished(message, sender).then(sendResponse, () => sendResponse({ ok: false, reason: 'error' }));
+    return true;
+  }
+
+  if (type === 'ldp:downloadChunk') {
+    const jobId = String(message.jobId || '');
+    const index = Math.max(0, Number(message.index) || 0);
+    const offset = Math.max(0, Number(message.offset) || 0);
+    const size = Math.min(8 * 1024 * 1024, Math.max(1, Number(message.size) || 4 * 1024 * 1024));
+    if (!jobId) { sendResponse({ ok: false, reason: 'no-job' }); return false; }
+    (async () => {
+      const ready = await ensureOffscreen();
+      if (!ready) { sendResponse({ ok: false, reason: 'offscreen-unavailable' }); return; }
+      const response = await offscreenRequest({ type: 'downloadChunk', jobId, index, offset, size }, 120000);
+      sendResponse(response || { ok: false, reason: 'no-response' });
+    })().catch(error => sendResponse({ ok: false, reason: 'exception', detail: String((error && error.message) || error) }));
+    return true;
+  }
+
+  if (type === 'ldp:historyList') {
+    loadDownloadHistory().then(list => sendResponse({ ok: true, history: list }), () => sendResponse({ ok: false, history: [] }));
+    return true;
+  }
+
+  if (type === 'ldp:historyRemove') {
+    const id = String(message.id || '');
+    loadDownloadHistory().then(async list => {
+      const next = list.filter(entry => entry && entry.id !== id);
+      await saveDownloadHistory(next);
+      sendResponse({ ok: true, history: next });
+    }, () => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (type === 'ldp:historyClear') {
+    saveDownloadHistory([]).then(ok => sendResponse({ ok: !!ok, history: [] }), () => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (type === 'ldp:historyRedownload') {
+    requestHistoryRedownload(message).then(sendResponse, () => sendResponse({ ok: false, reason: 'error' }));
+    return true;
+  }
 
   if (type === 'ldp:listModels') {
     listModels(message).then(sendResponse, () => sendResponse({ ok: false, reason: 'network' }));
@@ -2100,6 +3803,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (type === 'ldp:resolveTwitter') {
+    resolveTwitter(message.url || message.statusId).then(sendResponse, () => sendResponse({ ok: false, reason: 'network' }));
+    return true;
+  }
+
   if (type === 'ldp:resolveBilibili') {
     resolveBilibiliAudio(message.url).then(sendResponse, () => sendResponse({ ok: false, reason: 'network' }));
     return true;
@@ -2118,6 +3826,290 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (type === 'ldp:ai') {
     aiChat(message.request || {}).then(sendResponse, () => {
       sendResponse({ ok: false, reason: 'network' });
+    });
+    return true;
+  }
+
+  if (type === 'ldp:testOCR') {
+    testOcrConfig(message.config).then(sendResponse, () => sendResponse({ ok: false, reason: 'network' }));
+    return true;
+  }
+
+  if (type === 'ldp:ocr') {
+    runOcr(message).then(sendResponse, error => sendResponse({
+      ok: false, reason: 'exception', detail: String((error && error.message) || error)
+    }));
+    return true;
+  }
+
+  if (type === 'ldp:fetchImage') {
+    fetchImageAsDataUrl(message.url).then(sendResponse, () => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (type === 'ldp:copyImage') {
+    const dataUrl = String(message.dataUrl || '');
+    if (!/^data:image\//i.test(dataUrl)) { sendResponse({ ok: false, reason: 'bad-data' }); return false; }
+    ensureOffscreen().then(ready => {
+      if (!ready) { sendResponse({ ok: false, reason: 'offscreen-unavailable' }); return; }
+      try {
+        chrome.runtime.sendMessage({ target: 'ldp-offscreen', type: 'copyImage', dataUrl }, response => {
+          try { void chrome.runtime.lastError; } catch (e) { /* ignore */ }
+          sendResponse(response || { ok: false, reason: 'no-response' });
+        });
+      } catch (e) {
+        sendResponse({ ok: false, reason: 'exception', detail: String((e && e.message) || e) });
+      }
+    });
+    return true;
+  }
+
+  if (type === 'ldp:saveImage') {
+    const dataUrl = String(message.dataUrl || '');
+    const filename = String(message.filename || 'screenshot.png').slice(0, 180);
+    if (!/^data:image\//i.test(dataUrl)) { sendResponse({ ok: false, reason: 'bad-data' }); return false; }
+    try {
+      rememberDownloadName(dataUrl, filename);
+      chrome.downloads.download({ url: dataUrl, filename, saveAs: false }, id => {
+        const err = chrome.runtime.lastError;
+        sendResponse(err || !id ? { ok: false, reason: 'download-failed', detail: String((err && err.message) || '') } : { ok: true, id });
+      });
+    } catch (e) {
+      sendResponse({ ok: false, reason: 'download-failed', detail: String((e && e.message) || e) });
+    }
+    return true;
+  }
+
+/* ------------------------------------------------------------------------- */
+/* Full-page long screenshot                                                  */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Captures the whole page from the worker: it scrolls the tab itself with
+ * chrome.scripting and snapshots it with captureVisibleTab, so a long capture
+ * needs ONE message instead of one round trip per frame (the per-frame path
+ * could be starved by worker eviction or a busy page script).
+ *
+ * `plan` is a list of scroll offsets computed by the content script; the
+ * captured offset is read back from the page so a clamped / sticky scroll can
+ * never shift the stitched image.
+ */
+const fullPageCaptureCancelled = new Set();
+let fullPageCaptureActive = null;
+
+async function captureTabOnce(windowId) {
+  return new Promise(resolve => {
+    try {
+      chrome.tabs.captureVisibleTab(windowId, { format: 'png' }, dataUrl => {
+        const err = chrome.runtime.lastError;
+        resolve(err || !dataUrl ? '' : dataUrl);
+      });
+    } catch (e) { resolve(''); }
+  });
+}
+
+/**
+ * Scroll the tab and hide the extension's own overlay in the same call, so the
+ * progress card can never be photographed into the long image.
+ */
+async function scrollTabTo(tabId, y, hideOverlay) {
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      func: (targetY, hide) => {
+        try { window.scrollTo({ left: 0, top: targetY, behavior: 'instant' }); }
+        catch (e) { window.scrollTo(0, targetY); }
+        if (hide) {
+          const host = document.querySelector('[data-ldp-host]');
+          // The host carries `all:initial!important`, so hiding needs an inline
+          // !important declaration.
+          if (host) host.style.setProperty('visibility', 'hidden', 'important');
+        }
+        return Math.round(window.scrollY || 0);
+      },
+      args: [y, !!hideOverlay]
+    });
+    const value = Array.isArray(results) && results[0] ? results[0].result : null;
+    return typeof value === 'number' && Number.isFinite(value) ? value : y;
+  } catch (e) { return y; }
+}
+
+async function showExtensionOverlay(tabId) {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      func: () => {
+        const host = document.querySelector('[data-ldp-host]');
+        if (host) host.style.removeProperty('visibility');
+      }
+    });
+  } catch (e) { /* ignore */ }
+}
+
+async function runFullPageCapture(tabId, windowId, plan, captureId) {
+  const frames = [];
+  let failure = '';
+  let consecutive = 0;
+  const points = Array.isArray(plan) ? plan.filter(value => Number.isFinite(Number(value))).slice(0, 60) : [];
+  fullPageCaptureActive = { captureId, tabId };
+  try {
+    for (let index = 0; index < points.length; index += 1) {
+      if (fullPageCaptureCancelled.has(captureId)) break;
+      // Only the very first frame hides the progress card: later frames stay
+      // outside the card's band so it can remain permanently visible.
+      const hideOverlay = index === 0;
+      const actualY = await scrollTabTo(tabId, Math.max(0, Math.round(Number(points[index]) || 0)), hideOverlay);
+      await new Promise(resolve => setTimeout(resolve, 240));
+      if (fullPageCaptureCancelled.has(captureId)) break;
+      // captureVisibleTab is limited to two calls per second.
+      const wait = Math.max(0, 560 - (Date.now() - lastCaptureAt));
+      if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+      lastCaptureAt = Date.now();
+      let dataUrl = await captureTabOnce(windowId);
+      for (let retry = 0; !dataUrl && retry < 2; retry += 1) {
+        await new Promise(resolve => setTimeout(resolve, 420 + retry * 480));
+        lastCaptureAt = Date.now();
+        dataUrl = await captureTabOnce(windowId);
+      }
+      if (hideOverlay) await showExtensionOverlay(tabId);
+      if (!dataUrl) {
+        failure = 'captureVisibleTab 返回空（窗口可能不在前台）';
+        consecutive += 1;
+        if (consecutive >= 2) break;
+        continue;
+      }
+      consecutive = 0;
+      frames.push({ y: actualY, dataUrl });
+      try {
+        chrome.tabs.sendMessage(tabId, {
+          namespace: NAMESPACE,
+          type: 'ldp:captureProgress',
+          captureId,
+          index: index + 1,
+          total: points.length
+        }, { frameId: 0 }, () => { try { void chrome.runtime.lastError; } catch (e) { /* ignore */ } });
+      } catch (e) { /* ignore */ }
+    }
+    return { ok: frames.length > 0, frames, lastFailure: failure, cancelled: fullPageCaptureCancelled.has(captureId) };
+  } finally {
+    await showExtensionOverlay(tabId);
+    fullPageCaptureCancelled.delete(captureId);
+    fullPageCaptureActive = null;
+  }
+}
+
+  if (type === 'ldp:captureFullPage') {
+    const tab = sender && sender.tab;
+    if (!tab || !Number.isInteger(tab.id)) { sendResponse({ ok: false, reason: 'no-tab' }); return false; }
+    const captureId = String(message.captureId || 'cap-' + Date.now().toString(36));
+    const tabWindowId = Number.isInteger(tab.windowId) ? tab.windowId : null;
+    (async () => {
+  
+      try {
+        const result = await runFullPageCapture(tab.id, tabWindowId, message.plan || [], captureId);
+        sendResponse(Object.assign({ captureId }, result));
+      } catch (e) {
+        sendResponse({ ok: false, reason: 'exception', detail: String((e && e.message) || e) });
+      }
+    })();
+    return true;
+  }
+
+  if (type === 'captureStop' || type === 'ldp:captureStop') {
+    const captureId = String(message.captureId || '');
+    if (captureId) fullPageCaptureCancelled.add(captureId);
+    else if (fullPageCaptureActive) fullPageCaptureCancelled.add(fullPageCaptureActive.captureId);
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (type === 'ldp:captureVisibleTab') {
+    if (!chrome.tabs || typeof chrome.tabs.captureVisibleTab !== 'function') {
+      sendResponse({ ok: false, reason: 'unsupported', detail: '当前浏览器没有 captureVisibleTab' });
+      return false;
+    }
+    const tab = sender && sender.tab;
+    const windowId = tab && Number.isInteger(tab.windowId) ? tab.windowId : null;
+    const shoot = attempt => {
+      // captureVisibleTab is limited to two calls per second per extension.
+      const wait = Math.max(0, 560 - (Date.now() - lastCaptureAt));
+      if (wait > 0) { setTimeout(() => shoot(attempt), wait); return; }
+      lastCaptureAt = Date.now();
+      try {
+        chrome.tabs.captureVisibleTab(windowId, { format: 'png' }, dataUrl => {
+          const err = chrome.runtime.lastError;
+          if (!err && dataUrl) { sendResponse({ ok: true, dataUrl }); return; }
+          const detail = String((err && err.message) || '截图返回空数据');
+          // A single transient failure (window not focused yet, compositor not
+          // ready) should not abort the whole long screenshot.
+          if (attempt < 2) { setTimeout(() => shoot(attempt + 1), 420 + attempt * 500); return; }
+          sendResponse({ ok: false, reason: 'capture-failed', detail });
+        });
+      } catch (e) {
+        const detail = String((e && e.message) || e);
+        if (attempt < 2) { setTimeout(() => shoot(attempt + 1), 420); return; }
+        sendResponse({ ok: false, reason: 'capture-failed', detail });
+      }
+    };
+    shoot(0);
+    return true;
+  }
+
+  if (type === 'ldp:inject-tools-panel') {
+    const tabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : -1;
+    if (tabId < 0) { sendResponse({ ok: false, reason: 'no-tab' }); return false; }
+    chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      files: ['tools-panel.js']
+    }, () => {
+      const err = chrome.runtime.lastError;
+      sendResponse(err ? { ok: false, reason: 'inject-failed', detail: err.message } : { ok: true });
+    });
+    return true;
+  }
+
+  if (type === 'ldp:inject-summary-library') {
+    const tabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : -1;
+    if (tabId < 0) { sendResponse({ ok: false, reason: 'no-tab' }); return false; }
+    chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      files: ['summary-library.js']
+    }, () => {
+      const err = chrome.runtime.lastError;
+      sendResponse(err ? { ok: false, reason: 'inject-failed', detail: err.message } : { ok: true });
+    });
+    return true;
+  }
+
+  if (type === 'ldp:inject-download-center') {
+    const tabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : -1;
+    if (tabId < 0) { sendResponse({ ok: false, reason: 'no-tab' }); return false; }
+    chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      files: ['download-center.js']
+    }, () => {
+      const err = chrome.runtime.lastError;
+      sendResponse(err ? { ok: false, reason: 'inject-failed', detail: err.message } : { ok: true });
+    });
+    return true;
+  }
+
+  if (type === 'ldp:installSiteHook') {
+    // Some pages are not in the static content_scripts list (or the hook was
+    // injected after navigation).  Inject it on demand into the sender frame's
+    // tab so the download dialog always has a resolver available.
+    const siteTabId = sender && sender.tab && Number.isInteger(sender.tab.id)
+      ? sender.tab.id
+      : (Number.isInteger(message.tabId) ? message.tabId : -1);
+    if (siteTabId < 0) { sendResponse({ ok: false, reason: 'no-tab' }); return false; }
+    const siteFrameId = sender && Number.isInteger(sender.frameId) ? sender.frameId : 0;
+    chrome.scripting.executeScript({
+      target: { tabId: siteTabId, frameIds: [siteFrameId] },
+      files: ['site_hook.js'],
+      world: 'MAIN'
+    }, () => {
+      const err = chrome.runtime.lastError;
+      sendResponse(err ? { ok: false, reason: 'inject-failed', detail: err.message } : { ok: true });
     });
     return true;
   }
@@ -2145,18 +4137,179 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (type === 'downloadProgress' && message.target === 'ldp-background') {
     // Progress relayed from the offscreen document to the page that asked.
-    try {
-      if (lastDownloadTabId >= 0) {
-        chrome.tabs.sendMessage(lastDownloadTabId, {
-          type: 'ldp:downloadProgress',
-          jobId: message.jobId,
-          percent: message.percent,
-          received: message.received,
-          total: message.total
-        }, () => { try { void chrome.runtime.lastError; } catch (e) { /* ignore */ } });
-      }
-    } catch (e) { /* ignore */ }
+    const jobId = String(message.jobId || '');
+    const job = jobId ? downloadJobs.get(jobId) : null;
+    const tabId = job ? job.tabId : -1;
+    downloadEvent(tabId, {
+      event: 'progress',
+      jobId,
+      percent: Number(message.percent) || 0,
+      label: String(message.label || ''),
+      received: Number(message.received) || 0,
+      total: Number(message.total) || 0
+    });
     sendResponse({ ok: true });
+    return false;
+  }
+
+  if (type === 'ldp:downloadJob') {
+    const job = message.job && typeof message.job === 'object' ? message.job : null;
+    if (!job) { sendResponse({ ok: false, reason: 'no-job' }); return false; }
+    const tabId = sender && sender.tab && Number.isInteger(sender.tab.id)
+      ? sender.tab.id
+      : (Number.isInteger(message.tabId) ? message.tabId : -1);
+    const jobId = 'job-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+    const pageUrl = String(message.pageUrl || (sender && sender.tab && sender.tab.url) || '');
+    const meta = Object.assign({ pageUrl: pageUrl }, message.meta && typeof message.meta === 'object' ? message.meta : {});
+    // Answer immediately: a full video can take minutes, and the page keeps
+    // receiving progress events while the worker continues in the background.
+    sendResponse({ ok: true, jobId });
+    startDownloadJob(jobId, tabId, job, pageUrl, meta);
+    return false;
+  }
+
+  if (type === 'ldp:notionExport') {
+    const token = String(message.token || '').trim();
+    const databaseId = String(message.databaseId || '').trim();
+    const record = message.record || {};
+    if (!token || !databaseId) { sendResponse({ ok: false, reason: 'missing-config' }); return false; }
+    (async () => {
+      const headers = { Authorization: 'Bearer ' + token, 'Notion-Version': '2022-06-28', 'content-type': 'application/json' };
+      const database = await fetch('https://api.notion.com/v1/databases/' + encodeURIComponent(databaseId), { headers }).then(r => r.json());
+      const properties = database && database.properties ? database.properties : {};
+      const titleKey = Object.keys(properties).find(key => properties[key] && properties[key].type === 'title') || 'Name';
+      const paragraphs = String(record.answer || '').split(/\n{2,}/).map(text => text.trim()).filter(Boolean).slice(0, 90);
+      const children = paragraphs.map(text => ({
+        object: 'block', type: 'paragraph', paragraph: { rich_text: [{ type: 'text', text: { content: text.slice(0, 1800) } }] }
+      }));
+      const body = {
+        parent: { database_id: databaseId },
+        properties: { [titleKey]: { title: [{ type: 'text', text: { content: String(record.title || '总结').slice(0, 120) } }] } },
+        children
+      };
+      const response = await fetch('https://api.notion.com/v1/pages', { method: 'POST', headers, body: JSON.stringify(body) });
+      if (!response.ok) {
+        const detail = await response.text().catch(() => '');
+        sendResponse({ ok: false, reason: 'notion-' + response.status, detail: detail.slice(0, 300) });
+        return;
+      }
+      sendResponse({ ok: true });
+    })().catch(error => sendResponse({ ok: false, detail: String(error && error.message || error) }));
+    return true;
+  }
+
+  if (type === 'ldp:readwiseExport') {
+    const token = String(message.token || '').trim();
+    const record = message.record || {};
+    if (!token) { sendResponse({ ok: false, reason: 'missing-token' }); return false; }
+    fetch('https://readwise.io/api/v2/save/', {
+      method: 'POST',
+      headers: { Authorization: 'Token ' + token, 'content-type': 'application/json' },
+      body: JSON.stringify({ url: record.url || '', title: record.title || 'LinkDrag 总结', summary: String(record.answer || '').slice(0, 20000) })
+    }).then(async response => {
+      if (response.ok) { sendResponse({ ok: true }); return; }
+      const detail = await response.text().catch(() => '');
+      sendResponse({ ok: false, reason: 'readwise-' + response.status, detail: detail.slice(0, 300) });
+    }).catch(error => sendResponse({ ok: false, detail: String(error && error.message || error) }));
+    return true;
+  }
+
+  if (type === 'ldp:exportWebhook') {
+    const url = String(message.url || '');
+    if (!/^https?:\/\//i.test(url)) { sendResponse({ ok: false, reason: 'invalid-url' }); return false; }
+    fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(message.payload || {})
+    }).then(response => sendResponse({ ok: response.ok, status: response.status }))
+      .catch(error => sendResponse({ ok: false, reason: String(error && error.message || error) }));
+    return true;
+  }
+
+  if (type === 'ldp:downloadReveal') {
+    const action = String(message.action || 'file');
+    if (action === 'folder') {
+      try { chrome.downloads.showDefaultFolder(); sendResponse({ ok: true }); }
+      catch (e) { sendResponse({ ok: false, reason: 'show-failed' }); }
+      return false;
+    }
+    const folderKind = String(message.folderKind || '').trim();
+    const name = String(message.name || '').trim();
+    const folderName = String(message.folderName || '').trim();
+    const openDefaultFolder = () => {
+      const knownDownloads = folderKind === 'downloads' || /^(downloads|下载|下载文件夹)$/i.test(folderName);
+      if (!knownDownloads) return false;
+      try { chrome.downloads.showDefaultFolder(); sendResponse({ ok: true, folder: true }); return true; }
+      catch (e) { return false; }
+    };
+    if (!name) {
+      if (!openDefaultFolder()) sendResponse({ ok: false, reason: 'not-found' });
+      return false;
+    }
+    chrome.downloads.search({ limit: 100, orderBy: ['-startTime'] }, items => {
+      const found = (items || []).find(item => {
+        const filename = String(item.filename || '').replace(/\\/g, '/');
+        const base = filename.split('/').pop();
+        return base === name || filename.endsWith(name) || filename.endsWith(name.replace(/[\\/]/g, '/'));
+      });
+      if (!found) {
+        if (!openDefaultFolder()) sendResponse({ ok: false, reason: 'not-found' });
+        return;
+      }
+      try { chrome.downloads.show(found.id); sendResponse({ ok: true }); }
+      catch (e) { sendResponse({ ok: false, reason: 'show-failed' }); }
+    });
+    return true;
+  }
+
+  if (type === 'ldp:downloadCancel') {
+    const jobId = String(message.jobId || '');
+    const job = downloadJobs.get(jobId);
+    if (job) job.cancelled = true;
+    offscreenRequest({ type: 'downloadCancel', jobId }, 8000).then(response => {
+      sendResponse(response || { ok: false });
+    }, () => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (type === 'ldp:downloadPause' || type === 'ldp:downloadResume') {
+    const jobId = String(message.jobId || '');
+    if (!jobId) { sendResponse({ ok: false, reason: 'no-job' }); return false; }
+    const command = type === 'ldp:downloadPause' ? 'downloadPause' : 'downloadResume';
+    const job = downloadJobs.get(jobId);
+    if (job) job.paused = command === 'downloadPause';
+    offscreenRequest({ type: command, jobId }, 8000).then(response => sendResponse(response || { ok: false }), () => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (type === 'ldp:downloadProbe') {
+    const url = String(message.url || '');
+    if (!/^https?:\/\//i.test(url)) { sendResponse({ ok: false, reason: 'invalid-url' }); return false; }
+    (async () => {
+      const ready = await ensureOffscreen();
+      if (!ready) { sendResponse({ ok: false, reason: 'offscreen-unavailable' }); return; }
+      const response = await offscreenRequest({ type: 'downloadProbe', url }, 30000);
+      sendResponse(response || { ok: false, reason: 'no-response' });
+    })();
+    return true;
+  }
+
+  if (type === 'ldp:hlsVariants') {
+    const url = String(message.url || '');
+    if (!/^https?:\/\//i.test(url)) { sendResponse({ ok: false, reason: 'invalid-url' }); return false; }
+    (async () => {
+      const ready = await ensureOffscreen();
+      if (!ready) { sendResponse({ ok: false, reason: 'offscreen-unavailable' }); return; }
+      const response = await offscreenRequest({ type: 'hlsVariants', url, referer: String(message.referer || '') }, 30000);
+      sendResponse(response || { ok: false, reason: 'no-response' });
+    })();
+    return true;
+  }
+
+  if (type === 'ldp:enableSniffing') {
+    // Attach the content-type header sniffing listener for this tab only.
+    const tabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : -1;
+    sendResponse({ ok: enableHeaderSniffing(tabId) });
     return false;
   }
 
@@ -2170,119 +4323,48 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
-  if (type === 'ldp:proxyDownload') {
-    // Preferred download path: read the file in the offscreen document (no CORS,
-    // cookies included, real progress), then save through the downloads API.
+  if (type === 'ldp:downloadMedia') {
     const url = String(message.url || '');
     if (!/^https?:\/\//i.test(url)) { sendResponse({ ok: false, reason: 'invalid-url' }); return false; }
-    const filename = String(message.filename || 'media-download').replace(/[\\/:*?"<>|]+/g, '_').slice(0, 140);
+    const filename = String(message.filename || 'media-download').replace(/[\\/:*?"<>|]+/g, '_').slice(0, 120);
     const tabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : -1;
-    lastDownloadTabId = tabId;
-    const jobId = 'dl-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+    const pageTarget = String(message.pageUrl || (sender && sender.tab && sender.tab.url) || message.referer || '');
     (async () => {
-      const ready = await ensureOffscreen();
-      if (!ready) { sendResponse({ ok: false, reason: 'offscreen-unavailable', detail: '无法建立后台下载通道' }); return; }
-      let result = null;
-      for (let attempt = 0; attempt < 3; attempt += 1) {
-        result = await new Promise(resolve => {
-          try {
-            chrome.runtime.sendMessage({
-              target: 'ldp-offscreen',
-              type: 'download',
-              request: { url, jobId, referer: message.referer || '' }
-            }, response => {
-              try { void chrome.runtime.lastError; } catch (e) { /* ignore */ }
-              resolve(response || null);
-            });
-          } catch (e) { resolve({ ok: false, reason: 'exception', detail: String(e && e.message || e) }); }
-        });
-        if (result && result.ok) break;
-        if (result && result.reason === 'network') break;   // real network error, do not retry
-        await new Promise(resolve => setTimeout(resolve, 400));
-      }
-      result = result || { ok: false, reason: 'no-response', detail: '后台下载通道没有响应' };
-      if (!result || !result.ok || !result.objectUrl) {
-        sendResponse(result || { ok: false, reason: 'failed' });
-        return;
-      }
-      try {
-        chrome.downloads.download({ url: result.objectUrl, filename, saveAs: false }, id => {
-          const error = chrome.runtime.lastError;
-          // The blob URL stays alive inside the offscreen document; it is
-          // revoked there on a timer so the download can finish reading it.
-          try {
-            chrome.runtime.sendMessage({ target: 'ldp-offscreen', type: 'revoke', url: result.objectUrl }, () => { try { void chrome.runtime.lastError; } catch (e) { /* ignore */ } });
-          } catch (e) { /* ignore */ }
-          if (id) sendResponse({ ok: true, id, size: result.size, mode: 'proxy', jobId, tabId });
-          else sendResponse({ ok: false, reason: 'download-failed', detail: error && error.message ? String(error.message).slice(0, 160) : '' });
-        });
-      } catch (e) {
-        sendResponse({ ok: false, reason: 'download-failed', detail: String(e && e.message || e) });
+      // Downloads initiated by the API are "other" requests.  Static DNR rules
+      // cover the known platform CDNs, and the dynamic per-tab rule adds the
+      // current page's Referer for arbitrary sites the same way.
+      if (tabId >= 0) { try { await ensureTabRefererRule(tabId, pageTarget, [url]); } catch (e) { /* ignore */ } }
+      const error = await new Promise(resolve => {
+        try {
+          rememberDownloadName(url, filename);
+          chrome.downloads.download({
+            url,
+            filename,
+            saveAs: false
+          }, id => {
+            const err = chrome.runtime.lastError;
+            if (id) { sendResponse({ ok: true, id }); resolve(null); return; }
+            resolve(err || new Error('download-failed'));
+          });
+        } catch (e) { resolve(e || new Error('download-failed')); }
+      });
+      if (error) {
+        sendResponse({ ok: false, reason: 'download-failed', detail: error && error.message ? String(error.message).slice(0, 160) : '' });
       }
     })();
     return true;
   }
 
-  if (type === 'ldp:dashManifest') {
-    resolveDashManifest(String(message.url || '')).then(sendResponse,
-      err => sendResponse({ ok: false, reason: 'network', detail: String(err && err.message || err || '') }));
-    return true;
-  }
-
-  if (type === 'ldp:hlsPlaylist') {
-    const url = String(message.url || '');
-    resolveHlsSegments(url).then(sendResponse, err => sendResponse({ ok: false, reason: 'network', detail: String(err && err.message || err || '') }));
-    return true;
-  }
-
-  if (type === 'ldp:hlsSegment') {
-    // CORS fallback: the service worker can read segments the page cannot.
-    const url = String(message.url || '');
-    if (!/^https?:\/\//i.test(url)) { sendResponse({ ok: false, reason: 'invalid-url' }); return false; }
-    fetch(url, { credentials: 'include', redirect: 'follow' })
-      .then(async res => {
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        const buffer = await res.arrayBuffer();
-        const bytes = new Uint8Array(buffer);
-        let binary = '';
-        const CHUNK = 0x8000;
-        for (let i = 0; i < bytes.length; i += CHUNK) {
-          binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
-        }
-        sendResponse({ ok: true, base64: btoa(binary), size: bytes.length });
-      })
-      .catch(err => sendResponse({ ok: false, reason: 'network', detail: String(err && err.message || err || '') }));
-    return true;
-  }
-
-  if (type === 'ldp:downloadMedia') {
-    const url = String(message.url || '');
-    if (!/^https?:\/\//i.test(url)) { sendResponse({ ok: false, reason: 'invalid-url' }); return false; }
-    const filename = String(message.filename || 'media-download').replace(/[\\/:*?"<>|]+/g, '_').slice(0, 120);
-    try {
-      // Downloads initiated by the API are "other" requests.  The media DNR
-      // rules add the first-party Referer for Douyin/Bilibili CDNs, which is
-      // required or the CDN answers 403.  DownloadOptions.headers cannot be
-      // used for Referer: Chromium rejects it as an unsafe request header.
-      chrome.downloads.download({
-        url,
-        filename,
-        saveAs: false
-      }, id => {
-        const error = chrome.runtime.lastError;
-        if (id) { sendResponse({ ok: true, id }); return; }
-        sendResponse({ ok: false, reason: 'download-failed', detail: error && error.message ? String(error.message).slice(0, 160) : '' });
-      });
-    } catch (e) {
-      sendResponse({ ok: false, reason: 'download-failed', detail: e && e.message ? e.message : '' });
-    }
-    return true;
-  }
-
   if (type === 'ldp:mediaBytes') {
     const source = String(message.url || '');
-    const promise = /\.m3u8(?:$|\?)/i.test(source) ? fetchHlsDataUrl(source) : fetchMediaBytes(source, message.timeoutMs, message.referer);
-    promise.then(sendResponse, () => sendResponse({ ok: false, reason: 'network', detail: '媒体读取失败' }));
+    const tabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : -1;
+    const pageTarget = String(message.pageUrl || (sender && sender.tab && sender.tab.url) || message.referer || '');
+    (async () => {
+      if (tabId >= 0) { try { await ensureTabRefererRule(tabId, pageTarget, [source]); } catch (e) { /* ignore */ } }
+      return /\.m3u8(?:$|\?)/i.test(source)
+        ? fetchHlsDataUrl(source)
+        : fetchMediaBytes(source, message.timeoutMs, message.referer);
+    })().then(sendResponse, () => sendResponse({ ok: false, reason: 'network', detail: '媒体读取失败' }));
     return true;
   }
 
@@ -2424,11 +4506,13 @@ chrome.commands.onCommand.addListener(async command => {
 /* ------------------------------------------------------------------------- */
 
 chrome.runtime.onInstalled.addListener(() => {
+  applyActionIcon();
   scheduleMenuRebuild();
   scheduleUpdateCheck('installed');
 });
 
 chrome.runtime.onStartup.addListener(() => {
+  applyActionIcon();
   scheduleMenuRebuild();
   // The user asked for one check each time the browser starts.  GitHub API
   // throttling is avoided by the persisted lastCheck guard for worker restarts.
@@ -2470,15 +4554,35 @@ chrome.storage.onChanged.addListener((changes, area) => {
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === 'loading') {
     try { chrome.action.setBadgeText({ tabId, text: '' }); } catch (e) { /* ignore */ }
+    // A real navigation starts a fresh document: drop the previous page's
+    // sniffed URLs and its dynamic Referer rule so stale media never leaks
+    // into the new page's download dialog.
+    clearCapturedMedia(tabId);
+    disableHeaderSniffing(tabId);
+    try { removeTabRefererRule(tabId); } catch (e) { /* ignore */ }
+  } else if (changeInfo.url) {
+    clearCapturedMedia(tabId);
+    disableHeaderSniffing(tabId);
+    try { removeTabRefererRule(tabId); } catch (e) { /* ignore */ }
+  }
+  if (changeInfo.status === 'complete') {
+    // A history "re-download" whose direct URLs expired opens the original
+    // page in a new tab; nudge its content script once it has finished loading.
+    try { maybeDeliverPendingHistoryRedownload(tabId); } catch (e) { /* ignore */ }
   }
 });
 
 chrome.tabs.onRemoved.addListener(tabId => {
   try { chrome.action.setBadgeText({ tabId, text: '' }); } catch (e) { /* ignore */ }
+  clearCapturedMedia(tabId);
+  disableHeaderSniffing(tabId);
+  try { removeTabRefererRule(tabId); } catch (e) { /* ignore */ }
 });
 
 // Create menus on worker startup as well.  onInstalled/onStartup do not fire
 // when the service worker is woken by a message after the browser restarted.
+applyActionIcon();
+pruneDownloadMarkers();
 scheduleMenuRebuild();
 // Worker wake-up fallback: no network call if the six-hour guard is fresh.
 scheduleUpdateCheck('worker');
