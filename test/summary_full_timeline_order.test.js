@@ -84,16 +84,19 @@ test('single-part ASR results carry their real span back from the background', (
   assert.match(formatSource, /if \(!duration && cues\.length\) \{/);
 });
 
-test('video and audio summaries output the overview paragraph before the timestamped sections', () => {
+test('video and audio summaries output the overview paragraph before the auto chapters', () => {
   assert.match(CONTENT, /const SUMMARY_OVERVIEW_PROMPT = `/);
   const start = CONTENT.indexOf('const SUMMARY_OVERVIEW_PROMPT =');
   const block = CONTENT.slice(start, CONTENT.indexOf('`;', start));
   const overviewPos = block.indexOf('总体概括（放在最前面）');
-  const detailPos = block.indexOf('分段细则（紧接在总体概括之后）');
-  assert.ok(overviewPos > 0 && detailPos > overviewPos, 'overview must come before the detailed sections');
+  const detailPos = block.indexOf('自动分段概括（紧接在总体概括之后）');
+  assert.ok(overviewPos > 0 && detailPos > overviewPos, 'overview must come before the auto chapters');
   assert.match(block, /约 200 字/);
+  assert.match(block, /不超过 200 字/);
   assert.match(block, /不要加标题、不要用列表、不要写时间戳/);
-  assert.match(block, /完整保留每个时间段的细则/);
+  assert.match(block, /根据视频内容自动划分成若干段落/);
+  assert.match(block, /1–3 句简短的话概括这一段大概讲了什么/);
+  assert.match(block, /不要逐句复述原文/);
   assert.match(block, /覆盖视频从开头到结尾的完整时长/);
   // ASR summary, subtitle summary and the non-streaming fallback all append it.
   assert.equal((CONTENT.match(/\+ SUMMARY_OVERVIEW_PROMPT/g) || []).length, 4);
@@ -104,10 +107,11 @@ test('video and audio summaries output the overview paragraph before the timesta
   assert.match(CONTENT, /const MEDIA_VIDEO_PROMPT = `[^`]*\$\{SUMMARY_OVERVIEW_PROMPT\}/);
   // Background default template + time rule match.
   assert.match(background, /1\. 总体概括（放在最前面）/);
-  assert.match(background, /2\. 分段细则（紧接在总体概括之后）/);
+  assert.match(background, /2\. 自动分段概括（紧接在总体概括之后）/);
   assert.match(background, /覆盖视频从开头到结尾的完整时长/);
   assert.match(background, /每个要点（列表项）的开头用 \[mm:ss\] 标注对应时间/);
   assert.match(background, /不要写进开头的总体概括段/);
+  assert.match(background, /每个段落标题下用 1–3 句概括这一段大概讲了什么/);
 });
 
 test('summaries prefer direct audio extraction before recording the player', () => {

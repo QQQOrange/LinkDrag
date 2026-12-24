@@ -312,6 +312,95 @@
     return spans;
   }
 
+  /**
+   * Douyin-style summary layout: the prose before the first heading becomes an
+   * "overview" card (the <=200-character "what is this video about" paragraph)
+   * and every heading plus the blocks below it until the next heading becomes
+   * a chapter card whose header carries the clickable timestamp chip.
+   *
+   * Only video/audio summary answer nodes are restructured; article summaries
+   * and plain markdown renders keep their flat DOM.  While a stream is still
+   * running the panel stays flat too: the incremental streaming renderer owns
+   * the direct children of the answer node, and the final render calls this
+   * once when the answer is complete.
+   */
+  function structureSummaryCards(out) {
+    if (!out || !out.childNodes || typeof document === 'undefined') return 0;
+    const hostClass = String(out.className || '');
+    if (!/(^|\s)(video-summary-answer|media-summary-answer)(\s|$)/.test(hostClass)) return 0;
+    try {
+      if (out.classList && typeof out.classList.contains === 'function' && out.classList.contains('streaming')) return 0;
+    } catch (e) { /* ignore */ }
+    const hasClass = (node, name) => new RegExp('(^|\\s)' + name + '(\\s|$)').test(String((node && node.className) || ''));
+    const tagOf = node => String((node && node.tagName) || '').toUpperCase();
+    const isHeading = node => /^H[1-6]$/.test(tagOf(node));
+    const isDots = node => hasClass(node, 'ldp-stream-dots');
+    const isCard = node => hasClass(node, 'summary-overview') || hasClass(node, 'summary-segment');
+    // Flatten a previous pass so calling this twice is idempotent and any
+    // block appended after a card still lands in reading order.
+    for (const card of Array.from(out.childNodes)) {
+      if (card.nodeType !== 1 || !isCard(card) || !card.parentNode) continue;
+      const parent = card.parentNode;
+      for (const child of Array.from(card.childNodes)) {
+        if (child.nodeType !== 1) continue;
+        if (hasClass(child, 'summary-overview-head')) continue;
+        parent.insertBefore(child, card);
+      }
+      parent.removeChild(card);
+    }
+    const blocks = Array.from(out.childNodes).filter(node => node.nodeType === 1 && !isDots(node));
+    // H1/H2 are chapter boundaries; H3–H6 stay inside the chapter they belong
+    // to as sub-headings (only when no H1/H2 exists do they start chapters).
+    const hasChapterHeading = blocks.some(node => /^H[12]$/.test(tagOf(node)));
+    const startsChapter = node => hasChapterHeading ? /^H[12]$/.test(tagOf(node)) : isHeading(node);
+    const headings = blocks.filter(startsChapter);
+    // Flat prose (no chapters) or headings-only skeletons stay untouched.
+    if (!headings.length || headings.length === blocks.length) return 0;
+    const makeCard = (className, label, hint) => {
+      const card = document.createElement('section');
+      card.className = className;
+      if (label) {
+        const head = document.createElement('div');
+        head.className = 'summary-overview-head';
+        const badge = document.createElement('span');
+        badge.className = 'summary-overview-tag';
+        badge.textContent = label;
+        head.appendChild(badge);
+        if (hint) {
+          const tip = document.createElement('span');
+          tip.className = 'summary-overview-hint';
+          tip.textContent = hint;
+          head.appendChild(tip);
+        }
+        card.appendChild(head);
+      }
+      return card;
+    };
+    let made = 0;
+    let overview = null;
+    let chapter = null;
+    for (const node of blocks) {
+      if (startsChapter(node)) {
+        chapter = makeCard('summary-segment');
+        out.insertBefore(chapter, node);
+        chapter.appendChild(node);
+        made += 1;
+        continue;
+      }
+      if (!chapter) {
+        if (!overview) {
+          overview = makeCard('summary-overview', 'AI 总结', '全片概览');
+          out.insertBefore(overview, node);
+          made += 1;
+        }
+        overview.appendChild(node);
+      } else {
+        chapter.appendChild(node);
+      }
+    }
+    return made;
+  }
+
   function decorateSummaryTimestamps(item, out) {
     if (!out || !out.querySelectorAll) return;
     const cues = summaryCuesOf(item);
@@ -573,6 +662,8 @@
       if (entry.node.querySelector('.md-time')) continue;
       entry.node.insertBefore(makeSummaryTimeButton(item, entry.value, entry.estimated), entry.node.firstChild);
     }
+    // 3) Group the timestamped answer into the overview + chapter cards.
+    structureSummaryCards(out);
   }
 
 
@@ -580,6 +671,6 @@
   window.__LPS_SF__ = {
     summaryTimeText, summaryCuesOf, timestampedTranscript, summaryCuesFromChunks,
     summaryCueStartForHeading, summarySnapInlineTime, makeSummaryTimeButton,
-    seekSummaryVideo, ensureTextSummaryHeadings, decorateSummaryTimestamps
+    seekSummaryVideo, ensureTextSummaryHeadings, decorateSummaryTimestamps, structureSummaryCards
   };
 })();

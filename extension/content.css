@@ -558,6 +558,61 @@ iframe{display:block;border:0;transform-origin:0 0;background:var(--bg);color-sc
 }
 .summary-scroll .markdown .toc-sticky:not([data-toc-badge])::after{display:none}
 .summary-scroll .markdown .toc-passed{opacity:.9}
+/* ── AI 总结「概览 + 自动分段」卡片（抖音网页版式呈现） ─────────────────────
+   开头是一张强调色的全片概览卡（≤200 字），后面每个自动分段是一张章节卡：
+   标题行带可点击的时间戳，下面 1–3 句概括这一段讲了什么。 */
+.summary-window .markdown .summary-overview,
+.summary-window .markdown .summary-segment{
+  position:relative;margin:0 0 12px;border-radius:14px;
+  border:1px solid color-mix(in srgb,var(--border) 58%,transparent);
+  background:color-mix(in srgb,var(--surface) 84%,transparent);
+  box-shadow:0 10px 24px -22px rgba(20,32,60,.45);
+}
+.summary-window .markdown>.summary-overview:first-child{margin-top:var(--md-card-pt,15px)}
+.summary-window .markdown>.summary-segment:last-child,
+.summary-window .markdown>.summary-overview:last-child{margin-bottom:2px}
+.summary-window .markdown .summary-overview{
+  padding:13px 16px 14px;border-color:color-mix(in srgb,var(--accent) 34%,var(--border));
+  background:linear-gradient(155deg,color-mix(in srgb,var(--accent) 12%,var(--surface)) 0%,color-mix(in srgb,var(--accent) 4%,var(--surface)) 46%,color-mix(in srgb,var(--surface) 82%,var(--bg)) 100%);
+}
+.summary-window .markdown .summary-overview-head{display:flex;align-items:center;gap:8px;margin:0 0 8px}
+.summary-window .markdown .summary-overview-tag{
+  display:inline-flex;align-items:center;gap:5px;padding:2px 10px;border-radius:999px;
+  background:linear-gradient(135deg,var(--accent),color-mix(in srgb,var(--accent) 58%,#7c5ce7));
+  color:#fff;font-size:11px;font-weight:700;line-height:1.7;letter-spacing:.02em;
+  box-shadow:0 6px 14px -10px color-mix(in srgb,var(--accent) 80%,transparent);
+}
+.summary-window .markdown .summary-overview-tag::before{content:"";width:5px;height:5px;border-radius:50%;background:rgba(255,255,255,.92);box-shadow:0 0 0 2px rgba(255,255,255,.22)}
+.summary-window .markdown .summary-overview-hint{color:var(--muted);font-size:11px;font-weight:500}
+.summary-window .markdown .summary-overview>p{margin:.35em 0;font-size:1.03em;font-weight:550;line-height:1.8;color:var(--text)}
+.summary-window .markdown .summary-overview>.summary-overview-head+p{margin-top:0}
+.summary-window .markdown .summary-overview>ul,
+.summary-window .markdown .summary-overview>ol{margin:.4em 0;padding-left:1.45em}
+.summary-window .markdown .summary-overview>:last-child{margin-bottom:0}
+
+.summary-window .markdown .summary-segment{
+  --seg-px:16px;--seg-pt:12px;
+  padding:var(--seg-pt) var(--seg-px) 13px calc(var(--seg-px) + 2px);
+  background:linear-gradient(170deg,color-mix(in srgb,var(--surface) 88%,var(--bg)),color-mix(in srgb,var(--bg) 66%,var(--surface)));
+}
+.summary-window .markdown .summary-segment::before{
+  content:"";position:absolute;left:0;top:14px;bottom:14px;width:3px;border-radius:0 3px 3px 0;
+  background:linear-gradient(180deg,var(--accent),color-mix(in srgb,var(--accent) 25%,transparent));opacity:.62;
+}
+.summary-window .markdown .summary-segment>h1,
+.summary-window .markdown .summary-segment>h2,
+.summary-window .markdown .summary-segment>h3,
+.summary-window .markdown .summary-segment>h4{margin:0 0 4px;font-size:1.12em;font-weight:700;line-height:1.45;color:var(--text)}
+.summary-window .markdown .summary-segment>p{margin:.4em 0;line-height:1.78;color:color-mix(in srgb,var(--text) 90%,var(--muted))}
+.summary-window .markdown .summary-segment>ul,
+.summary-window .markdown .summary-segment>ol{margin:.4em 0;padding-left:1.45em}
+.summary-window .markdown .summary-segment>p:first-of-type{margin-top:0}
+.summary-window .markdown .summary-segment>:last-child{margin-bottom:0}
+/* 当前章节吸顶条在卡片内贴齐卡片边缘，不越出圆角。 */
+.summary-scroll .markdown .summary-segment .toc-sticky{
+  margin:calc(-1 * var(--seg-pt,12px)) calc(-1 * var(--seg-px,16px)) 8px;
+  padding:8px 12px 8px 33px;border-radius:13px 13px 8px 8px;top:0;
+}
 /* 总结内容区必须保有可用高度：追问框和操作栏都在 scroll 之外，
    没有这条下限时它们会把正文挤到几十像素，目录点击就无处可滚。 */
 .window.summary-window{--toc-accent:#2f6fed}

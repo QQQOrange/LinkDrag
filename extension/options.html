@@ -71,8 +71,8 @@
           <label class="ai-field wide-field"><span>媒体总结 API Key <small>硅基流动 · 单独配置与测试</small></span><div class="ai-key-row"><input type="password" id="mediaApiKey" placeholder="填写硅基流动 API Key" autocomplete="new-password"><button type="button" id="testMediaKey" class="mini-button">测试 Key</button><button type="button" id="clearMediaKey" class="mini-button">清除</button></div></label>
           <label class="ai-field wide-field"><span>媒体总结模型 <small>音频转写模型</small></span><input type="text" id="mediaModel" list="mediaModelOptions" placeholder="FunAudioLLM/SenseVoiceSmall" autocomplete="off"><datalist id="mediaModelOptions"><option value="FunAudioLLM/SenseVoiceSmall"></option><option value="TeleAI/TeleSpeechASR"></option></datalist></label>
           <label class="ai-field wide-field"><span>音频转写接口 <small>硅基流动 ASR 上传地址</small></span><input type="url" id="mediaEndpoint" placeholder="https://api.siliconflow.cn/v1/audio/transcriptions" autocomplete="off"></label>
-          <label class="ai-field wide-field"><span>音频总结提示词 <small>留空使用默认模板</small></span><input type="text" id="mediaAudioPrompt" placeholder="约 200 字总体概括 + 带时间戳的分段细则" autocomplete="off"></label>
-          <label class="ai-field wide-field"><span>视频总结提示词 <small>留空使用默认模板</small></span><input type="text" id="mediaVideoPrompt" placeholder="约 200 字总体概括 + 带时间戳的分段细则" autocomplete="off"></label>
+          <label class="ai-field wide-field"><span>音频总结提示词 <small>留空使用默认模板</small></span><input type="text" id="mediaAudioPrompt" placeholder="不超过 200 字总体概括 + 按内容自动分段并概括每段" autocomplete="off"></label>
+          <label class="ai-field wide-field"><span>视频总结提示词 <small>留空使用默认模板</small></span><input type="text" id="mediaVideoPrompt" placeholder="不超过 200 字总体概括 + 按内容自动分段并概括每段" autocomplete="off"></label>
         </div>
         <div class="save-row">
           <button type="button" class="primary" id="saveAI">保存 AI 设置</button>

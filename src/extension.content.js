@@ -7586,7 +7586,9 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
         appendHtml(renderSummaryMarkdown(chunk));
       }
       for (const node of tailNodes) {
-        if (node && node.parentNode === target) target.removeChild(node);
+        // The tail may already have been grouped into an overview/chapter card
+        // on a rebuilt panel; detach it from wherever it currently lives.
+        if (node && node.parentNode) node.parentNode.removeChild(node);
       }
       tailNodes = value.length > stableEnd ? appendHtml(renderSummaryMarkdown(value.slice(stableEnd))) : [];
       return true;
@@ -13875,13 +13877,15 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
    *  当前页没有媒体时自动降级到网页文本总结。
    * ================================================================================== */
   // Shared output contract for every video/audio summary (ASR transcript,
-  // subtitles and the non-streaming fallback): a ~200-character overall
-  // overview paragraph comes first, then the existing timestamped sections.
+  // subtitles and the non-streaming fallback), styled like Douyin's AI
+  // summary: a <=200-character overview of the whole video comes first, then
+  // the video is auto-split into chapters and every chapter gets a short
+  // summary of what that part is about (timestamped ## headings).
   const SUMMARY_OVERVIEW_PROMPT = `
 
 【输出顺序与结构】
-1. 总体概括（放在最前面）：先用一段约 200 字（180–220 字）的完整段落概括整个视频的核心主题、主要观点和结论。这一段不要加标题、不要用列表、不要写时间戳。
-2. 分段细则（紧接在总体概括之后）：用 Markdown 的 ## 二级标题按视频时间顺序分节，完整保留每个时间段的细则、论据、案例和数据，不要因为篇幅省略或合并后面的时间段。每个 ## 二级标题、每个独立段落和每个要点（列表项）的开头用 [mm:ss] 标注对应时间，句首标注时间戳（如 [03:12]）；时间只能放在标题或段落的最前面，不要写在句子或段落中间；时间必须直接照抄转写文本行首出现过的 [mm:ss]，不要自行换算、改写或编造；若输入文本行首没有 [mm:ss]，则不要添加时间戳。分段细则的时间戳必须覆盖视频从开头到结尾的完整时长，不能只标到前几分钟。`;
+1. 总体概括（放在最前面）：先用一段约 200 字（不超过 200 字）的完整段落，用直白的话说清这个视频大概讲了什么——核心主题、主要观点和结论。这一段不要加标题、不要用列表、不要写时间戳。
+2. 自动分段概括（紧接在总体概括之后）：根据视频内容自动划分成若干段落（按话题、章节或观点变化切分，不要按固定时长硬切，一般 3–8 段，短视频可更少）。每段用一个 Markdown 的 ## 二级标题作为段落标题（标题简短、点明这一段讲什么），并在 ## 标题开头用 [mm:ss] 标注这一段对应的时间；每个段落标题下面用 1–3 句简短的话概括这一段大概讲了什么（这一段的主旨和关键结论），不要逐句复述原文，也不要把细节堆成长清单。每个独立段落和每个要点（列表项）的开头用 [mm:ss] 标注对应时间，句首标注时间戳（如 [03:12]）；时间只能放在标题或段落的最前面，不要写在句子或段落中间；时间必须直接照抄转写文本行首出现过的 [mm:ss]，不要自行换算、改写或编造；若输入文本行首没有 [mm:ss]，则不要添加时间戳。各段的时间戳必须覆盖视频从开头到结尾的完整时长，按时间顺序首尾相接，不能只标到前几分钟。`;
   const MEDIA_VIDEO_PROMPT = `你是专业的视频内容分析师。我会提供一段视频的字幕或语音转录文本，请总结这个视频讲了什么。
 
 【输入说明】

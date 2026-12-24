@@ -1,5 +1,25 @@
 # 变更记录
 
+## v5.3.60 — AI 音视频总结改为抖音网页版式：全片概览（≤200 字）+ 自动分段概括卡片（2026-12-23）
+
+### 总结提示词
+
+- **输出结构**：`SUMMARY_OVERVIEW_PROMPT`（字幕、ASR 流式与非流式兜底共用）与 `background.js` 默认 `videoPrompt` / `timeRule` 改为两段式：① 开头一段不超过 200 字的总体概括，说清视频大概讲了什么（不加标题、列表、时间戳）；② 按话题/章节变化自动划分成若干段（一般 3–8 段），每段一个 `## [mm:ss] 小标题`，标题下用 1–3 句简短概括这一段讲了什么，不再要求逐段保留全部细则清单。
+- **时间标注约束不变**：句首时间戳、时间只能放在标题或段落最前面、必须照抄转写字幕行首 `[mm:ss]`、各段按时间顺序覆盖视频从开头到结尾的完整时长。
+
+### 卡片式呈现
+
+- `extension/ai-summary-format.js` 新增 `structureSummaryCards(out)`，在 `decorateSummaryTimestamps` 完成时间戳芯片处理后执行：第一个标题之前的正文包进 `.summary-overview` 概览卡（带「AI 总结 · 全片概览」标签），之后每个标题连同其下内容包进 `.summary-segment` 章节卡；只作用于 `.video-summary-answer` / `.media-summary-answer`，网页正文总结与纯段落答案保持原样；流式输出期间（`streaming` 类）不平铺改 DOM，完成后整篇重排一次；重复调用幂等。
+- `extension/content.css` 新增概览卡（强调色渐变背景、徽标）与章节卡（左侧强调色竖条、标题与时间戳芯片同行、卡片内吸顶章节条贴齐圆角）样式，复用现有主题变量适配亮/暗色。
+- 选项页 `mediaVideoPrompt` / `mediaAudioPrompt` 占位符同步改为「不超过 200 字总体概括 + 按内容自动分段并概括每段」。
+- 时间戳芯片、点击跳转、吸顶目录与导出长图逻辑不变（长图仍基于原始 Markdown 输出）。
+- 流式渲染器尾节点清理改为从当前父节点摘除，面板流式期间被重建后即使已分组进卡片也不会残留重复尾块。
+
+### 测试
+
+- 新增 `test/summary_overview_cards.test.js`（概览卡 + 章节卡分组、媒体容器复用与幂等、纯段落/文章答案不受影响、样式与提示词构建产物断言）；更新 `test/summary_full_timeline_order.test.js` 的提示词结构断言。
+- 验证：`python tools/build_content.py --check`、`python tools/build_settings_schema.py --check` 通过；`node tools/run_tests.js` 全量 **615/615** 通过；版本号升至 `5.3.60`（`README.md`、`package.json`、`extension/manifest.json`、`test/i18n_static.test.js`）；打包 `dist/LinkDrag-v5.3.60.zip`。
+
 ## v5.3.59 — 全量审计修复（下载内存与重复任务、密钥同步、流式渲染、权限边界）与扩展页视觉统一（2026-12-23）
 
 ### 下载与内存

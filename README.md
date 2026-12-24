@@ -1,8 +1,8 @@
 # LinkDrag
 
-**LinkDrag** is a Chromium Manifest V3 extension for previewing links in place, inspecting images at full resolution, generating AI summaries for pages and media, and downloading videos from the supported platforms. This is **v5.3.59**.
+**LinkDrag** is a Chromium Manifest V3 extension for previewing links in place, inspecting images at full resolution, generating AI summaries for pages and media, and downloading videos from the supported platforms. This is **v5.3.60**.
 
-**LinkDrag** 是一款 Chromium Manifest V3 扩展：直接在网页中预览链接、查看高清原图、为网页正文和音视频生成 AI 总结，并把支持平台上的视频下载下来。这是 **v5.3.59**。
+**LinkDrag** 是一款 Chromium Manifest V3 扩展：直接在网页中预览链接、查看高清原图、为网页正文和音视频生成 AI 总结，并把支持平台上的视频下载下来。这是 **v5.3.60**。
 
 <p>
   <a href="#中文">简体中文</a> ·
@@ -51,6 +51,7 @@
 - 即使视频是通过字幕完成总结，总结窗口仍提供“下载视频”和“下载音频”；首次点击时按需解析详情直链，抖音会返回完整 MP4 与专用 M4A。
 - 性能优化：抖音/TikTok 跳过无意义的字幕等待，普通无字幕视频 3.5 秒后转 ASR；长音频按 2 路并发上传；抖音详情缓存 120 秒；链接只是路过时不会提前构建整张预览 UI。
 - 抖音推荐流/精选流会严格绑定用户点击的播放器：只接受同一 `aweme_id` 的详情结果、页面数据或该播放器自己的 MSE 音轨，不会拿网络请求里未绑定的 MP4 兜底。
+- **抖音网页版式 AI 总结**：答案先给一张概览卡，用不超过 200 字讲清整个视频大概讲了什么；接着按内容自动划分章节卡片（带可点击时间戳的段标题 + 1–3 句概括这一段讲了什么），流式输出期间保持平铺，完成时整篇排版为卡片。
 - 音视频总结窗口支持下载视频、下载音频、下载 SRT 字幕和复制总结。
 - **SRT 字幕**：有真实字幕后保留时间轴；纯 ASR 没有时间戳时按媒体时长生成连续、合法的估计时间轴。
 - 媒体流只有在没有可访问的直接地址时才使用播放器音轨捕获作为最后兜底；不会把原始视频直接发给 AI。
@@ -96,7 +97,7 @@
 
 #### 从 ZIP 安装（开发版）
 
-1. 下载 `dist/LinkDrag-v5.3.59.zip` 并解压。
+1. 下载 `dist/LinkDrag-v5.3.60.zip` 并解压。
 2. 打开 `edge://extensions` 或 `chrome://extensions`。
 3. 开启右上角「开发人员模式」。
 4. 点击「加载解压缩的扩展」，选择解压后的 `LinkDrag` 文件夹。
@@ -281,6 +282,7 @@ LinkDrag/
 - Even when a summary was generated from subtitles, the summary window still offers “Download video” and “Download audio”; the media URLs are resolved on first click, and Douyin supplies the full MP4 plus the audio-only M4A.
 - Performance: Douyin/TikTok skip the meaningless subtitle wait, generic videos fall back to ASR after 3.5 seconds, long ASR uploads use two concurrent chunks, Douyin details are cached for 120 seconds, and merely passing over a link no longer prebuilds the full preview UI.
 - On Douyin recommendation/featured feeds, LinkDrag binds strictly to the clicked player: only a detail response, page record, or MSE audio track with the same `aweme_id` is accepted. Unbound CDN MP4s are never used as a fallback.
+- **Douyin-style AI summary layout**: the answer opens with an overview card (at most 200 characters on what the whole video is about), followed by auto-generated chapter cards (a timestamped heading plus 1–3 sentences summarizing that part). Streaming stays flat and the finished answer is laid out as cards.
 - Media summary windows can download video, download audio, download SRT subtitles and copy the summary.
 - **SRT subtitles**: real subtitle cues keep their timestamps; plain ASR without timestamps receives a valid continuous estimated timeline based on media duration.
 - Player capture is a last-resort fallback only when no accessible direct URL exists; raw video is never sent to the AI model.
@@ -325,7 +327,7 @@ LinkDrag/
 
 #### Install from ZIP (development build)
 
-1. Download and extract `dist/LinkDrag-v5.3.59.zip`.
+1. Download and extract `dist/LinkDrag-v5.3.60.zip`.
 2. Open `edge://extensions` or `chrome://extensions`.
 3. Enable **Developer mode**.
 4. Click **Load unpacked** and select the extracted `LinkDrag` folder.
