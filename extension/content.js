@@ -1,11 +1,11 @@
-/* LinkDrag — Chromium extension v5.3.61
+/* LinkDrag — Chromium extension v5.3.62
  * ---------------------------------------------------------------------------
  * Ported from the v20.3.0 userscript.  The core engine is kept intact; this
  * wrapper provides the browser-extension runtime: MV3 messaging, privileged
  * fetch, storage, context menus, toolbar popup and site-level pause controls.
  *
  * This file is the maintained source.  tools/build_content.py stamps the
- * manifest version into 5.3.61 and writes extension/content.js.
+ * manifest version into 5.3.62 and writes extension/content.js.
  * ------------------------------------------------------------------------- */
 (function () {
   'use strict';
@@ -16,8 +16,8 @@
   const LPS_MANIFEST = (() => {
     try {
       const m = chrome.runtime.getManifest();
-      return { version: String(m.version || '5.3.61'), name: String(m.name || '') };
-    } catch (e) { return { version: '5.3.61', name: '' }; }
+      return { version: String(m.version || '5.3.62'), name: String(m.name || '') };
+    } catch (e) { return { version: '5.3.62', name: '' }; }
   })();
   // Registered before the core's drag handlers so the drop handler can tell
   // an in-page link/image drag from an external tab/OS drop.  A page-internal
@@ -347,7 +347,7 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
         return String(GM_info.script.version);
       }
     } catch (e) { /* 忽略 */ }
-    return '5.3.61';
+    return '5.3.62';
   })();
 
   const TOP = window.self === window.top;
@@ -18392,6 +18392,11 @@ function requestDouyinMseChunks(blobUrl) {
     if (hlsUrls.length) {
       // Keep every HLS URL from the response: the engine picks the master
       // playlist (the one with the audio rendition) instead of trusting order.
+      // Audio-only renditions go last so the first URL is a video candidate.
+      const audioHint = /(?:^|[/._-])(?:aud|audio|audio[-_]?only)(?:[/._-]|$)|mp4a|\.(?:m4a|aac)(?:$|[?#])/i;
+      const ordered = hlsUrls.map((url, index) => ({ url, index, audio: audioHint.test(url) ? 1 : 0 }))
+        .sort((a, b) => (a.audio - b.audio) || (a.index - b.index))
+        .map(item => item.url);
       options.push({
         id: 'x-hls',
         label: 'HLS 视频流（最高画质）',
@@ -18399,7 +18404,7 @@ function requestDouyinMseChunks(blobUrl) {
         height: 0,
         codec: 'HLS',
         ext: 'mp4',
-        video: { type: 'hls', url: hlsUrls[0], urls: hlsUrls, referer: 'https://x.com/' }
+        video: { type: 'hls', url: ordered[0], urls: ordered, referer: 'https://x.com/' }
       });
     }
     if (!options.length) return null;
@@ -18543,10 +18548,35 @@ function requestDouyinMseChunks(blobUrl) {
       const isHls = option && option.kind === 'video' && option.video && !option.video.variantUrl
         && (option.video.type === 'hls' || /\.m3u8(?:$|[?#])/i.test(String(option.video.url || '')));
       if (!isHls || probed >= 2) { result.push(option); continue; }
-      const url = String(option.video.url || '');
+      // Every captured .m3u8 is a candidate: pages frequently hand over the
+      // audio rendition or a single variant first, while the master playlist
+      // (the only one that lists every rendition) sits later in the list.
+      const candidates = [];
+      const pushCandidate = value => {
+        const url = String(value || '');
+        if (/^https?:\/\//i.test(url) && candidates.indexOf(url) < 0) candidates.push(url);
+      };
+      pushCandidate(option.video.url);
+      for (const value of (Array.isArray(option.video.urls) ? option.video.urls : [])) pushCandidate(value);
+      if (!candidates.length) { result.push(option); continue; }
       probed += 1;
-      const reply = await probeHlsVariantsForOptions(url, option.video.referer || descriptor.pageUrl || location.href);
-      const variants = reply && reply.ok && reply.kind === 'master' && Array.isArray(reply.variants) ? reply.variants : [];
+      const referer = option.video.referer || descriptor.pageUrl || location.href;
+      const probedUrls = candidates.slice(0, 8);
+      const replies = await Promise.all(probedUrls.map(url => probeHlsVariantsForOptions(url, referer)));
+      let masterUrl = '';
+      let variants = [];
+      let bestCount = 0;
+      for (let index = 0; index < replies.length; index++) {
+        const reply = replies[index];
+        if (!reply || !reply.ok || reply.kind !== 'master' || !Array.isArray(reply.variants)) continue;
+        const usableCount = reply.variants.filter(item => item && item.url
+          && ((Number(item.height) || 0) > 0 || (Number(item.bandwidth) || 0) > 0)).length;
+        if (usableCount > bestCount) {
+          bestCount = usableCount;
+          masterUrl = probedUrls[index];
+          variants = reply.variants;
+        }
+      }
       const usable = variants.filter(item => item && item.url && ((Number(item.height) || 0) > 0 || (Number(item.bandwidth) || 0) > 0));
       const unique = [];
       const seenVariant = new Set();
@@ -18556,7 +18586,7 @@ function requestDouyinMseChunks(blobUrl) {
         seenVariant.add(variantUrl);
         unique.push(item);
       }
-      if (unique.length < 2) { result.push(option); continue; }
+      if (!masterUrl || unique.length < 2) { result.push(option); continue; }
       // A site that already lists direct MP4 renditions (X/Twitter) does not
       // need an HLS card repeating the same resolution: keep only renditions
       // the direct list does not offer.
@@ -18588,8 +18618,8 @@ function requestDouyinMseChunks(blobUrl) {
           ext: option.ext || 'mp4',
           video: Object.assign({}, option.video, {
             type: 'hls',
-            url: url,
-            urls: [url],
+            url: masterUrl,
+            urls: [masterUrl],
             variantUrl: String(variant.url),
             referer: option.video.referer || location.href
           })

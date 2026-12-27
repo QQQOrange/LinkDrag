@@ -83,17 +83,35 @@
   }
 
   /**
+   * Heuristic: does this media-playlist URL point at audio only?
+   * X/Twitter and most packagers put separate audio renditions on `.aac` /
+   * `.m4a` / `/aud/` paths.  Treating such a playlist as the video stream is
+   * what makes a download end up with sound only.
+   */
+  function looksLikeAudioUrl(url) {
+    const clean = String(url || '').toLowerCase().split('#')[0].split('?')[0];
+    if (!clean) return false;
+    if (/\.(?:aac|mp3|m4a|ac3|ec3|opus|oga|ogg|flac|wav)$/.test(clean)) return true;
+    if (/(?:^|[/._-])(?:aud|audio|audio[-_]?only)(?:[/._-]|$)/.test(clean)) return true;
+    if (/(?:^|[/._-])(?:mp4a|opus|vorbis|ac3|ec3)(?:[/._-]|$)/.test(clean)) return true;
+    return false;
+  }
+
+  /**
    * Plan a playlist.
+   * `audioOnly` is true for a media playlist whose segments are all audio;
+   * masters and unknown media playlists report false so they are never
+   * mistaken for a video stream.
    * @returns {{
    *   ok: boolean, reason?: string, kind: 'master'|'media'|'',
    *   variants: Array, renditions: Array, segments: Array,
-   *   duration: number, live: boolean, endList: boolean
+   *   duration: number, live: boolean, endList: boolean, audioOnly: boolean
    * }}
    */
   function plan(text, baseUrl) {
     const source = String(text || '');
     if (!/#EXTM3U/i.test(source)) {
-      return { ok: false, reason: 'invalid-hls', kind: '', variants: [], renditions: [], segments: [], duration: 0, live: false, endList: false };
+      return { ok: false, reason: 'invalid-hls', kind: '', variants: [], renditions: [], segments: [], duration: 0, live: false, endList: false, audioOnly: false };
     }
     const base = String(baseUrl || '');
     const lines = source.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
@@ -187,7 +205,7 @@
         continue;
       }
       if (invalidMap) {
-        return { ok: false, reason: 'invalid-map', kind: '', variants: [], renditions, segments: [], duration: 0, live: false, endList };
+        return { ok: false, reason: 'invalid-map', kind: '', variants: [], renditions, segments: [], duration: 0, live: false, endList, audioOnly: false };
       }
       const range = pendingRange ? byteRange(pendingRange, rangeEnd) : null;
       if (range) rangeEnd = range.end + 1;
@@ -215,14 +233,15 @@
     }
 
     if (variants.length) {
-      return { ok: true, kind: 'master', variants, renditions, segments: [], duration: 0, live: false, endList };
+      return { ok: true, kind: 'master', variants, renditions, segments: [], duration: 0, live: false, endList, audioOnly: false };
     }
     if (!segments.length) {
-      return { ok: false, reason: /#EXT-X-STREAM-INF/i.test(source) ? 'master-no-uri' : 'empty-hls', kind: '', variants: [], renditions, segments: [], duration: 0, live, endList };
+      return { ok: false, reason: /#EXT-X-STREAM-INF/i.test(source) ? 'master-no-uri' : 'empty-hls', kind: '', variants: [], renditions, segments: [], duration: 0, live, endList, audioOnly: false };
     }
     // A playlist with no ENDLIST and no VOD markers is live.
     live = !endList && !/#EXT-X-PLAYLIST-TYPE:VOD/i.test(source);
-    return { ok: true, kind: 'media', variants: [], renditions, segments, duration, live, endList };
+    const audioOnly = segments.every(segment => looksLikeAudioUrl(segment.url));
+    return { ok: true, kind: 'media', variants: [], renditions, segments, duration, live, endList, audioOnly };
   }
 
   /**
@@ -263,7 +282,7 @@
     return audio.find(item => item.isDefault) || audio[0];
   }
 
-  const api = { plan, pickVariant, pickAudioRendition, attributes, byteRange, sequenceIv, hexToBytes, absolute };
+  const api = { plan, pickVariant, pickAudioRendition, attributes, byteRange, sequenceIv, hexToBytes, absolute, looksLikeAudioUrl };
   root.LinkDragHlsPlan = api;
   if (typeof module === 'object' && module.exports) module.exports = api;
 })(typeof self !== 'undefined' ? self : this);

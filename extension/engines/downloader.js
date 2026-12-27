@@ -382,10 +382,15 @@
     throw lastError || new DownloadError('network', '没有可用的媒体地址');
   }
 
-  /** A master playlist that lists an audio rendition is the most complete entry. */
+  /**
+   * Rank the playlists captured for one stream: a master listing the audio
+   * rendition is the most complete entry, then any master, then a video media
+   * playlist.  An audio-only media playlist ranks below every video candidate
+   * so it is never mistaken for the video stream.
+   */
   function hlsPlanRank(planResult) {
     if (!planResult || !planResult.ok) return -1;
-    if (planResult.kind !== 'master') return 1;
+    if (planResult.kind !== 'master') return planResult.audioOnly ? 0 : 1;
     const hasAudio = (planResult.renditions || []).some(item => item.type === 'AUDIO' && item.url);
     return hasAudio ? 3 : 2;
   }
@@ -413,6 +418,7 @@
     const settings = options || {};
     const headers = sourceHeaders(source, playlistUrl);
     let planResult = null;
+    let extraAudioUrl = '';
     // A page can hand over several captured playlists (X/Twitter lists the
     // master, every variant and the audio rendition as separate .m3u8 URLs).
     // The first URL is not necessarily the master; without the master its
@@ -422,15 +428,19 @@
       let bestUrl = '';
       let bestRank = -1;
       let firstError = null;
+      let audioOnlyUrl = '';
       for (const candidate of sourceUrls(source)) {
         try {
           const planned = await readHlsPlan(env, candidate, source, settings.info);
+          if (planned.kind === 'media' && planned.audioOnly && !audioOnlyUrl) audioOnlyUrl = candidate;
           const rank = hlsPlanRank(planned);
           if (rank > bestRank) {
             bestRank = rank;
             bestUrl = candidate;
             planResult = planned;
           }
+          // Nothing can beat a master that carries its audio rendition.
+          if (bestRank === 3) break;
         } catch (e) {
           if (e && e.code === 'cancelled') throw e;
           firstError = firstError || e;
@@ -438,11 +448,21 @@
       }
       if (planResult) playlistUrl = bestUrl;
       else if (firstError) throw firstError;
+      // The master is missing but its two halves were captured separately:
+      // download the video playlist here and pair the audio playlist as the
+      // audio track below (remux merges them back together).
+      if (planResult && planResult.kind === 'media' && !planResult.audioOnly
+        && audioOnlyUrl && audioOnlyUrl !== playlistUrl) {
+        extraAudioUrl = audioOnlyUrl;
+      }
     }
     if (!planResult) {
       const playlistText = await textFrom(env, playlistUrl, { headers, info: settings.info });
       planResult = planner.plan(playlistText, playlistUrl);
       if (!planResult.ok) throw new DownloadError(planResult.reason || 'invalid-hls', '不是有效的 M3U8 播放列表');
+    }
+    if (planResult.kind === 'media' && planResult.audioOnly && !settings.allowAudioOnly) {
+      throw new DownloadError('audio-only', '只找到音频播放列表，没有可下载的视频流');
     }
 
     let audioPlanUrl = '';
@@ -567,10 +587,11 @@
     const isTs = isTsSegment(segments[0].url) || (!hasInit && looksLikeTs(media));
     let audioBytes = null;
     let audioFailed = '';
-    if (audioPlanUrl) {
+    const audioTrackUrl = audioPlanUrl || extraAudioUrl;
+    if (audioTrackUrl) {
       try {
-        audioBytes = await downloadHls(env, audioPlanUrl, source, {
-          maxHeight: 0, onProgress: null, info: settings.info, pickPlaylist: false
+        audioBytes = await downloadHls(env, audioTrackUrl, source, {
+          maxHeight: 0, onProgress: null, info: settings.info, pickPlaylist: false, allowAudioOnly: true
         });
         audioBytes = audioBytes.media;
       } catch (e) {
@@ -916,6 +937,7 @@
       return runFirstAvailable(env, urls, async url => {
         if (streamKind === 'hls') return downloadHls(env, url, source, {
           maxHeight: actualJob.maxHeight,
+          allowAudioOnly: label === '音频',
           onProgress: (percent, received, total, info) => progress(share.start + (percent / 100) * share.size, Object.assign({ label }, info)),
           info: { label }
         });

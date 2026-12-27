@@ -367,3 +367,116 @@ test('engine source keeps the audio safeguards in place', () => {
   assert.match(source, /音频流下载失败，未保存无声视频/);
   assert.match(source, /音频已另存为/);
 });
+
+test('hls planning flags audio-only media playlists and never flags video ones', () => {
+  const hls = globalThis.LinkDragHlsPlan;
+  const audio = hls.plan([
+    '#EXTM3U',
+    '#EXT-X-VERSION:7',
+    '#EXT-X-TARGETDURATION:2',
+    '#EXTINF:2.0,',
+    'seg.m4s',
+    '#EXT-X-ENDLIST',
+    ''
+  ].join('\n'), 'https://video.twimg.com/amplify_video/1/pl/aud/128000.m3u8');
+  assert.equal(audio.ok, true);
+  assert.equal(audio.kind, 'media');
+  assert.equal(audio.audioOnly, true);
+  const video = hls.plan([
+    '#EXTM3U',
+    '#EXT-X-VERSION:7',
+    '#EXT-X-TARGETDURATION:2',
+    '#EXTINF:2.0,',
+    'seg.m4s',
+    '#EXT-X-ENDLIST',
+    ''
+  ].join('\n'), 'https://video.twimg.com/amplify_video/1/pl/vid/1280x720/index.m3u8');
+  assert.equal(video.audioOnly, false);
+  const master = hls.plan(MASTER_WITH_AUDIO, 'https://hls.example.com/master.m3u8');
+  assert.equal(master.kind, 'master');
+  assert.equal(master.audioOnly, false);
+});
+
+test('an audio-only playlist is rejected for a video job instead of saving sound as the video', async () => {
+  const env = makeEnv({
+    'https://cdn.example.com/aud/only.m3u8': AUDIO_RENDITION_MEDIA,
+    'https://cdn.example.com/aud/zh.m4a': { body: fixture('bili_audio.mp4'), contentType: 'audio/mp4' }
+  });
+  await assert.rejects(
+    () => downloader.run({
+      kind: 'video',
+      base: 'audio-only',
+      video: { type: 'hls', url: 'https://cdn.example.com/aud/only.m3u8' }
+    }, env),
+    error => error && error.code === 'audio-only' && /只找到音频播放列表/.test(error.message)
+  );
+});
+
+test('captured video and audio playlists without a master are paired into one sounding video', async () => {
+  const env = makeEnv({
+    'https://cdn.example.com/aud/only.m3u8': AUDIO_RENDITION_MEDIA,
+    'https://cdn.example.com/aud/zh.m4a': { body: fixture('bili_audio.mp4'), contentType: 'audio/mp4' },
+    'https://cdn.example.com/vid/index.m3u8': [
+      '#EXTM3U',
+      '#EXT-X-VERSION:7',
+      '#EXT-X-TARGETDURATION:2',
+      '#EXTINF:2.0,',
+      'seg.m4s',
+      '#EXT-X-ENDLIST',
+      ''
+    ].join('\n'),
+    'https://cdn.example.com/vid/seg.m4s': { body: fixture('bili_video.mp4'), contentType: 'video/mp4' }
+  });
+  const result = await downloader.run({
+    kind: 'video',
+    base: 'paired',
+    video: {
+      type: 'hls',
+      url: 'https://cdn.example.com/aud/only.m3u8',
+      urls: ['https://cdn.example.com/aud/only.m3u8', 'https://cdn.example.com/vid/index.m3u8']
+    }
+  }, env);
+  assert.equal(env.calls.some(call => call.url === 'https://cdn.example.com/vid/seg.m4s'), true,
+    'the video playlist must be downloaded, not the audio one');
+  assert.equal(env.calls.some(call => call.url === 'https://cdn.example.com/aud/zh.m4a'), true,
+    'the separate audio playlist must be merged back as the audio track');
+  const videoFile = result.files.find(file => file.kind === 'video');
+  assert.equal(videoFile.name, 'paired.mp4');
+  const info = await tracksOf(videoFile.data);
+  assert.ok(info.tracks.some(track => track.type === 'video'));
+  const audio = info.tracks.filter(track => track.type === 'audio');
+  assert.equal(audio.length, 1);
+  assert.equal(audio[0].codec, 'mp4a.40.5');
+  assert.match(result.note, /已合流/);
+});
+
+test('the Twitter descriptor lists audio m3u8 renditions after video ones', () => {
+  const CONTENT = fs.readFileSync(path.join(ROOT, 'src', 'extension.content.js'), 'utf8');
+  const body = [
+    functionSlice(CONTENT, 'twitterTitleFromText'),
+    functionSlice(CONTENT, 'twitterResolutionOf'),
+    functionSlice(CONTENT, 'twitterQualityLabel'),
+    functionSlice(CONTENT, 'twitterDescriptorFromResult')
+  ].join('\n');
+  // eslint-disable-next-line no-new-func
+  const { twitterDescriptorFromResult } = new Function('location', 'document', body + '\nreturn { twitterDescriptorFromResult };')(
+    { hostname: 'x.com', href: 'https://x.com/someone/status/123' },
+    { title: 'someone on X: "hi"' }
+  );
+  const descriptor = twitterDescriptorFromResult({
+    ok: true,
+    id: '123',
+    title: 'hi',
+    author: 'someone',
+    variants: [
+      { url: 'https://video.twimg.com/amplify_video/1/pl/aud/128000.m3u8', type: 'application/x-mpegURL' },
+      { url: 'https://video.twimg.com/amplify_video/1/pl/master.m3u8', type: 'application/x-mpegURL' },
+      { url: 'https://video.twimg.com/amplify_video/1/vid/avc1/1920x1080/abc.mp4', type: 'video/mp4', bitrate: 5000000 }
+    ]
+  });
+  const hls = descriptor.options.find(option => option.id === 'x-hls');
+  assert.ok(hls);
+  assert.equal(hls.video.urls[0], 'https://video.twimg.com/amplify_video/1/pl/master.m3u8');
+  assert.equal(hls.video.urls[1], 'https://video.twimg.com/amplify_video/1/pl/aud/128000.m3u8');
+  assert.equal(hls.video.url, hls.video.urls[0]);
+});

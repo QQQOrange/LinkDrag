@@ -143,6 +143,72 @@ test('a failed HLS probe keeps the original option', async () => {
   assert.equal(same.options[0].id, 'x-hls');
 });
 
+test('every captured m3u8 is probed so the master is found even when it is not first', async () => {
+  const master = 'https://video.twimg.com/amplify_video/1/pl/master.m3u8';
+  const audio = 'https://video.twimg.com/amplify_video/1/pl/aud/128000.m3u8';
+  const variant = 'https://video.twimg.com/amplify_video/1/vid/avc1/1920x1080/index.m3u8';
+  const reply = runtimeReplying(message => {
+    if (message.url === master) return MASTER_REPLY;
+    return { ok: true, kind: 'media', variants: [] };
+  });
+  const api = expandEnv(reply.EXT);
+  const descriptor = {
+    ok: true,
+    site: 'twitter',
+    options: [{
+      id: 'x-hls', label: 'HLS 视频流（最高画质）', kind: 'video', height: 0, codec: 'HLS', ext: 'mp4',
+      video: { type: 'hls', url: audio, urls: [audio, variant, master], referer: 'https://x.com/' }
+    }]
+  };
+  const expanded = await api.expandHlsOptions(descriptor);
+  assert.deepEqual(reply.calls.map(call => call.url).sort(), [audio, variant, master].sort());
+  assert.equal(expanded.options.length, 3);
+  assert.deepEqual(expanded.options.map(option => option.height), [1080, 720, 360]);
+  const top = expanded.options[0];
+  assert.equal(top.id, 'x-hls-v0');
+  assert.equal(top.video.url, master, 'quality cards must download from the master playlist');
+  assert.deepEqual(top.video.urls, [master]);
+  assert.equal(top.video.variantUrl, 'https://video.twimg.com/v/1080/index.m3u8');
+});
+
+test('a single 1080p MP4 still gets the lower HLS qualities to choose from', async () => {
+  const master = 'https://video.twimg.com/amplify_video/1/pl/master.m3u8';
+  const audio = 'https://video.twimg.com/amplify_video/1/pl/aud/128000.m3u8';
+  const reply = runtimeReplying(message => {
+    if (message.url === master) {
+      return {
+        ok: true,
+        kind: 'master',
+        variants: [
+          { url: 'https://video.twimg.com/v/1080.m3u8', width: 1920, height: 1080, bandwidth: 5000000 },
+          { url: 'https://video.twimg.com/v/720.m3u8', width: 1280, height: 720, bandwidth: 2500000 },
+          { url: 'https://video.twimg.com/v/480.m3u8', width: 854, height: 480, bandwidth: 1200000 }
+        ]
+      };
+    }
+    return { ok: true, kind: 'media', variants: [] };
+  });
+  const api = expandEnv(reply.EXT);
+  const descriptor = {
+    ok: true,
+    site: 'twitter',
+    options: [
+      { id: 'x-mp4-0', label: '1080P', kind: 'video', height: 1080, width: 1920, codec: 'MP4', ext: 'mp4', video: { type: 'file', url: 'https://video.twimg.com/vid/avc1/1920x1080/x.mp4', referer: 'https://x.com/' } },
+      { id: 'x-hls', label: 'HLS 视频流（最高画质）', kind: 'video', height: 0, codec: 'HLS', ext: 'mp4', video: { type: 'hls', url: audio, urls: [audio, master], referer: 'https://x.com/' } }
+    ]
+  };
+  const expanded = await api.expandHlsOptions(descriptor);
+  assert.equal(expanded.options.length, 3, 'the direct 1080p MP4 plus the 720p/480p HLS renditions');
+  const ids = expanded.options.map(option => option.id);
+  assert.ok(ids.includes('x-mp4-0'));
+  const labels = expanded.options.filter(option => /^x-hls-v/.test(option.id)).map(option => option.label).sort();
+  assert.deepEqual(labels, ['480P · 1200K', '720P · 2500K']);
+  const card = expanded.options.find(option => option.id === 'x-hls-v0');
+  assert.equal(card.video.url, master);
+  assert.equal(card.video.variantUrl, 'https://video.twimg.com/v/720.m3u8');
+  assert.deepEqual(card.video.urls, [master]);
+});
+
 test('the download dialog announces the file name and the top bar shows it while downloading', () => {
   // Dialog line: "将保存为：<file name>", updated whenever the selected card changes.
   assert.match(CONTENT, /const saveName = el\('div', 'ldp-dl-savename', ''\);/);

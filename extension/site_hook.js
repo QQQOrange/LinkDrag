@@ -2450,7 +2450,11 @@
     // stays at the end as a fallback.  The old order put HLS first and left
     // MP4 labels as "MP4 undefined" because X's MP4 paths do not always carry
     // the `/WxH/` segment.
-    const hls = unique.filter(item => /\.m3u8/i.test(item));
+    const hlsAudioHint = /(?:^|[/._-])(?:aud|audio|audio[-_]?only)(?:[/._-]|$)|mp4a|\.(?:m4a|aac)(?:$|[?#])/i;
+    const hls = unique.filter(item => /\.m3u8/i.test(item))
+      .map((url, index) => ({ url, index, audio: hlsAudioHint.test(url) ? 1 : 0 }))
+      .sort((a, b) => (a.audio - b.audio) || (a.index - b.index))
+      .map(item => item.url);
     const mp4 = unique.filter(item => /\.mp4/i.test(item)).map(url => {
       const match = /\/(\d+)x(\d+)\//.exec(url) || [];
       return { url, width: Number(match[1]) || 0, height: Number(match[2]) || 0 };

@@ -1,5 +1,25 @@
 # 变更记录
 
+## v5.3.62 — 修复 X/Twitter 等站点无法选择画质、视频只下到音频（2026-12-27）
+
+### 下载弹窗 / HLS 清晰度展开（`src/extension.content.js`）
+
+- **`expandHlsOptions()` 逐个探测全部候选 m3u8**：过去只探测 `option.video.url` 这一个地址，且只有它本身是主清单才展开；X/Twitter 页面捕获或返回的 m3u8 顺序不固定（常见纯音频 rendition 或单个清晰度排在前、主清单排在后），探测到 media 播放列表就直接放弃，弹窗只剩一个「HLS 视频流（最高画质）」卡片，表现为「不能选画质、只能下载最高画质」。现在并行探测该选项 `video.urls` 里的每个候选（最多 8 个），挑选可用清晰度最多的 master 展开；每张清晰度卡片的 `video.url/urls` 指向真正的主清单，`variantUrl` 指向对应清晰度，去重规则仍保留（直接 MP4 已有的分辨率不重复出卡）。
+- **X 描述符把疑似音频 m3u8 排到最后**：`twitterDescriptorFromResult()` 与 `extension/site_hook.js` 的 `readTwitter()` 收集 HLS 候选时，把 `/aud/`、`audio`/`audio-only`、`mp4a`、`.m4a/.aac` 等路径的清单排到末尾，避免首个 URL 是纯音频清单。
+
+### 下载引擎（`extension/engines/downloader.js`、`extension/engines/hlsplan.js`）
+
+- **`hlsplan.plan()` 新增 `audioOnly` 判定**：媒体清单的所有分片 URL 均呈音频特征（`.aac/.m4a/.mp3/.ac3/.opus/...` 扩展名，或 `/aud/`、`/audio/`、`mp4a`、`opus` 等路径）时标记 `audioOnly: true`；主清单与普通视频清单恒为 `false`。
+- **`hlsPlanRank()` 给纯音频清单最低优先级**：含音频 rendition 的 master（3）> master（2）> 视频 media（1）> 纯音频 media（0）> 无效（-1）；多候选选主时不会再把音频清单误当视频源；选中 rank 3 立即停止探测，减少请求。
+- **缺少主清单时自动配对视频/音频清单**：多候选里只找到视频媒体清单与纯音频媒体清单时，下载视频清单后把纯音频清单作为音频轨下载并交给 `remux()` 合流为有声 MP4。过去两类 media 同分、按顺序取第一个，音频清单排在前时就会把音频段当视频保存，产物只有声音、没有画面。
+- **纯音频清单不再冒充视频**：视频任务最终只解析到纯音频媒体清单时抛 `DownloadError('audio-only', '只找到音频播放列表，没有可下载的视频流')`，不再把音频字节命名为 `.mp4` 交付；纯音频任务（`label === '音频'` 或递归下载音频轨）通过 `allowAudioOnly` 放行。
+
+### 测试
+
+- 新增 6 项回归测试（`test/save_quality_flow.test.js` 2 项、`test/video_audio_delivery.test.js` 4 项）：多候选 m3u8 中主清单不在首位仍能展开清晰度、单个 1080P MP4 + HLS 主清单时补出 720P/480P 卡片、`hlsplan` 的 `audioOnly` 判定、纯音频清单不再被视频任务保存为视频、无主清单时视频+音频清单配对合流（产物含视频轨与 `mp4a.40.5` 音轨，note「已合流」）、X 描述符把音频 m3u8 排到末尾。
+- 验证：`python tools/build_content.py --check`、`python tools/build_settings_schema.py --check` 通过；`node tools/run_tests.js` 全量 **630/630** 通过。本机无法访问 `x.com` / `cdn.syndication.twimg.com` / `video.twimg.com`（代理返回 502/000），X 的真实下载未能联网复验，回归以模拟 Amplify 形态（单 1080P MP4 + master/音频/清晰度 m3u8）的单元测试覆盖。
+- 版本号升至 `5.3.62`（`README.md`、`package.json`、`extension/manifest.json`、`test/i18n_static.test.js`），并打包 `dist/LinkDrag-v5.3.62.zip`。
+
 ## v5.3.61 — 修复下载视频无声：HLS 独立音轨合流、音频轨不再静默丢弃（2026-12-27）
 
 ### 下载引擎（`extension/engines/downloader.js`）
