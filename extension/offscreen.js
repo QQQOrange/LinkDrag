@@ -274,7 +274,11 @@ const runningDownloadJobs = new Map();
  * Blob objects so each chunk can be sliced without copying the whole file.
  */
 const completedDownloadResults = new Map();
-const COMPLETED_RESULT_TTL = 2 * 60 * 60 * 1000;
+// Blob URLs pinned for the page's folder-picker hand-off: keep them long
+// enough to finish a slow save, but not for two hours — each entry can pin
+// hundreds of megabytes of Blob data in the offscreen document.
+const COMPLETED_RESULT_TTL = 20 * 60 * 1000;
+const COMPLETED_RESULT_MAX = 4;
 // An object URL handed to <a download> only needs to stay alive until the
 // browser's download manager has picked up the blob; there is no completion
 // event for that path, so release on a conservative timer instead of never.
@@ -324,6 +328,9 @@ function releaseCompletedResultByUrl(url) {
 
 function rememberCompletedResult(jobId, files, blobs) {
   completedDownloadResults.set(jobId, { files, blobs, at: Date.now() });
+  while (completedDownloadResults.size > COMPLETED_RESULT_MAX) {
+    releaseCompletedResult(completedDownloadResults.keys().next().value);
+  }
   if (!completedPruneTimer) completedPruneTimer = setInterval(pruneCompletedDownloadResults, 5 * 60 * 1000);
 }
 

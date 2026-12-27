@@ -2,6 +2,9 @@
    Captures signed media URLs that later become blob/MediaSource URLs. */
 (function () {
   'use strict';
+  // The isolated content script only announces HELLO in the top frame; wrapping
+  // fetch/XHR inside sub-frames achieved nothing but per-frame overhead.
+  if (window.self !== window.top) return;
   if (window.__LPS_MEDIA_URL_HOOK__) return;
   window.__LPS_MEDIA_URL_HOOK__ = true;
   var seen = Object.create(null);

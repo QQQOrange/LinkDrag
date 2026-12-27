@@ -234,12 +234,23 @@ function enableHeaderSniffing(tabId) {
 }
 function disableHeaderSniffing(tabId) {
   const listener = headerSniffers.get(tabId);
-  if (!listener) return;
+  if (!listener) return false;
   headerSniffers.delete(tabId);
   try {
     if (chrome.webRequest && chrome.webRequest.onHeadersReceived) {
       chrome.webRequest.onHeadersReceived.removeListener(listener);
     }
+  } catch (e) { /* ignore */ }
+  return true;
+}
+/** Let the page script know its sniffing request was dropped, so it can ask again. */
+function notifySniffingReleased(tabId) {
+  if (!Number.isInteger(tabId) || tabId < 0) return;
+  try {
+    if (!chrome.tabs || typeof chrome.tabs.sendMessage !== 'function') return;
+    chrome.tabs.sendMessage(tabId, { namespace: NAMESPACE, type: 'ldp:release-sniffing' }, { frameId: 0 }, () => {
+      try { void chrome.runtime.lastError; } catch (e) { /* ignore */ }
+    });
   } catch (e) { /* ignore */ }
 }
 
@@ -458,6 +469,32 @@ async function getSettings() {
   const all = await storageGet(SETTINGS_KEY);
   const s = all[SETTINGS_KEY];
   return s && typeof s === 'object' && !Array.isArray(s) ? s : {};
+}
+
+/** True when the user chose English for the extension UI. */
+function isEnglishSettings(settings) {
+  return !!(settings && settings.language === 'en');
+}
+
+/**
+ * Single writer for the shared settings object.  Content scripts, the popup
+ * and the options page all used to read-modify-write the whole object, so two
+ * concurrent field edits could silently drop one of them.  Every field-level
+ * change is now merged here, serialised through one promise queue, against the
+ * latest stored value.
+ */
+let settingsPatchQueue = Promise.resolve();
+function patchSettings(patch) {
+  const apply = async () => {
+    const all = await storageGet(SETTINGS_KEY);
+    const stored = all[SETTINGS_KEY];
+    const current = stored && typeof stored === 'object' && !Array.isArray(stored) ? Object.assign({}, stored) : {};
+    Object.assign(current, patch);
+    await storageSetLocal({ [SETTINGS_KEY]: current });
+    return current;
+  };
+  settingsPatchQueue = settingsPatchQueue.then(apply, apply);
+  return settingsPatchQueue;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -716,14 +753,45 @@ function isPublicHttpUrl(value) {
   try {
     const u = new URL(String(value || ''));
     if (!/^https?:$/.test(u.protocol)) return false;
-    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
     if (!host) return false;
     if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')
-      || host.endsWith('.internal') || host === 'metadata.google.internal') return false;
-    if (host === '::1' || host === '0.0.0.0') return false;
-    if (/^\[?fc|^\[?fd|^\[?fe8|^\[?fe9|^\[?fea|^\[?feb/i.test(host)) return false;
-    if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host)
-      || /^169\.254\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host)) return false;
+      || host.endsWith('.internal') || host.endsWith('.home.arpa')
+      || host === 'metadata.google.internal' || host === 'metadata') return false;
+    if (host.includes(':')) {
+      if (host === '::' || host === '::1') return false;
+      const mapped = host.match(/^::ffff:(.+)$/);
+      if (mapped) {
+        if (/^\d+\.\d+\.\d+\.\d+$/.test(mapped[1])) return false;
+        const hex = mapped[1].match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+        if (!hex) return false;
+        const hi = parseInt(hex[1], 16);
+        const a = (hi >> 8) & 255;
+        const b = hi & 255;
+        if (a === 0 || a === 10 || a === 127 || (a === 169 && b === 254)
+          || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31)
+          || (a === 100 && b >= 64 && b <= 127)) return false;
+        return true;
+      }
+      if (/^(fc|fd)/i.test(host)) return false;
+      if (/^fe[89ab]/i.test(host)) return false;
+      if (/^ff/i.test(host)) return false;
+      return true;
+    }
+    const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (v4) {
+      const a = Number(v4[1]);
+      const b = Number(v4[2]);
+      if (a === 0 || a === 10 || a === 127) return false;
+      if (a === 100 && b >= 64 && b <= 127) return false;
+      if (a === 169 && b === 254) return false;
+      if (a === 172 && b >= 16 && b <= 31) return false;
+      if (a === 192 && b === 168) return false;
+      if (a === 192 && b === 0) return false;
+      if (a === 198 && (b === 18 || b === 19)) return false;
+      if (a >= 224) return false;
+      return true;
+    }
     // Browsers also accept hex (0x7f000001), octal and plain-decimal (2130706433)
     // spellings of an IPv4 address, which would slip past the dotted-quad checks.
     if (/^(?:0x[0-9a-f]+|\d{6,})$/i.test(host)) {
@@ -732,7 +800,8 @@ function isPublicHttpUrl(value) {
         const a = (asNumber >>> 24) & 255;
         const b = (asNumber >>> 16) & 255;
         if (a === 0 || a === 10 || a === 127 || (a === 169 && b === 254)
-          || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31)) return false;
+          || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31)
+          || (a === 100 && b >= 64 && b <= 127)) return false;
       }
     }
     return true;
@@ -791,38 +860,55 @@ function applyActionIcon() {
   } catch (e) { /* ignore */ }
 }
 
-async function rebuildContextMenus() {
-  await removeAllMenus();
+const MENU_SIG_KEY = 'ldp:contextMenuSig';
+async function rebuildContextMenus(force) {
   const settings = await getSettings();
-  if (settings.contextMenu === false) return;
+  const english = isEnglishSettings(settings);
+  const enabled = settings.contextMenu !== false;
+  const sig = VERSION + '|' + (enabled ? 'on' : 'off') + '|' + (english ? 'en' : 'zh-CN');
+  if (!force) {
+    try {
+      if (chrome.storage && chrome.storage.session && typeof chrome.storage.session.get === 'function') {
+        const stored = await chrome.storage.session.get(MENU_SIG_KEY);
+        if (stored && stored[MENU_SIG_KEY] === sig) return;
+      }
+    } catch (e) { /* ignore */ }
+  }
+  await removeAllMenus();
+  if (!enabled) {
+    try { if (chrome.storage && chrome.storage.session) await chrome.storage.session.set({ [MENU_SIG_KEY]: sig }); } catch (e) { /* ignore */ }
+    return;
+  }
   await createMenu({
     id: 'ldp-preview-link',
-    title: '用 LinkDrag 预览此链接',
+    title: english ? 'Preview this link with LinkDrag' : '用 LinkDrag 预览此链接',
     contexts: ['link']
   });
   await createMenu({
     id: 'ldp-preview-image',
-    title: '用 LinkDrag 查看高清图片',
+    title: english ? 'View HD image with LinkDrag' : '用 LinkDrag 查看高清图片',
     contexts: ['image']
   });
   await createMenu({
     id: 'ldp-preview-selection',
-    title: '用 LinkDrag 预览选中的网址',
+    title: english ? 'Preview selected URL with LinkDrag' : '用 LinkDrag 预览选中的网址',
     contexts: ['selection']
   });
   await createMenu({
     id: 'ldp-open-settings',
-    title: 'LinkDrag：打开设置',
+    title: english ? 'LinkDrag: Open settings' : 'LinkDrag：打开设置',
     contexts: ['page', 'frame']
   });
+  try { if (chrome.storage && chrome.storage.session) await chrome.storage.session.set({ [MENU_SIG_KEY]: sig }); } catch (e) { /* ignore */ }
 }
 
 // Rebuilds can be requested by several lifecycle events at once (worker wake,
 // install, startup, storage change).  Serialize them so removeAll() from a
 // second request cannot wipe the menus created by the first one.
 let menuQueue = Promise.resolve();
-function scheduleMenuRebuild() {
-  menuQueue = menuQueue.then(rebuildContextMenus, rebuildContextMenus).catch(() => {});
+function scheduleMenuRebuild(force) {
+  const run = () => rebuildContextMenus(!!force);
+  menuQueue = menuQueue.then(run, run).catch(() => {});
   return menuQueue;
 }
 
@@ -964,7 +1050,9 @@ async function updateBadge(tabId, count) {
     await chrome.action.setBadgeText({ tabId, text: show ? String(n) : '' });
     await chrome.action.setTitle({
       tabId,
-      title: show ? `LinkDrag — 已开 ${n} 个预览` : 'LinkDrag — 链接预览完全体'
+      title: isEnglishSettings(settings)
+        ? (show ? `LinkDrag — ${n} preview${n === 1 ? '' : 's'} open` : 'LinkDrag — Link Preview Suite')
+        : (show ? `LinkDrag — 已开 ${n} 个预览` : 'LinkDrag — 链接预览完全体')
     });
   } catch (e) { /* tab may have closed */ }
 }
@@ -1016,8 +1104,14 @@ const MEDIA_MAX_BYTES = 80 * 1024 * 1024;
 const mediaBytesCache = new Map();
 
 function cacheMediaBytes(url, value) {
+  // Keeping multi-megabyte base64 data URLs (80 MB binary ≈ 107 MB string) in
+  // the worker heap for three URLs was the single largest memory consumer in
+  // the service worker.  Only small payloads that are cheap to re-fetch are
+  // cached; large media is streamed to the consumer once and released.
+  const size = Number(value && value.size) || 0;
+  if (size > 8 * 1024 * 1024) { mediaBytesCache.delete(url); return; }
   mediaBytesCache.set(url, Object.assign({ time: Date.now() }, value));
-  while (mediaBytesCache.size > 3) mediaBytesCache.delete(mediaBytesCache.keys().next().value);
+  while (mediaBytesCache.size > 2) mediaBytesCache.delete(mediaBytesCache.keys().next().value);
 }
 
 async function transcribeMediaAudio(dataUrl, endpoint, key, model) {
@@ -2007,8 +2101,24 @@ async function mediaSummary(request) {
   } finally { clearTimeout(timer); }
 }
 
-async function fetchPage(url, timeoutMs) {  const target = normalizeUrl(url);
+// Subtitle / manifest endpoints for these media sites are gated by the page's
+// own cookies, so the privileged fetch may forward credentials only when both
+// the requesting page and the target sit on the same media platform.  Every
+// other preview fetch stays anonymous so it can never read authenticated pages.
+const MEDIA_CREDENTIAL_HOST_RE = /(^|\.)(bilibili\.com|bilivideo\.com|hdslb\.com|youtube\.com|youtu\.be|googlevideo\.com)$/i;
+function isTrustedMediaCredentialHost(pageUrl, targetUrl) {
+  try {
+    const page = new URL(String(pageUrl || ''));
+    const target = new URL(String(targetUrl || ''));
+    if (!/^https?:$/.test(page.protocol) || !/^https?:$/.test(target.protocol)) return false;
+    return MEDIA_CREDENTIAL_HOST_RE.test(page.hostname) && MEDIA_CREDENTIAL_HOST_RE.test(target.hostname);
+  } catch (e) { return false; }
+}
+
+async function fetchPage(url, timeoutMs, options) {  const target = normalizeUrl(url);
   if (!target) return { ok: false, reason: 'invalid', status: 0 };
+  if (!isPublicHttpUrl(target)) return { ok: false, reason: 'blocked', status: 0 };
+  const creds = options && options.withCredentials ? 'include' : 'omit';
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(3000, Math.min(30000, Number(timeoutMs) || 20000)));
   try {
@@ -2017,20 +2127,61 @@ async function fetchPage(url, timeoutMs) {  const target = normalizeUrl(url);
     };
     if (/bilibili\.com$/i.test(new URL(target).hostname)) headers.Referer = 'https://www.bilibili.com/';
     if (/(^|\.)youtube\.com$/i.test(new URL(target).hostname) || /(^|\.)youtu\.be$/i.test(new URL(target).hostname)) headers.Referer = 'https://www.youtube.com/';
-    const res = await fetch(target, {
-      method: 'GET',
-      credentials: 'include',
-      redirect: 'follow',
-      signal: controller.signal,
-      headers
-    });
+    // Follow redirects manually so every hop is re-validated.  Chromium may
+    // hand back an opaque redirect (status 0, no Location): in that case retry
+    // once with automatic redirects and validate the final URL before reading
+    // any body, so a public URL can never bounce the worker into a private
+    // network target and leak its response.
+    let current = target;
+    let res = null;
+    const MAX_HOPS = 5;
+    for (let hop = 0; hop <= MAX_HOPS; hop += 1) {
+      const hopHeaders = Object.assign({}, headers);
+      const hopUrl = new URL(current);
+      const hopCreds = creds === 'include' && MEDIA_CREDENTIAL_HOST_RE.test(hopUrl.hostname) ? 'include' : 'omit';
+      if (/bilibili\.com$/i.test(hopUrl.hostname)) hopHeaders.Referer = 'https://www.bilibili.com/';
+      if (/(^|\.)youtube\.com$/i.test(hopUrl.hostname) || /(^|\.)youtu\.be$/i.test(hopUrl.hostname)) hopHeaders.Referer = 'https://www.youtube.com/';
+      const response = await fetch(current, {
+        method: 'GET',
+        credentials: hopCreds,
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: hopHeaders
+      });
+      if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400 && !response.headers.get('location'))) {
+        const followed = await fetch(current, {
+          method: 'GET',
+          credentials: hopCreds,
+          redirect: 'follow',
+          signal: controller.signal,
+          headers: hopHeaders
+        });
+        if (!isPublicHttpUrl(followed.url)) return { ok: false, reason: 'blocked', status: 0 };
+        res = followed;
+        current = followed.url || current;
+        break;
+      }
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get('location') || '';
+        let next = '';
+        try { next = new URL(location, current).href; } catch (e) { next = ''; }
+        if (!next || !isPublicHttpUrl(next)) return { ok: false, reason: 'blocked', status: response.status };
+        current = next;
+        if (hop === MAX_HOPS) return { ok: false, reason: 'too-many-redirects', status: response.status };
+        continue;
+      }
+      res = response;
+      break;
+    }
+    if (!res) return { ok: false, reason: 'network', status: 0 };
+    if (!isPublicHttpUrl(res.url || current)) return { ok: false, reason: 'blocked', status: res.status };
     const len = Number(res.headers.get('content-length') || 0);
     if (len > MAX_FETCH_BYTES) {
-      return { ok: false, reason: 'too-large', status: res.status, finalUrl: res.url || target };
+      return { ok: false, reason: 'too-large', status: res.status, finalUrl: res.url || current };
     }
     const buffer = await res.arrayBuffer();
     if (buffer.byteLength > MAX_FETCH_BYTES) {
-      return { ok: false, reason: 'too-large', status: res.status, finalUrl: res.url || target };
+      return { ok: false, reason: 'too-large', status: res.status, finalUrl: res.url || current };
     }
     const contentType = res.headers.get('content-type') || '';
     const text = decodeHtmlBuffer(buffer, contentType);
@@ -2038,7 +2189,7 @@ async function fetchPage(url, timeoutMs) {  const target = normalizeUrl(url);
       ok: true,
       status: res.status,
       text,
-      finalUrl: res.url || target,
+      finalUrl: res.url || current,
       contentType,
       byteLength: buffer.byteLength
     };
@@ -3542,6 +3693,15 @@ async function finalizeDownload(jobId, files, note, tabIdHint) {
 /** Drop done-markers from previous sessions so session storage stays small. */
 async function pruneDownloadMarkers() {
   try {
+    // Reading the whole session area (get(null)) on every worker wake pulled
+    // every captured-media list and in-flight job snapshot into the worker
+    // heap just to find expired markers.  Prune at most once per 12 hours per
+    // browser session instead.
+    const gateKey = 'ldp:markersPrunedAt';
+    const gate = await chrome.storage.session.get(gateKey);
+    const lastPruned = Number(gate && gate[gateKey]) || 0;
+    if (lastPruned && Date.now() - lastPruned < 12 * 60 * 60 * 1000) return;
+    await chrome.storage.session.set({ [gateKey]: Date.now() });
     const all = await chrome.storage.session.get(null);
     const stale = Object.keys(all || {}).filter(key => key.startsWith('ldp:dldone:')
       && Date.now() - Number(all[key] || 0) > 24 * 60 * 60 * 1000);
@@ -3645,6 +3805,13 @@ const contentInjectionTabs = new Map();
 async function ensureContentInjected(tabId) {
   if (!Number.isInteger(tabId) || tabId < 0) return false;
   if (contentInjectionTabs.has(tabId)) return true;
+  // The manifest content script is usually already alive: ping first instead
+  // of re-parsing the 1 MB bundle into the tab on every extension reload.
+  const ping = await sendTabMessage(tabId, { namespace: NAMESPACE, type: 'ldp:ping' }, 0);
+  if (ping.ok && ping.response && ping.response.ok) {
+    contentInjectionTabs.set(tabId, Date.now());
+    return true;
+  }
   try {
     await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, files: ['markdown.js', 'ai-prompts.js', 'content.js', 'ai-summary-format.js'] });
     contentInjectionTabs.set(tabId, Date.now());
@@ -3820,6 +3987,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (type === 'ldp:getUpdateStatus') {
     readUpdateConfig().then(config => sendResponse(publicUpdateStatus(config)), () => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (type === 'ldp:patch-settings') {
+    const patch = message.patch && typeof message.patch === 'object' && !Array.isArray(message.patch) ? message.patch : null;
+    if (!patch || !Object.keys(patch).length) { sendResponse({ ok: false, reason: 'invalid-patch' }); return false; }
+    patchSettings(patch).then(settings => sendResponse({ ok: true, settings }), () => sendResponse({ ok: false, reason: 'write-failed' }));
     return true;
   }
 
@@ -4427,7 +4601,8 @@ async function runFullPageCapture(tabId, windowId, plan, captureId) {
   }
 
   if (type === 'ldp:fetch') {
-    fetchPage(message.url, message.timeoutMs).then(sendResponse, () => {
+    const pageUrl = sender && sender.tab && sender.tab.url ? String(sender.tab.url) : '';
+    fetchPage(message.url, message.timeoutMs, { withCredentials: isTrustedMediaCredentialHost(pageUrl, message.url) }).then(sendResponse, () => {
       sendResponse({ ok: false, reason: 'network', status: 0 });
     });
     return true;
@@ -4589,7 +4764,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (!changes[SETTINGS_KEY]) return;
   const oldValue = changes[SETTINGS_KEY].oldValue || {};
   const next = changes[SETTINGS_KEY].newValue || {};
-  if (oldValue.contextMenu !== next.contextMenu) scheduleMenuRebuild();
+  if (oldValue.contextMenu !== next.contextMenu || oldValue.language !== next.language) scheduleMenuRebuild(true);
   // If badge display was just disabled, clear every visible badge.
   if (oldValue.badgeCount !== next.badgeCount && next.badgeCount === false) {
     chrome.tabs.query({}, tabs => {
@@ -4609,11 +4784,13 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
     // sniffed URLs and its dynamic Referer rule so stale media never leaks
     // into the new page's download dialog.
     clearCapturedMedia(tabId);
-    disableHeaderSniffing(tabId);
+    const sniffed = disableHeaderSniffing(tabId);
+    if (sniffed) notifySniffingReleased(tabId);
     try { removeTabRefererRule(tabId); } catch (e) { /* ignore */ }
   } else if (changeInfo.url) {
     clearCapturedMedia(tabId);
-    disableHeaderSniffing(tabId);
+    const sniffed = disableHeaderSniffing(tabId);
+    if (sniffed) notifySniffingReleased(tabId);
     try { removeTabRefererRule(tabId); } catch (e) { /* ignore */ }
   }
   if (changeInfo.status === 'complete') {
@@ -4624,6 +4801,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 });
 
 chrome.tabs.onRemoved.addListener(tabId => {
+  contentInjectionTabs.delete(tabId);
   try { chrome.action.setBadgeText({ tabId, text: '' }); } catch (e) { /* ignore */ }
   clearCapturedMedia(tabId);
   disableHeaderSniffing(tabId);

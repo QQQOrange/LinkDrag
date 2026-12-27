@@ -345,6 +345,7 @@
     'popup.action.summaryMedia': { zh: '总结页面音视频', en: 'Summarize page media' },
     'popup.action.captureFullPage': { zh: '整页长截图', en: 'Full-page screenshot' },
     'popup.action.downloads': { zh: '下载任务', en: 'Download tasks' },
+    'popup.action.downloadsTitle': { zh: '查看下载任务与下载历史', en: 'View download tasks and download history' },
     'popup.action.sidePanel': { zh: '打开总结侧边栏', en: 'Open summary side panel' },
     'popup.action.help': { zh: '使用说明', en: 'Help' },
     'popup.action.settings': { zh: '设置与诊断', en: 'Settings & diagnostics' },

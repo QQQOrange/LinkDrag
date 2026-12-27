@@ -103,10 +103,31 @@ function render() {
 }
 
 async function directMergeSetting(name, value) {
+  // Single-writer merge in the worker avoids clobbering a field edited by a
+  // content script between our read and our write.
+  const response = await sendBackground({ type: 'ldp:patch-settings', patch: { [name]: value } });
+  if (response && response.ok) return;
   const current = await storageGet(SETTINGS_KEY, {});
   const next = Object.assign({}, current && typeof current === 'object' ? current : {});
   next[name] = value;
   await storageSet(SETTINGS_KEY, next);
+}
+
+/** Same rule normalization as the content script's siteRuleList(). */
+function normalizeSiteRule(rule) {
+  let value = String(rule == null ? '' : rule).trim().toLowerCase();
+  if (!value) return '';
+  value = value.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+  value = value.replace(/^[^/@]*@/, '').split('/')[0];
+  value = value.replace(/:\d+$/, '').replace(/^\*\./, '').replace(/\.$/, '');
+  return value;
+}
+function siteRuleList(value) {
+  return String(value == null ? '' : value).split(/[\s,;]+/).map(normalizeSiteRule).filter(Boolean);
+}
+function siteRuleMatches(host, rule) {
+  if (!host || !rule) return false;
+  return host === rule || host.slice(-(rule.length + 1)) === '.' + rule;
 }
 
 async function applySetting(name, value) {
@@ -135,14 +156,14 @@ async function applySetting(name, value) {
 async function toggleSite() {
   if (!contentReady) {
     const current = await storageGet(SETTINGS_KEY, {});
-    const list = String(current.disabledSites || '').split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
-    const host = status && status.host;
+    const list = siteRuleList(current.disabledSites);
+    const host = String((status && status.host) || hostOf(activeTab && activeTab.url) || '').toLowerCase();
     if (host) {
-      const idx = list.findIndex(rule => host === rule || host.endsWith('.' + rule));
+      const idx = list.findIndex(rule => siteRuleMatches(host, rule));
       if (idx >= 0) list.splice(idx, 1); else list.push(host);
       await directMergeSetting('disabledSites', list.join(','));
       status = Object.assign({}, status || {}, {
-        sitePaused: list.some(rule => host === rule || host.endsWith('.' + rule))
+        sitePaused: list.some(rule => siteRuleMatches(host, rule))
       });
       render();
     }
@@ -312,7 +333,23 @@ async function init() {
   ui.version.textContent = 'v' + chrome.runtime.getManifest().version;
   loadUpdateBanner();
   refreshDownloadBadge();
-  setInterval(refreshDownloadBadge, 1500);
+  // Poll the download badge only while the popup is actually visible; it used
+  // to keep messaging the worker every 1.5 s until the popup closed.
+  let badgePollTimer = 0;
+  const stopBadgePolling = () => {
+    if (badgePollTimer) { clearInterval(badgePollTimer); badgePollTimer = 0; }
+  };
+  const startBadgePolling = () => {
+    stopBadgePolling();
+    if (document.visibilityState === 'hidden') return;
+    badgePollTimer = setInterval(refreshDownloadBadge, 2000);
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') stopBadgePolling();
+    else { refreshDownloadBadge(); startBadgePolling(); }
+  });
+  window.addEventListener('pagehide', stopBadgePolling);
+  startBadgePolling();
 
   const tabResponse = await sendBackground({ type: 'ldp:getActiveTab' });
   activeTab = tabResponse && tabResponse.tab;
@@ -326,10 +363,10 @@ async function init() {
   if (!status) {
     const stored = await storageGet(SETTINGS_KEY, {});
     const host = hostOf(activeTab.url).toLowerCase();
-    const sites = String(stored.disabledSites || '').split(/[\s,;]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
+    const sites = siteRuleList(stored.disabledSites);
     status = {
       enabled: stored.enabled !== false,
-      sitePaused: !!host && sites.some(rule => host === rule || host.endsWith('.' + rule)),
+      sitePaused: !!host && sites.some(rule => siteRuleMatches(host, rule)),
       count: 0,
       hoverPeek: stored.hoverPeek !== false,
       linkButton: stored.linkButton !== false,

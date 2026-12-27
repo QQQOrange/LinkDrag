@@ -3,6 +3,9 @@
    media URLs before they become blob URLs and post them to the content script. */
 (function () {
   'use strict';
+  // Sub-frames never talk to the content script (it only runs in the top
+  // frame), so wrapping fetch/XHR there only burns CPU for every ad iframe.
+  if (window.self !== window.top) return;
   if (window.__LPS_DOUYIN_MEDIA_HOOK__) return;
   window.__LPS_DOUYIN_MEDIA_HOOK__ = true;
   var seen = Object.create(null);

@@ -36,10 +36,12 @@ test('every shared setting lives in exactly one coherent group', () => {
     '图片 OCR', '快捷 AI', '总结窗口', '导出与同步', '下载', '高级', '默认尺寸'
   ]);
   const keys = schema.filter(entry => Array.isArray(entry) && entry.length > 1).map(entry => entry[0]);
-  // 105 fields: the stale pageTint note row was removed together with the
-  // unused pageTint setting (palette hue/saturation is fixed now).
-  assert.equal(keys.length, 105);
+  // 104 fields: the stale pageTint note row was removed together with the
+  // unused pageTint setting, and the never-read gridMenu switch was dropped
+  // instead of misleading users with a checkbox that did nothing.
+  assert.equal(keys.length, 104);
   assert.equal(keys.indexOf('pageTint'), -1, 'the removed pageTint note row must not come back');
+  assert.equal(keys.indexOf('gridMenu'), -1, 'the removed dead gridMenu switch must not come back');
   assert.equal(new Set(keys).size, keys.length, 'no duplicate field keys');
 
   // Spot-check the regrouped keys: they moved groups but were not dropped.

@@ -20,6 +20,8 @@
  */
 (function () {
   'use strict';
+  // Extraction requests are only posted by the top-frame content script.
+  if (window.self !== window.top) return;
   if (window.__LPS_SITE_HOOK__) return;
   window.__LPS_SITE_HOOK__ = true;
 

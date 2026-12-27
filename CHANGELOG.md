@@ -1,5 +1,52 @@
 # 变更记录
 
+## v5.3.66 — 全量安全加固 + 内存、唤醒与设置并发治理（2026-12-27）
+
+### 根因
+
+- **SSRF / 内网穿透**：后台 `fetchPage()`（`ldp:fetch`）直接把任意 URL 交给 `fetch`，既不校验目标地址，也使用 `credentials: 'include'` + `redirect: 'follow'`；一个公网地址一旦 302 到内网，后台就会带着 Cookie 把内网响应体读回内容脚本。内容脚本的 `isSafeRemoteUrl()` 与后台的 `isPublicHttpUrl()` 只拦了点分十进制 IPv4，`http://0x7f000001/`、`http://2130706433/`、`[::1]`、`[::ffff:127.0.0.1]`、`[fd00::1]`、`*.local` / `*.internal` 等写法全部放行。
+- **Content-Type 嗅探单向锁**：`backgroundSniffingRequested` 一旦置真就永不释放；标签页导航、SPA 跳转或 service worker 重启后，内容脚本认为后台仍在监听，后台却已经 `disableHeaderSniffing(tabId)`，后续页面的媒体嗅探永久失灵。
+- **设置并发丢写**：内容脚本 `updateSetting()`、popup `directMergeSetting()`、选项页 `saveSettingsField()` 三处各自「读整个 SETTINGS_KEY → 改一个字段 → 写回整个对象」。页面里连续拨动几个开关时，异步读写交叉，后写的会覆盖先写的。
+- **死设置 / 死开关**：`gridMenu` 选项在布局重构后已无任何消费方；`cloudSync` 依赖 `chrome.storage.sync`，但 manifest 没有申请 `sync` 权限，开关永远无效。
+- **MAIN-world 钩子在 iframe 空转**：`site_hook.js` / `media_hook.js` / `douyin_hook.js` 以 `world: "MAIN"` 注入全部 frame，但握手 token 只发给顶层 frame，iframe 里的钩子包装了 `fetch`/`XMLHttpRequest` 却永远收不到配置。
+- **双语与易用性缺口**：右键菜单与工具栏图标 title 硬编码中文，英文界面下仍是中文；popup 的「下载任务」按钮 title 没有走 i18n；popup 里手输/粘贴的站点规则未规范化（带协议、端口、`*.` 前缀时与内容脚本匹配不上）；popup 打开期间无条件 `setInterval` 每 1.5s 轮询下载徽标，后台标签页也在空转唤醒 service worker。
+- **内存与唤醒开销**：每个顶层 frame 在 `document_start` 全量 `storage.local.get(null)`（含总结历史分片与 API Key）；`mediaBytesCache` 单条可达 80MB base64 且无条数上限；`completedDownloadResults` 保留 Blob 2 小时；`siteDescriptorCache` / `hlsVariantCache` 无上限；`pruneDownloadMarkers()` 每次 worker 唤醒都 `storage.session.get(null)`；popup 打开即无条件 `executeScript` 注入 1.1MB 的 `content.js`；鼠标移动热路径先做 `getComputedStyle` + 17 个选择器 `closest` 再算几何，绝大多数时候白算。
+
+### 修复
+
+- **链接抓取与地址校验（`extension/background.js`、`src/extension.content.js`）**
+  - `fetchPage(url, timeoutMs, options)` 入口先 `isPublicHttpUrl(target)`；改为 `redirect: 'manual'` + 最多 5 跳逐跳解析 `Location` 并重新校验，`opaqueredirect` 时回退一次 `redirect: 'follow'` 并在读取 body 前复检最终 URL。默认 `credentials: 'omit'`；仅当发送方页面与目标同属同一媒体平台（`bilibili.com` / `bilivideo.com` / `hdslb.com` / `youtube.com` / `youtu.be` / `googlevideo.com`，用于依赖页面 Cookie 的字幕接口）才按跳使用 `include`，跳出媒体域立刻降级。
+  - `isPublicHttpUrl()` 与 `isSafeRemoteUrl()` 对齐：拦截 `localhost` / `*.localhost` / `*.local` / `*.internal` / `*.home.arpa` / `metadata.google.internal`、IPv6 字面量（`::`、`::1`、`fc/fd` 唯一本地、`fe80::/10` 链路本地、`ff00::/8` 组播、`::ffff:` 映射私有地址）、IPv4 全部特殊段（`0/8`、`10/8`、`100.64/10`、`127/8`、`169.254/16`、`172.16/12`、`192.0/24`、`192.168/16`、`198.18/19`、`>=224`）以及 `0x` 十六进制与十进制整数写法。
+- **嗅探锁可释放（`extension/background.js`、`src/extension.content.js`）**
+  - 后台 `disableHeaderSniffing(tabId)` 返回是否真的释放过监听；`tabs.onUpdated` 的 `loading` / `changeInfo.url` 分支在释放后向 frame 0 发送 `ldp:release-sniffing`。
+  - 内容脚本新增 `backgroundSniffingRequestedAt` + `BACKGROUND_SNIFFING_REFRESH_MS = 30000` 的带过期单飞锁、`resetBackgroundSniffing()` 与 `backgroundSniffingArmed()`；收到释放通知后重置并重新 `armBackgroundSniffingForMedia()`。
+- **设置写入串行化（`extension/background.js`、`src/extension.content.js`、`extension/popup.js`、`extension/options.js`）**
+  - 后台新增 `patchSettings(patch)` 串行队列与 `ldp:patch-settings` 消息；内容脚本 `persistSettingsPatch()` 优先走后台，popup `directMergeSetting()` 与选项页 `saveSettingsField()` 同样先走后台，失败时各自保留原有读改写兜底。
+  - `manifest.json` 增加 `sync` 权限，`cloudSync` 可用。
+- **清理死设置与钩子守卫**
+  - 删除 `DEFAULTS.gridMenu` 与设置面板中的「排列版式菜单」开关（共享设置项 105 → 104，`test/settings_layout.test.js` 同步并断言它不会回归）。
+  - `site_hook.js`、`media_hook.js`、`douyin_hook.js` 在 `'use strict'` 后加 `if (window.self !== window.top) return;`，iframe 不再包装 fetch/XHR。
+- **双语与易用性（`extension/background.js`、`extension/popup.*`、`extension/i18n.js`、`extension/options.js`）**
+  - 后台新增轻量 `isEnglishSettings()`，右键菜单标题与 `chrome.action.setTitle` 按语言切换；菜单重建用 `chrome.storage.session` 中的 `ldp:contextMenuSig` 去重，签名不变不再 `removeAll()` 重建，`contextMenu` / `language` 变化时强制重建。
+  - `popup.html` 的下载任务按钮补 `data-i18n-title`，`i18n.js` 新增 `popup.action.downloadsTitle`（中/英）。
+  - popup 新增 `normalizeSiteRule()` / `siteRuleMatches()`，与内容脚本规则解析保持一致（去协议、去 userinfo/path、去端口、去 `*.`、去尾点、小写）。
+  - popup 下载徽标轮询改为可见性感知的 `startBadgePolling()` / `stopBadgePolling()`（2s，`visibilitychange` / `pagehide` 停止）。
+- **内存、唤醒与热路径（`src/extension.content.js`、`extension/background.js`、`extension/offscreen.js`、`extension/options.js`）**
+  - 内容脚本初始化由 `storage.local.get(null)` 改为白名单键 + 二段读取总结历史分片。
+  - `mediaBytesCache` 不缓存超过 8MB 的结果且最多 2 条；`completedDownloadResults` TTL 2h → 20min 且最多 4 条（逐出最旧）；`siteDescriptorCache` 与 `hlsVariantCache` 上限 24 条。
+  - `pruneDownloadMarkers()` 增加 `ldp:markersPrunedAt` 12 小时节流门。
+  - `ensureContentInjected(tabId)` 先发 `ldp:ping`，内容脚本已在时不再 `executeScript` 注入；`tabs.onRemoved` 清理 `contentInjectionTabs`。
+  - `videoAtCorner` 先用 `videoAIRect()` / `videoAIInCorner()` 做几何判断，再调用昂贵的 `isVideoSummaryEligible()`（`getComputedStyle` + 17 选择器 `closest`）。
+  - 选项页 `clearData()` 在清空 `storage.local` 后同时 `storage.session.clear()`。
+
+### 验证
+
+- 新增 `test/url_guard.test.js`（6 条）：从后台与内容脚本源码抽取真实函数求值，覆盖 29 个内网/回环/链路本地/特殊写法地址的拦截与 5 个正常地址放行、凭据按媒体平台放行的 7 种组合、逐跳重定向复检、`ldp:patch-settings` 三个调用方、`ldp:release-sniffing` 与 30s 过期锁。
+- `test/settings_layout.test.js`：共享设置项数量 105 → 104，并断言 `gridMenu` 不再出现。
+- `python tools/build_content.py --check`、`python tools/build_settings_schema.py --check` 通过；`npm run verify` 全量 **653/653** 通过。
+
+- 版本号升至 `5.3.66`（`README.md`、`package.json`、`extension/manifest.json`、`test/i18n_static.test.js`），并打包 `dist/LinkDrag-v5.3.66.zip`。
+
 ## v5.3.65 — 修复抖音精选视频总结“两分多钟才出结果”与总结对不上号（2026-12-27）
 
 ### 根因

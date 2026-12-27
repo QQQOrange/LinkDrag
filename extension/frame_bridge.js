@@ -1,11 +1,11 @@
-/* LinkDrag — Chromium extension v5.3.65
+/* LinkDrag — Chromium extension v5.3.66
  * ---------------------------------------------------------------------------
  * Ported from the v20.3.0 userscript.  The core engine is kept intact; this
  * wrapper provides the browser-extension runtime: MV3 messaging, privileged
  * fetch, storage, context menus, toolbar popup and site-level pause controls.
  *
  * This file is the maintained source.  tools/build_content.py stamps the
- * manifest version into 5.3.65 and writes extension/content.js.
+ * manifest version into 5.3.66 and writes extension/content.js.
  * ------------------------------------------------------------------------- */
 (function () {
   'use strict';
@@ -18,8 +18,8 @@
   const LPS_MANIFEST = (() => {
     try {
       const m = chrome.runtime.getManifest();
-      return { version: String(m.version || '5.3.65'), name: String(m.name || '') };
-    } catch (e) { return { version: '5.3.65', name: '' }; }
+      return { version: String(m.version || '5.3.66'), name: String(m.name || '') };
+    } catch (e) { return { version: '5.3.66', name: '' }; }
   })();
   // Registered before the core's drag handlers so the drop handler can tell
   // an in-page link/image drag from an external tab/OS drop.  A page-internal
@@ -349,7 +349,7 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
         return String(GM_info.script.version);
       }
     } catch (e) { /* 忽略 */ }
-    return '5.3.65';
+    return '5.3.66';
   })();
 
   const TOP = window.self === window.top;
@@ -562,7 +562,7 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     readerFontSize: 17, readerLineHeight: 190,
     autoFocus: true, favicon: true,
     sessionMemory: true, sessionAuto: false,
-    syncScroll: false, gridMenu: true, findBar: true,
+    syncScroll: false, findBar: true,
     spawnMode: 'default', toolbarSide: 'auto', dblClick: 'center',
     shortcuts: true,
     shortcutsMap: 'alt+shift+f=find,alt+shift+s=sync,alt+shift+r=restore,alt+shift+h=help,alt+shift+w=close,alt+shift+q=closeall,alt+shift+e=reader,alt+shift+p=pipall,alt+shift+k=palette,alt+shift+a=summary,alt+shift+x=selection,alt+shift+d=download,alt+shift+g=diagnostics,alt+shift+j=downloads,alt+shift+t=fullshot',
@@ -638,14 +638,34 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     if (extReady) { try { fn(); } catch (e) { /* 忽略 */ } return; }
     extReadyHooks.push(fn);
   }
+  // Only the keys this script actually consumes are loaded.  A full-area
+  // get(null) snapshot used to copy every cached summary answer / history
+  // blob into each frame's heap.  Summary-history shards are fetched in a
+  // second step, addressed by the lightweight id index.
+  const EXT_INIT_KEYS = [
+    SETTINGS_KEY, LAYOUTS_KEY, HISTORY_KEY, SESSIONS_KEY, AI_CONFIG_KEY,
+    TAB_MARK_KEY, SCHEMA_KEY, STORE + '_SUMMARY_HISTORY'
+  ];
+  const SUMMARY_HISTORY_INDEX_KEY = STORE + '_SUMMARY_HISTORY';
+  const SUMMARY_HISTORY_SHARD_PREFIX = SUMMARY_HISTORY_INDEX_KEY + '_E_';
   if (HAS.extStore) {
     try {
-      EXT.storage.local.get(null, all => {
+      EXT.storage.local.get(EXT_INIT_KEYS, all => {
         try { void EXT.runtime.lastError; } catch (e) { /* 忽略 */ }
-        if (all && typeof all === 'object') {
-          for (const k of Object.keys(all)) extCache[k] = all[k];
-        }
-        onExtStoreReady();
+        const first = all && typeof all === 'object' ? all : {};
+        for (const k of Object.keys(first)) extCache[k] = first[k];
+        const index = first[SUMMARY_HISTORY_INDEX_KEY];
+        const ids = Array.isArray(index) ? index.filter(id => typeof id === 'string' && id) : [];
+        if (!ids.length) { onExtStoreReady(); return; }
+        try {
+          EXT.storage.local.get(ids.map(id => SUMMARY_HISTORY_SHARD_PREFIX + id), shards => {
+            try { void EXT.runtime.lastError; } catch (e) { /* 忽略 */ }
+            if (shards && typeof shards === 'object') {
+              for (const k of Object.keys(shards)) extCache[k] = shards[k];
+            }
+            onExtStoreReady();
+          });
+        } catch (e) { onExtStoreReady(); }
       });
     } catch (e) { onExtStoreReady(); }
   }

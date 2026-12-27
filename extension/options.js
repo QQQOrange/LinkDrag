@@ -644,6 +644,15 @@ async function load() {
       try { chrome.storage.local.clear(() => resolve()); }
       catch (e) { resolve(); }
     });
+    await new Promise(resolve => {
+      try {
+        if (chrome.storage.session && typeof chrome.storage.session.clear === 'function') {
+          chrome.storage.session.clear(() => resolve());
+          return;
+        }
+      } catch (e) { /* ignore */ }
+      resolve();
+    });
     location.reload();
   });
 }
@@ -760,6 +769,14 @@ async function saveSettingsField(key, value) {
     }
   }
   try {
+    // Merge through the worker's single-writer queue so a concurrent change in
+    // a content script or the popup cannot be overwritten by this page's copy.
+    const patched = await sendBackground({ type: 'ldp:patch-settings', patch: { [key]: value } });
+    if (patched && patched.ok) {
+      const state = $('settingsState');
+      if (state) { state.textContent = '已保存 · ' + new Date().toLocaleTimeString(); state.className = 'save-state ok'; }
+      return;
+    }
     const all = await storageGet(SETTINGS_KEY);
     const current = all[SETTINGS_KEY] && typeof all[SETTINGS_KEY] === 'object' ? all[SETTINGS_KEY] : {};
     current[key] = value;

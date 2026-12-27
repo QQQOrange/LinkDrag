@@ -1,11 +1,11 @@
-/* LinkDrag — Chromium extension v5.3.65
+/* LinkDrag — Chromium extension v5.3.66
  * ---------------------------------------------------------------------------
  * Ported from the v20.3.0 userscript.  The core engine is kept intact; this
  * wrapper provides the browser-extension runtime: MV3 messaging, privileged
  * fetch, storage, context menus, toolbar popup and site-level pause controls.
  *
  * This file is the maintained source.  tools/build_content.py stamps the
- * manifest version into 5.3.65 and writes extension/content.js.
+ * manifest version into 5.3.66 and writes extension/content.js.
  * ------------------------------------------------------------------------- */
 (function () {
   'use strict';
@@ -16,8 +16,8 @@
   const LPS_MANIFEST = (() => {
     try {
       const m = chrome.runtime.getManifest();
-      return { version: String(m.version || '5.3.65'), name: String(m.name || '') };
-    } catch (e) { return { version: '5.3.65', name: '' }; }
+      return { version: String(m.version || '5.3.66'), name: String(m.name || '') };
+    } catch (e) { return { version: '5.3.66', name: '' }; }
   })();
   // Registered before the core's drag handlers so the drop handler can tell
   // an in-page link/image drag from an external tab/OS drop.  A page-internal
@@ -347,7 +347,7 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
         return String(GM_info.script.version);
       }
     } catch (e) { /* 忽略 */ }
-    return '5.3.65';
+    return '5.3.66';
   })();
 
   const TOP = window.self === window.top;
@@ -560,7 +560,7 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     readerFontSize: 17, readerLineHeight: 190,
     autoFocus: true, favicon: true,
     sessionMemory: true, sessionAuto: false,
-    syncScroll: false, gridMenu: true, findBar: true,
+    syncScroll: false, findBar: true,
     spawnMode: 'default', toolbarSide: 'auto', dblClick: 'center',
     shortcuts: true,
     shortcutsMap: 'alt+shift+f=find,alt+shift+s=sync,alt+shift+r=restore,alt+shift+h=help,alt+shift+w=close,alt+shift+q=closeall,alt+shift+e=reader,alt+shift+p=pipall,alt+shift+k=palette,alt+shift+a=summary,alt+shift+x=selection,alt+shift+d=download,alt+shift+g=diagnostics,alt+shift+j=downloads,alt+shift+t=fullshot',
@@ -636,14 +636,34 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     if (extReady) { try { fn(); } catch (e) { /* 忽略 */ } return; }
     extReadyHooks.push(fn);
   }
+  // Only the keys this script actually consumes are loaded.  A full-area
+  // get(null) snapshot used to copy every cached summary answer / history
+  // blob into each frame's heap.  Summary-history shards are fetched in a
+  // second step, addressed by the lightweight id index.
+  const EXT_INIT_KEYS = [
+    SETTINGS_KEY, LAYOUTS_KEY, HISTORY_KEY, SESSIONS_KEY, AI_CONFIG_KEY,
+    TAB_MARK_KEY, SCHEMA_KEY, STORE + '_SUMMARY_HISTORY'
+  ];
+  const SUMMARY_HISTORY_INDEX_KEY = STORE + '_SUMMARY_HISTORY';
+  const SUMMARY_HISTORY_SHARD_PREFIX = SUMMARY_HISTORY_INDEX_KEY + '_E_';
   if (HAS.extStore) {
     try {
-      EXT.storage.local.get(null, all => {
+      EXT.storage.local.get(EXT_INIT_KEYS, all => {
         try { void EXT.runtime.lastError; } catch (e) { /* 忽略 */ }
-        if (all && typeof all === 'object') {
-          for (const k of Object.keys(all)) extCache[k] = all[k];
-        }
-        onExtStoreReady();
+        const first = all && typeof all === 'object' ? all : {};
+        for (const k of Object.keys(first)) extCache[k] = first[k];
+        const index = first[SUMMARY_HISTORY_INDEX_KEY];
+        const ids = Array.isArray(index) ? index.filter(id => typeof id === 'string' && id) : [];
+        if (!ids.length) { onExtStoreReady(); return; }
+        try {
+          EXT.storage.local.get(ids.map(id => SUMMARY_HISTORY_SHARD_PREFIX + id), shards => {
+            try { void EXT.runtime.lastError; } catch (e) { /* 忽略 */ }
+            if (shards && typeof shards === 'object') {
+              for (const k of Object.keys(shards)) extCache[k] = shards[k];
+            }
+            onExtStoreReady();
+          });
+        } catch (e) { onExtStoreReady(); }
       });
     } catch (e) { onExtStoreReady(); }
   }
@@ -5133,7 +5153,6 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     ['remember', '记忆布局', 'checkbox'],
     ['grouping', '布局记忆范围', 'select', [['site', '同域名(推荐)'], ['section', '同栏目/一级目录'], ['page', '精确页面(完整路径)']]],
     ['snapEnabled', '边缘磁吸', 'checkbox'],
-    ['gridMenu', '排列版式菜单', 'checkbox'],
     ['findBar', '启用预览内查找（按需唤出）', 'checkbox'],
     ['autoFocus', '打开时自动聚焦窗口', 'checkbox'],
     ['favicon', '标题栏显示网站图标', 'checkbox'],
@@ -5565,12 +5584,34 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     } catch (e) { /* ignore */ }
   }
 
+  /** Persist one field through the worker's single-writer queue.  Two tabs (or
+      the options page and a tab) editing different fields used to overwrite
+      each other's whole-object snapshot; the worker merges each patch against
+      the latest stored settings instead. */
+  function persistSettingsPatch(patch) {
+    if (!patch || typeof patch !== 'object') return;
+    if (HAS.extStore && EXT && EXT.runtime && typeof EXT.runtime.sendMessage === 'function') {
+      try {
+        EXT.runtime.sendMessage({ namespace: EXT_NS, type: 'ldp:patch-settings', patch }, response => {
+          try { void EXT.runtime.lastError; } catch (e) { /* 忽略 */ }
+          if (response && response.ok) return;
+          // Worker unavailable: merge against the newest local snapshot.
+          const merged = Object.assign({}, readStore(SETTINGS_KEY, {}), patch);
+          writeExtKey(SETTINGS_KEY, merged);
+          try { if (merged.cloudSync) cloudSyncSettings(); } catch (e) { /* ignore */ }
+        });
+        return;
+      } catch (e) { /* fall through to a direct write */ }
+    }
+    writeStore(SETTINGS_KEY, settings);
+  }
+
   function updateSetting(item, name, value) {
     if (!(name in DEFAULTS)) return;
     if (settings[name] === value) return;
     settings[name] = value;
     normalizeSettings();
-    writeStore(SETTINGS_KEY, settings);
+    persistSettingsPatch({ [name]: settings[name] });
     try { if (settings.cloudSync) cloudSyncSettings(); } catch (e) { /* ignore */ }
     if (name === 'syncScroll') {
       // 同 toggleSyncScroll：不在开关时广播比例（宿主页锁定滚动时会把窗口拍回顶部）
@@ -9610,19 +9651,30 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
   // only after this script asks for it: as soon as the page shows a media
   // element, or when the user opens a summary / download dialog.
   let backgroundSniffingRequested = false;
+  let backgroundSniffingRequestedAt = 0;
+  const BACKGROUND_SNIFFING_REFRESH_MS = 30000;
+  function resetBackgroundSniffing() {
+    backgroundSniffingRequested = false;
+    backgroundSniffingRequestedAt = 0;
+  }
+  function backgroundSniffingArmed() {
+    return backgroundSniffingRequested
+      && Date.now() - backgroundSniffingRequestedAt < BACKGROUND_SNIFFING_REFRESH_MS;
+  }
   function ensureBackgroundSniffing() {
-    if (!TOP || backgroundSniffingRequested) return;
+    if (!TOP || backgroundSniffingArmed()) return;
     if (!EXT || !EXT.runtime || typeof EXT.runtime.sendMessage !== 'function') return;
     backgroundSniffingRequested = true;
+    backgroundSniffingRequestedAt = Date.now();
     try {
       EXT.runtime.sendMessage({ namespace: EXT_NS, type: 'ldp:enableSniffing' }, response => {
         try { void EXT.runtime.lastError; } catch (e) { /* 忽略 */ }
-        if (!response || !response.ok) backgroundSniffingRequested = false;
+        if (!response || !response.ok) resetBackgroundSniffing();
       });
-    } catch (e) { backgroundSniffingRequested = false; }
+    } catch (e) { resetBackgroundSniffing(); }
   }
   function armBackgroundSniffingForMedia() {
-    if (!TOP || backgroundSniffingRequested) return;
+    if (!TOP || backgroundSniffingArmed()) return;
     const hasMedia = () => {
       try { return !!(document.querySelector && document.querySelector('video, audio')); } catch (e) { return false; }
     };
@@ -9759,14 +9811,50 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     try {
       const u = new window.URL(String(value || ''), location.href);
       if (!/^https?:$/.test(u.protocol)) return false;
-      const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
       if (!host) return false;
       if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')
-        || host.endsWith('.internal') || host === 'metadata.google.internal') return false;
-      if (host === '::1' || host === '0.0.0.0') return false;
-      if (/^(fc|fd|fe8|fe9|fea|feb)/i.test(host)) return false;
-      if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host)
-        || /^169\.254\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host)) return false;
+        || host.endsWith('.internal') || host.endsWith('.home.arpa')
+        || host === 'metadata.google.internal' || host === 'metadata') return false;
+      if (host.includes(':')) {
+        // IPv6 literal: loopback, unspecified, unique-local, link-local,
+        // multicast and IPv4-mapped private addresses are never remote media.
+        if (host === '::' || host === '::1') return false;
+        const mapped = host.match(/^::ffff:(.+)$/);
+        if (mapped) {
+          if (/^\d+\.\d+\.\d+\.\d+$/.test(mapped[1])) return false;
+          const hex = mapped[1].match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+          if (!hex) return false;
+          const hi = parseInt(hex[1], 16);
+          const a = (hi >> 8) & 255;
+          const b = hi & 255;
+          if (a === 0 || a === 10 || a === 127 || (a === 169 && b === 254)
+            || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31)
+            || (a === 100 && b >= 64 && b <= 127)) return false;
+          return true;
+        }
+        if (/^(fc|fd)/i.test(host)) return false;
+        if (/^fe[89ab]/i.test(host)) return false;
+        if (/^ff/i.test(host)) return false;
+        return true;
+      }
+      // The URL parser canonicalizes hex / octal / plain-decimal IPv4 forms
+      // (0x7f000001, 0177.0.0.1, 2130706433) into dotted-quad hostnames.
+      const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+      if (v4) {
+        const a = Number(v4[1]);
+        const b = Number(v4[2]);
+        if (a === 0 || a === 10 || a === 127) return false;
+        if (a === 100 && b >= 64 && b <= 127) return false;
+        if (a === 169 && b === 254) return false;
+        if (a === 172 && b >= 16 && b <= 31) return false;
+        if (a === 192 && b === 168) return false;
+        if (a === 192 && b === 0) return false;
+        if (a === 198 && (b === 18 || b === 19)) return false;
+        if (a >= 224) return false;
+        return true;
+      }
+      if (/^(?:0x[0-9a-f]+|\d+)$/i.test(host)) return false;
       return true;
     } catch (e) { return false; }
   }
@@ -10446,6 +10534,15 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
         extRespond(sendResponse, toggleCurrentSite());
         return false;
       }
+      if (type === 'ldp:release-sniffing') {
+        // The worker dropped this tab's header sniffer (navigation/eviction).
+        // Recheck media and ask again so sniffing is never locked off for the
+        // rest of the document's life.
+        resetBackgroundSniffing();
+        armBackgroundSniffingForMedia();
+        extRespond(sendResponse, { ok: true });
+        return false;
+      }
       if (type === 'ldp:set-setting') {
         const name = String(message.name || '');
         if (!(name in DEFAULTS)) {
@@ -10860,9 +10957,13 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     let best = null, bestArea = 0;
     for (const video of nodes) {
       if (!video || !video.isConnected) continue;
-      if (!isVideoSummaryEligible(video)) continue;
+      // Cheap geometry test first: isVideoSummaryEligible() runs
+      // getComputedStyle() plus a 17-selector closest() scan, which is far too
+      // expensive to pay for every <video> on every hover probe when only one
+      // player's top-right corner can ever match.
       const rect = videoAIRect(video);
       if (!rect || !videoAIInCorner(rect, x, y)) continue;
+      if (!isVideoSummaryEligible(video)) continue;
       const area = rect.width * rect.height;
       if (area > bestArea) { bestArea = area; best = video; }
     }
@@ -18641,7 +18742,10 @@ function requestDouyinMseChunks(blobUrl) {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        if (value && value.ok) hlsVariantCache.set(target, { at: Date.now(), result: value });
+        if (value && value.ok) {
+          hlsVariantCache.set(target, { at: Date.now(), result: value });
+          while (hlsVariantCache.size > 24) hlsVariantCache.delete(hlsVariantCache.keys().next().value);
+        }
         resolve(value);
       };
       const timer = setTimeout(() => finish(null), 8000);
@@ -18856,7 +18960,10 @@ function requestDouyinMseChunks(blobUrl) {
       }));
       siteDiagnosticStats.error = String((finalDescriptor && finalDescriptor.error) || '');
       siteDiagnosticStats.candidates = typeof scanMediaCandidates === 'function' ? (scanMediaCandidates() || []).length : 0;
-      if (finalDescriptor && finalDescriptor.ok) siteDescriptorCache.set(cacheKey, { at: Date.now(), descriptor: finalDescriptor });
+      if (finalDescriptor && finalDescriptor.ok) {
+        siteDescriptorCache.set(cacheKey, { at: Date.now(), descriptor: finalDescriptor });
+        while (siteDescriptorCache.size > 24) siteDescriptorCache.delete(siteDescriptorCache.keys().next().value);
+      }
       return finalDescriptor;
     });
   }
