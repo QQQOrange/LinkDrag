@@ -1,5 +1,46 @@
 # 变更记录
 
+## v5.3.65 — 修复抖音精选视频总结“两分多钟才出结果”与总结对不上号（2026-12-27）
+
+### 根因
+
+- **对不上号（绑到邻居/下一条视频）**
+  - `currentDouyinAwemeId()` 原先让 DOM / React 属性（`awemeIdFromVideo(anchorVideo)`，会向上翻 6–9 层祖先与 React props）优先于地址栏的 `?modal_id=`；`/jingxuan` 的 feed 容器 props 里带着预加载的其它视频，导致 `state.boundAwemeId` 一开始就绑错人。
+  - `douyin_hook.js` 的 `lpsAwemeId()` 同样先扫 DOM/React，之后才看 `modal_id`，匿名 id / 详情请求可能返回另一个视频。
+  - `site_hook.js` 的 `readDouyin()` 只在 `pageId` 非空时才丢弃与 `awemeId` 不一致的页面数据，`pageId` 为空时会把页面里别的视频详情当成当前视频描述。
+  - `requestDescriptorTranscript()` 在抖音页面仍接受 `site: 'sniffed'` 的页面级嗅探回退（其中含预加载邻居、广告、特效音），以及 id 或时长与已绑定视频不一致的描述符。
+  - `douyin_hook.js` 的 `fallbackMseOwner()` 在多个音频 owner 时会挑“最近 30 秒活跃”的那个，MSE 回退因此可能解出邻居视频的音轨。
+  - 详情请求成功后 `startMediaSummary` 会把 `state.mseChunksPromise = null` 丢掉最初拍下的快照，MSE 分支再次向“当前实时播放器”要 blob；feed 自动切到下一条后，重试拿到的就是下一条视频的音轨。
+- **两分多钟才出结果（串行超时叠加）**
+  - 详情链路串行等待：页内详情 9s → 后台解析 16s；后台 `resolveDouyinShare` 依次 `resolveDouyinApi`(9s) → `resolveDouyinItemInfo`(9s) → 抓分享短链页 → 抓 iesdouyin 分享页 → 已有抖音标签页最多 3 个×2 attempts → 新建隐藏标签页等待 22s 再 3 attempts，叠加可超过一分钟。
+  - 详情失败后的兜底更慢：MSE 10s 重试 + 抖音直链视频 `requestRemoteTranscript` 90s + 描述符 `requestDescriptorTranscript(..., 2, { timeoutMs: 90000 })` 最坏 2×90s + 后台克隆。
+  - 详情返回纯音频候选时 `requestRemoteTranscript` 没有单独传超时，沿用默认 180s。
+
+### 修复
+
+- **视频 id 绑定（`src/extension.content.js`、`extension/douyin_hook.js`、`extension/site_hook.js`）**
+  - `currentDouyinAwemeId()` 先取 `?modal_id=` / `?aweme_id=`（`douyinModalClipId()`），再取 `awemeIdFromVideo(anchorVideo)` 等 DOM 推断。
+  - `douyin_hook.js` 的 `lpsAwemeId()` 在显式 `preferred` 之后立即优先读取 `modal_id` / `aweme_id`，之后才走 DOM/React/`lastApiAwemeId`。
+  - `site_hook.js` 的 `readDouyin()` 只要页面数据 `detail.aweme_id` 与请求的 `awemeId` 不一致就丢弃（含 `aweme_id` 为空的情况）；描述符缺少 `videoId` 时回填请求的 `awemeId`。
+  - `requestDescriptorTranscript()` 增加抖音守卫：仅接受 `site === 'douyin'`，`videoId` 与绑定的 `awemeId` 一致，`duration` 与预期时长相差不超过 3 秒，否则直接返回 `null`；不再转写 `sniffed` 回退。
+  - `fallbackMseOwner()` 改为仅当音频 SourceBuffer owner 唯一时才回退，多 owner 返回 `0`（返回空分片）而不是借邻居音轨。
+  - 保留 `state.douyinAnchorBlob` 与 `state.mseChunksPromise`：详情成功后不再丢弃 MSE 快照；MSE 重试只允许使用与快照相同的 `blob:` 地址，实时播放器已切到下一条时不重试。
+  - `mediaDuration` 改用 `finiteDuration(...)`，避免候选/播放器时长为 `NaN` 时跳过 `douyinDetailBoundId` 的时长校验。
+- **耗时收敛（`src/extension.content.js`、`extension/background.js`）**
+  - 页内详情 `requestDouyinDetail` 超时 9s → 6s；后台兜底 `requestDouyinBackgroundDetail` 16s → 8s，并携带 `fast: true`。
+  - `requestDouyinResolve(url, options)` 支持快速模式（9s 上限）；`ldp:resolveDouyin` 透传 `fast`。
+  - `resolveDouyinShare(input, options)`：`resolveDouyinApi` 与 `resolveDouyinItemInfo` 并行（快速模式各 4s，普通 9s）；已有 `/video/<id>` 时不再重复抓短链页；快速模式跳过分享页 HTML；`resolveDouyinViaTab` 快速模式只查 1 个已有标签页、1 次尝试，并且不新建隐藏标签页（避免 22s 等待）。
+  - 详情返回的纯音频候选转写加 90s 上限；抖音直链视频立即转写 90s → 65s；抖音描述符兜底 `2 个源 × 90s` → `1 个源 × 45s`。
+
+### 验证
+
+- `test/douyin_jingxuan_summary.test.js`：`verifiedDescriptor()` 增加 `videoId`/`duration`、`descriptorRun` 的 location 增加 `hostname`；原“未验证 sniffed 回退试 1 个源 60s”改为“抖音永不转写 sniffed 回退”；新增“另一个 id / 时长不符 / 非 douyin 站点的描述符被拒绝”“`currentDouyinAwemeId` 优先 `modal_id`”“抖音兜底链路超时上限”测试；MSE 重试断言补充快照保留与邻居 blob 守卫。
+- `test/douyin_jingxuan_audio_recovery.test.js`：新增“多音频 owner 时未映射 blob URL 返回空分片”“`?modal_id=` 优先于 DOM 属性”。
+- `test/markdown_bilibili.test.js`：同步 `lpsAwemeId` 中 `modal_id` 优先的源码断言。
+- `python tools/build_content.py --check`、`python tools/build_settings_schema.py --check` 通过；`npm run verify` 全量 **647/647** 通过。
+- 说明：抖音精选流需要登录态与真实播放环境，本轮修复以链路审查与沙箱/单元测试验证，未在真实账号下跑线上端到端。
+- 版本号升至 `5.3.65`（`README.md`、`package.json`、`extension/manifest.json`、`test/i18n_static.test.js`），并打包 `dist/LinkDrag-v5.3.65.zip`。
+
 ## v5.3.64 — 修复抖音精选页面视频总结“没有拿到可用音轨”与总结章节过碎（2026-12-27）
 
 ### 根因

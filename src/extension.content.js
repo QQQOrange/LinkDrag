@@ -15092,6 +15092,13 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
   }
 
   function currentDouyinAwemeId(anchorVideo) {
+    // ?modal_id= / ?aweme_id= is written by Douyin when an in-feed clip opens
+    // in the overlay and names exactly that clip.  It must outrank the DOM /
+    // React heuristics below: on /jingxuan the player's ancestors can carry
+    // React props for the whole preloaded feed, and returning another card's
+    // aweme id made the summary fetch (and transcribe) a different video.
+    const modalClipId = douyinModalClipId();
+    if (modalClipId) return modalClipId;
     // The clicked player is the strongest signal.  Recommendation feeds keep
     // the URL and page data on the previous clip, so never let them win over
     // the exact <video> the user pressed.
@@ -15203,7 +15210,10 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
         clearTimeout(timer);
         resolve(value || null);
       };
-      const timer = setTimeout(() => finish(null), 16000);
+      // Summary fallback: the user is already looking at the spinner.  Give
+      // the background resolver a short budget and forbid it from opening a
+      // fresh Douyin tab, which used to add 20-40 s before MSE/cloning ran.
+      const timer = setTimeout(() => finish(null), 8000);
       const cleanList = list => {
         const out = [];
         for (const value of Array.isArray(list) ? list : []) {
@@ -15214,7 +15224,7 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
         return out;
       };
       try {
-        Promise.resolve(requestDouyinResolve('https://www.douyin.com/video/' + id)).then(result => {
+        Promise.resolve(requestDouyinResolve('https://www.douyin.com/video/' + id, { fast: true })).then(result => {
           if (!result || !result.ok) { finish(null); return; }
           const audio = cleanList([].concat(Array.isArray(result.audio) ? result.audio : [], Array.isArray(result.audioUrls) ? result.audioUrls : []));
           const video = cleanList([].concat(Array.isArray(result.video) ? result.video : [], Array.isArray(result.urls) ? result.urls : [], result.url ? [result.url] : []));
@@ -15285,7 +15295,7 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
           duration: Math.max(0, Number(event.data.duration) || 0)
         } : null);
       };
-      const timer = setTimeout(() => finish(null), 9000);
+      const timer = setTimeout(() => finish(null), 6000);
       window.addEventListener('message', onMessage);
       try {
         if (anchorVideo && anchorVideo.setAttribute) {
@@ -15297,14 +15307,16 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     });
   }
 
-  function requestDouyinResolve(url) {
+  function requestDouyinResolve(url, options) {
+    const fast = !!(options && options.fast);
     return new Promise(resolve => {
       let settled = false;
       const finish = value => { if (settled) return; settled = true; clearTimeout(timer); resolve(value); };
-      const timer = setTimeout(() => finish({ ok: false, reason: 'timeout', detail: '抖音解析超过 35 秒没有返回' }), 35000);
+      const limitMs = fast ? 9000 : 35000;
+      const timer = setTimeout(() => finish({ ok: false, reason: 'timeout', detail: '抖音解析超过 ' + Math.round(limitMs / 1000) + ' 秒没有返回' }), limitMs);
       if (!EXT || !EXT.runtime || !EXT.runtime.sendMessage) { finish({ ok: false, reason: 'no-runtime' }); return; }
       try {
-        EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:resolveDouyin', url }, response => {
+        EXT.runtime.sendMessage({ namespace: 'LPS_EXT', type: 'ldp:resolveDouyin', url, fast }, response => {
           try { void EXT.runtime.lastError; } catch (e) { /* ignore */ }
           finish(response || { ok: false, reason: 'no-response' });
         });
@@ -15552,6 +15564,19 @@ async function requestDescriptorTranscript(item, expectedDuration, maxAttempts, 
     descriptor = await requestSiteDescriptor(item, Object.assign({ force: true }, /^\d{10,}$/.test(boundId) ? { videoId: boundId } : {}));
   } catch (e) { return null; }
   if (!descriptor || !descriptor.ok) return null;
+  const descriptorDouyin = /douyin\.com|iesdouyin\.com/i.test(String(location.hostname || ''));
+  if (descriptorDouyin) {
+    // Never transcribe a page-wide sniffed fallback on Douyin: /jingxuan
+    // preloads neighbouring clips, so an unbound URL is another video's audio.
+    // Only a Douyin descriptor whose clip id / duration match the clicked
+    // player is allowed to feed the summary.
+    if (String(descriptor.site || '') !== 'douyin') return null;
+    const descriptorId = String(descriptor.videoId || '').trim();
+    if (/^\d{10,}$/.test(boundId) && /^\d{10,}$/.test(descriptorId) && descriptorId !== boundId) return null;
+    const descriptorDuration = Number(descriptor.duration) || 0;
+    if (expectedDuration > 0 && descriptorDuration > 0
+      && Math.abs(descriptorDuration - expectedDuration) > 3) return null;
+  }
   // Prefer the independent audio stream: a 30-minute video MP4 can exceed the
   // offscreen download cap, while its audio track is a few megabytes.
   const sources = [];
@@ -22320,6 +22345,7 @@ function requestDouyinMseChunks(blobUrl) {
       // node.  This snapshot is still the clicked clip even if playback
       // advances while the detail is being fetched.
       const anchorBlob = String(anchorVideo && (anchorVideo.currentSrc || anchorVideo.src) || '');
+      state.douyinAnchorBlob = anchorBlob;
       state.mseChunksPromise = /^blob:/i.test(anchorBlob) ? requestDouyinMseChunks(anchorBlob) : null;
       let currentId = state.boundAwemeId || currentDouyinAwemeId(anchorVideo) || douyinModalClipId();
       if (!currentId) {
@@ -22357,7 +22383,7 @@ function requestDouyinMseChunks(blobUrl) {
       // music, not the spoken audio.  Use the real video stream (or the exact
       // player's MSE/audio request) and never substitute background music for
       // a missing voice track.  The reply must name the same aweme requested.
-      const mediaDuration = Number(candidate.duration) || Number(anchorVideo && anchorVideo.duration) || 0;
+      const mediaDuration = finiteDuration(candidate.duration) || finiteDuration(anchorVideo && anchorVideo.duration) || 0;
       const detailId = douyinDetailBoundId(detail, currentId, mediaDuration);
       if (detail && detailId && detail.audio && detail.audio.length) {
         // Prefer the audio-only DASH track returned by the detail API.  It is
@@ -22397,7 +22423,9 @@ function requestDouyinMseChunks(blobUrl) {
           candidate.boundAwemeId = currentId;
         }
       }
-      if (candidate.srcKind !== 'blob') state.mseChunksPromise = null;
+      // Keep the snapshot promise for the MSE step below: discarding it after
+      // a detail hit forced a second lookup against the live player, which by
+      // then might already be showing the next feed clip.
       if (item.ui && item.ui.mediaSource) item.ui.mediaSource.textContent = mediaSourceNote(state);
     }
     if (item.ui && item.ui.mediaDownload) {
@@ -22431,7 +22459,7 @@ function requestDouyinMseChunks(blobUrl) {
         const remote = await requestRemoteTranscript(candidate, seconds => {
           if (status) status.textContent = '正在远程转写音频…已等待 ' + seconds + ' 秒';
           updateSummaryLoading(item, 35, '正在远程转写音频…已等待 ' + seconds + ' 秒');
-        });
+        }, 90000);
         if (remote && remote.ok && remote.text) {
           payload = {
             kind: 'audio', transcript: remote.text, returnTranscript: true, prompt: aiConfig.mediaAudioPrompt || MEDIA_AUDIO_PROMPT,
@@ -22593,7 +22621,11 @@ function requestDouyinMseChunks(blobUrl) {
           // against the live player's current blob URL before giving up.
           if (!mseChunks.length) {
             const liveElement = candidate.element && candidate.element.isConnected ? candidate.element : anchorVideo;
-            const liveBlob = String(liveElement && (liveElement.currentSrc || liveElement.src) || '');
+            let liveBlob = String(liveElement && (liveElement.currentSrc || liveElement.src) || '');
+            // The feed reuses its <video> node: if currentSrc already moved to
+            // the next clip, asking for that blob URL would hand back another
+            // video's SourceBuffer bytes.  Only retry the exact snapshot URL.
+            if (state.douyinAnchorBlob && liveBlob && liveBlob !== state.douyinAnchorBlob) liveBlob = '';
             if (/^blob:/i.test(liveBlob)) {
               mseChunks = await requestDouyinMseChunks(liveBlob);
             }
@@ -22648,7 +22680,7 @@ function requestDouyinMseChunks(blobUrl) {
             if (!item || item.closed || state.cancelled || state.runToken !== runToken) return;
             if (status) status.textContent = '正在从抖音视频直链提取音轨…已等待 ' + seconds + ' 秒';
             updateSummaryLoading(item, 42 + Math.min(20, Math.round(seconds / 4)), '正在从抖音视频直链提取音轨…已等待 ' + seconds + ' 秒');
-          }, 90000);
+          }, 65000);
           if (state.cancelled || state.runToken !== runToken || item.closed) { state.busy = false; return; }
           if (directDouyin && directDouyin.ok && directDouyin.text) {
             audioTranscript = directDouyin.text;
@@ -22674,8 +22706,8 @@ function requestDouyinMseChunks(blobUrl) {
           && /douyin\.com|iesdouyin\.com/i.test(location.hostname)) {
           if (status) status.textContent = '正在从抖音直链提取音轨（无需录屏）…';
           updateSummaryLoading(item, 40, '正在从抖音直链提取音轨…');
-          const direct = await requestDescriptorTranscript(item, expectedDuration, 2, {
-            timeoutMs: 90000,
+          const direct = await requestDescriptorTranscript(item, expectedDuration, 1, {
+            timeoutMs: 45000,
             cancelled: () => !!state.cancelled || state.runToken !== runToken || !!item.closed,
             onSlow: seconds => {
               if (!item || item.closed || state.cancelled) return;

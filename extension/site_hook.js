@@ -1609,11 +1609,15 @@
           const fetched = await fetchDouyinDetail(awemeId);
           if (fetched) detail = fetched;
           else if (cached) detail = cached;
-          else if (detail && pageId && pageId !== awemeId) detail = null;
+          else if (detail && String(detail.aweme_id || '') !== awemeId) detail = null;
         }
       }
     }
     let descriptor = douyinDescriptor(detail, url);
+    if (descriptor && descriptor.ok && /^\d{10,}$/.test(awemeId)
+      && !/^\d{10,}$/.test(String(descriptor.videoId || ''))) {
+      descriptor.videoId = awemeId;
+    }
     // Attach the surrounding collection (mix) or the creator's video list so
     // the dialog offers "download all".  Missing helpers (isolated test
     // harnesses) simply skip this step.

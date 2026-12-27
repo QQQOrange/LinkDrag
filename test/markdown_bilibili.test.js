@@ -61,7 +61,8 @@ test('Bilibili uses the progressive MP4 endpoint for downloads', () => {
 });
 
 test('Douyin detail requests are bound to an explicit aweme id', () => {
-  assert.match(hook, /if \(preferred && \/\^\\d\{10,\}\$\/\.test\(String\(preferred\)\)\) return String\(preferred\);\s*\n\s*function idFromVideo/);
+  assert.match(hook, /if \(preferred && \/\^\\d\{10,\}\$\/\.test\(String\(preferred\)\)\) return String\(preferred\);/);
+  assert.match(hook, /function lpsAwemeId\(preferred\)[\s\S]{0,900}?modalMatch[\s\S]{0,200}?\n\s*function idFromVideo/);
   assert.match(source, /const explicitId = \/\^\\d\{10,\}\$\/\.test\(requested\) \? requested : currentDouyinAwemeId\(anchorVideo\)/);
   assert.match(source, /String\(value\.awemeId\) === String\(explicitId\)/);
   assert.match(source, /awemeId: explicitId \|\| ''/);

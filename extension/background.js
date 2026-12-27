@@ -1269,11 +1269,11 @@ function douyinResultFromDetail(detail) {
   };
 }
 
-async function resolveDouyinApi(videoId) {
+async function resolveDouyinApi(videoId, timeoutMs) {
   const apiUrl = 'https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=' + encodeURIComponent(videoId)
     + '&aid=6383&channel=channel_pc_web&detail_list=1';
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 9000);
+  const timer = setTimeout(() => controller.abort(), Math.max(1500, Number(timeoutMs) || 9000));
   let res;
   try {
     res = await fetch(apiUrl, {
@@ -1298,11 +1298,11 @@ async function resolveDouyinApi(videoId) {
   return result;
 }
 
-async function resolveDouyinItemInfo(videoId) {
+async function resolveDouyinItemInfo(videoId, timeoutMs) {
   const id = String(videoId || '');
   if (!/^\d{10,}$/.test(id)) return null;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 9000);
+  const timer = setTimeout(() => controller.abort(), Math.max(1500, Number(timeoutMs) || 9000));
   try {
     const res = await fetch(`https://www.iesdouyin.com/web/api/v2/aweme/iteminfo/?item_ids=${encodeURIComponent(id)}`, {
       credentials: 'include',
@@ -1575,8 +1575,9 @@ async function resolveDouyinDetailInTab(tabId, videoId, attempts) {
 // SameSite=Lax), so an extension-origin fetch gets 403 even though the URL is
 // public.  Use an already-open Douyin tab when possible; otherwise a
 // short-lived inactive tab makes the request and is closed in `finally`.
-async function resolveDouyinViaTab(videoId) {
+async function resolveDouyinViaTab(videoId, options) {
   const id = String(videoId || '');
+  const fast = !!(options && options.fast);
   if (!/^\d{10,}$/.test(id) || !chrome.tabs || !chrome.tabs.create || !chrome.scripting) return null;
   let created = null;
   try {
@@ -1584,10 +1585,13 @@ async function resolveDouyinViaTab(videoId) {
     try {
       existing = await chrome.tabs.query({ url: ['https://*.douyin.com/*', 'http://*.douyin.com/*'] });
     } catch (e) { existing = []; }
-    for (const tab of (existing || []).filter(tab => tab && tab.id && tab.status === 'complete').slice(0, 3)) {
-      const result = await resolveDouyinDetailInTab(tab.id, id, 2);
+    for (const tab of (existing || []).filter(tab => tab && tab.id && tab.status === 'complete').slice(0, fast ? 1 : 3)) {
+      const result = await resolveDouyinDetailInTab(tab.id, id, fast ? 1 : 2);
       if (result && result.ok) return result;
     }
+    // Summary fallback is latency-sensitive: opening an inactive /video/<id>
+    // tab and waiting for it used to add 20-40 s while the spinner was up.
+    if (fast) return { ok: false, reason: 'no-media', detail: '现有抖音标签页没有返回视频详情' };
     created = await chrome.tabs.create({ url: 'https://www.douyin.com/video/' + id, active: false });
     if (!created || !created.id) return null;
     await waitForTabComplete(created.id, 22000);
@@ -1601,45 +1605,50 @@ async function resolveDouyinViaTab(videoId) {
   }
 }
 
-async function resolveDouyinShare(input) {
+async function resolveDouyinShare(input, options) {
   const source = String(input || '').trim();
   if (!/^https?:\/\//i.test(source)) return { ok: false, reason: 'invalid-url' };
+  const fast = !!(options && options.fast);
   const mobileUA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
+  const apiTimeoutMs = fast ? 4000 : 9000;
   let apiTried = false;
   try {
     const directId = source.match(/\/(?:video|note)\/(\d+)/i);
     if (directId) {
       apiTried = true;
-      try {
-        const apiResult = await resolveDouyinApi(directId[1]);
-        if (apiResult && apiResult.url) return apiResult;
-      } catch (e) { /* fall through */ }
-      try {
-        const itemResult = await resolveDouyinItemInfo(directId[1]);
-        if (itemResult && itemResult.url) return itemResult;
-      } catch (e) { /* fall through */ }
+      // Both endpoints answer independently; racing them halves the worst
+      // case from 18 s to 9 s (4 s in the summary fallback).
+      const [apiResult, itemResult] = await Promise.all([
+        Promise.resolve().then(() => resolveDouyinApi(directId[1], apiTimeoutMs)).catch(() => null),
+        Promise.resolve().then(() => resolveDouyinItemInfo(directId[1], apiTimeoutMs)).catch(() => null)
+      ]);
+      const direct = [apiResult, itemResult].find(item => item && item.url);
+      if (direct) return direct;
     }
-    const shortRes = await fetch(source, { redirect: 'follow', headers: { 'User-Agent': mobileUA } });
-    const finalUrl = shortRes.url || source;
-    const idMatch = finalUrl.match(/\/(?:video|note)\/(\d+)/i) || source.match(/\/(?:video|note)\/(\d+)/i);
-    if (!idMatch) return { ok: false, reason: 'invalid-url', detail: '无法从分享链接识别视频 ID' };
+    let idMatch = directId;
+    if (!idMatch) {
+      const shortRes = await fetch(source, { redirect: 'follow', headers: { 'User-Agent': mobileUA } });
+      const finalUrl = shortRes.url || source;
+      idMatch = finalUrl.match(/\/(?:video|note)\/(\d+)/i) || source.match(/\/(?:video|note)\/(\d+)/i);
+      if (!idMatch) return { ok: false, reason: 'invalid-url', detail: '无法从分享链接识别视频 ID' };
+    }
     // Direct detail API first: it returns the complete play_addr / bit_rate
     // list, including the audio-bearing MP4, without needing a share page.
     if (!apiTried) {
-      try {
-        const apiResult = await resolveDouyinApi(idMatch[1]);
-        if (apiResult && apiResult.url) return apiResult;
-      } catch (e) { /* share-page fallback below */ }
-      try {
-        const itemResult = await resolveDouyinItemInfo(idMatch[1]);
-        if (itemResult && itemResult.url) return itemResult;
-      } catch (e) { /* share-page fallback below */ }
+      const [apiResult, itemResult] = await Promise.all([
+        Promise.resolve().then(() => resolveDouyinApi(idMatch[1], apiTimeoutMs)).catch(() => null),
+        Promise.resolve().then(() => resolveDouyinItemInfo(idMatch[1], apiTimeoutMs)).catch(() => null)
+      ]);
+      const direct = [apiResult, itemResult].find(item => item && item.url);
+      if (direct) return direct;
     }
     // The mobile share page used to embed the complete `videoInfoRes`; current
     // builds only ship layout metadata, so this is a compatibility path rather
     // than the primary resolver.
     let shareFailure = null;
-    try {
+    // The summary fallback cannot wait for a page HTML fetch that current
+    // Douyin builds no longer populate with play_addr; go straight to tabs.
+    if (!fast) try {
       const pageUrl = 'https://www.iesdouyin.com/share/video/' + idMatch[1];
       const res = await fetch(pageUrl, { redirect: 'follow', headers: { 'User-Agent': mobileUA, Referer: 'https://www.iesdouyin.com/' } });
       if (!res.ok) throw new Error('抖音分享页 HTTP ' + res.status);
@@ -1675,7 +1684,7 @@ async function resolveDouyinShare(input) {
     }
     // The share page no longer contains play_addr.  Fetch the detail from a
     // first-party tab so SameSite cookies and page context are present.
-    const viaTab = await resolveDouyinViaTab(idMatch[1]);
+    const viaTab = await resolveDouyinViaTab(idMatch[1], { fast });
     if (viaTab && viaTab.ok) return viaTab;
     return {
       ok: false,
@@ -3836,7 +3845,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (type === 'ldp:resolveDouyin') {
-    resolveDouyinShare(message.url).then(sendResponse, () => sendResponse({ ok: false, reason: 'network' }));
+    resolveDouyinShare(message.url, { fast: !!message.fast }).then(sendResponse, () => sendResponse({ ok: false, reason: 'network' }));
     return true;
   }
 

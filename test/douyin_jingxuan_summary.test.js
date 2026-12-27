@@ -22,6 +22,7 @@ const ROOT = path.resolve(__dirname, '..');
 const CONTENT = fs.readFileSync(path.join(ROOT, 'src', 'extension.content.js'), 'utf8');
 const DOUYIN_HOOK = fs.readFileSync(path.join(ROOT, 'extension', 'douyin_hook.js'), 'utf8');
 const SITE_HOOK = fs.readFileSync(path.join(ROOT, 'extension', 'site_hook.js'), 'utf8');
+const BACKGROUND = fs.readFileSync(path.join(ROOT, 'extension', 'background.js'), 'utf8');
 
 const AWEME = '7705023120167456035';
 
@@ -29,6 +30,8 @@ function verifiedDescriptor() {
   return {
     ok: true,
     site: 'douyin',
+    videoId: AWEME,
+    duration: 60,
     pageUrl: 'https://www.douyin.com/jingxuan',
     options: [
       { id: 'v1080', kind: 'video', height: 1080, video: { url: 'https://cdn.test/1080.mp4' } },
@@ -53,7 +56,7 @@ function descriptorRun(options) {
       remoteCalls.push({ url: candidate.url, timeoutMs });
       return typeof opts.remote === 'function' ? opts.remote(candidate, remoteCalls.length) : null;
     },
-    { href: 'https://www.douyin.com/jingxuan' },
+    { href: 'https://www.douyin.com/jingxuan', hostname: 'www.douyin.com' },
     currentId,
     modalId
   );
@@ -90,7 +93,7 @@ test('the descriptor request recovers the id from the anchor or modal query', as
   assert.equal(fromModal.siteCalls[0].videoId, AWEME);
 });
 
-test('an unverified sniffed fallback tries one source with a short timeout', async () => {
+test('unbound sniffed fallback descriptors are never transcribed on Douyin', async () => {
   const sniffed = {
     ok: true,
     site: 'sniffed',
@@ -99,8 +102,24 @@ test('an unverified sniffed fallback tries one source with a short timeout', asy
   };
   const { run, remoteCalls } = descriptorRun({ descriptor: sniffed, remote: () => null });
   await run({ mediaState: { boundAwemeId: AWEME } }, 60, 3);
-  assert.equal(remoteCalls.length, 1);
-  assert.equal(remoteCalls[0].timeoutMs, 60000);
+  assert.equal(remoteCalls.length, 0, 'feed-wide sniffed URLs may belong to neighbouring clips');
+});
+
+test('a descriptor for another clip or with a mismatched duration is rejected', async () => {
+  const otherClip = Object.assign(verifiedDescriptor(), { videoId: AWEME + '9' });
+  const mismatchedId = descriptorRun({ descriptor: otherClip, remote: () => null });
+  await mismatchedId.run({ mediaState: { boundAwemeId: AWEME } }, 60, 3);
+  assert.equal(mismatchedId.remoteCalls.length, 0);
+
+  const otherDuration = Object.assign(verifiedDescriptor(), { duration: 180 });
+  const mismatchedDuration = descriptorRun({ descriptor: otherDuration, remote: () => null });
+  await mismatchedDuration.run({ mediaState: { boundAwemeId: AWEME } }, 60, 3);
+  assert.equal(mismatchedDuration.remoteCalls.length, 0);
+
+  const foreignSite = Object.assign(verifiedDescriptor(), { site: 'sniffed' });
+  const wrongSite = descriptorRun({ descriptor: foreignSite, remote: () => null });
+  await wrongSite.run({ mediaState: { boundAwemeId: AWEME } }, 60, 3);
+  assert.equal(wrongSite.remoteCalls.length, 0);
 });
 
 test('a verified descriptor keeps the full timeout and stops when cancelled', async () => {
@@ -199,7 +218,10 @@ test('Douyin bound audio candidates require the same aweme or the anchor element
 
 test('MSE retries the live player and audio chunks survive video appends', () => {
   assert.match(CONTENT, /let mseChunks = state\.mseChunksPromise/);
-  assert.match(CONTENT, /if \(!mseChunks\.length\) \{[\s\S]{0,450}?requestDouyinMseChunks\(liveBlob\)/);
+  assert.match(CONTENT, /if \(!mseChunks\.length\) \{[\s\S]{0,800}?requestDouyinMseChunks\(liveBlob\)/);
+  assert.doesNotMatch(CONTENT, /if \(candidate\.srcKind !== 'blob'\) state\.mseChunksPromise = null/);
+  assert.match(CONTENT, /state\.douyinAnchorBlob = anchorBlob/);
+  assert.match(CONTENT, /if \(state\.douyinAnchorBlob && liveBlob && liveBlob !== state\.douyinAnchorBlob\) liveBlob = '';/);
   assert.match(DOUYIN_HOOK, /var MSE_AUDIO_MAX_BYTES = 24 \* 1024 \* 1024;/);
   assert.match(DOUYIN_HOOK, /var MSE_VIDEO_MAX_BYTES = 48 \* 1024 \* 1024;/);
   assert.match(DOUYIN_HOOK, /var isAudioChunk = \/audio\/i\.test\(mime\);/);
@@ -210,6 +232,30 @@ test('the MAIN-world hook shares the active clip id with site_hook', () => {
   assert.match(DOUYIN_HOOK, /window\.__LPS_DOUYIN_LAST_AWEME_ID__ = value/);
   assert.match(SITE_HOOK, /window\.__LPS_DOUYIN_LAST_AWEME_ID__/);
   assert.match(SITE_HOOK, /if \(\/\^\\d\{10,\}\$\/\.test\(lastId\)\) awemeId = lastId;/);
+});
+
+test('currentDouyinAwemeId trusts ?modal_id over stale DOM ids', () => {
+  const body = functionSlice(CONTENT, 'currentDouyinAwemeId');
+  // eslint-disable-next-line no-new-func
+  const run = new Function('douyinModalClipId', 'awemeIdFromVideo', 'location', 'document',
+    body + '\nreturn currentDouyinAwemeId;')(
+    () => AWEME,
+    () => '1111111111111111111',
+    { pathname: '/jingxuan', search: '?modal_id=' + AWEME },
+    { querySelector: () => null, querySelectorAll: () => [] }
+  );
+  assert.equal(run({}), AWEME);
+});
+
+test('the Douyin summary fallback chain is bounded', () => {
+  // Detail lookups: 6 s in-page, 8 s background (no new tab).
+  assert.match(CONTENT, /const timer = setTimeout\(\(\) => finish\(null\), 6000\);/);
+  assert.match(CONTENT, /const timer = setTimeout\(\(\) => finish\(null\), 8000\);/);
+  assert.match(CONTENT, /requestDouyinResolve\('https:\/\/www\.douyin\.com\/video\/' \+ id, \{ fast: true \}\)/);
+  assert.match(BACKGROUND, /resolveDouyinShare\(message\.url, \{ fast: !!message\.fast \}\)/);
+  assert.match(BACKGROUND, /if \(fast\) return \{ ok: false, reason: 'no-media', detail: '现有抖音标签页没有返回视频详情' \};/);
+  // One descriptor source, 45 s cap instead of two 90 s downloads.
+  assert.match(CONTENT, /requestDescriptorTranscript\(item, expectedDuration, 1, \{\s*timeoutMs: 45000/);
 });
 
 test('the summary watchdog uses the real run token', () => {

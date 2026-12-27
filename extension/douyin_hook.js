@@ -40,23 +40,19 @@
   }
   // When the requested blob URL was created before this hook patched
   // createObjectURL (or by a wrapper class), fall back to the SourceBuffer
-  // owner that is actively appending audio: a single owner is unambiguous,
-  // multiple owners only borrow the newest active one.
+  // owner that is actively appending audio.  Only a single owner is
+  // unambiguous: the feed preloads several players, and picking the newest
+  // owner summarized a neighbouring clip instead of the clicked one.
   function fallbackMseOwner() {
     var owners = Object.create(null);
-    var latestOwner = 0;
-    var latestAt = 0;
     for (var i = 0; i < mseChunks.length; i++) {
       var chunk = mseChunks[i];
       if (!/audio/i.test(String(chunk.mime || ''))) continue;
       owners[chunk.owner] = true;
-      if ((Number(chunk.at) || 0) >= latestAt) { latestAt = Number(chunk.at) || 0; latestOwner = chunk.owner; }
     }
     var ids = Object.keys(owners);
-    if (!ids.length) return 0;
-    if (ids.length === 1) return Number(ids[0]) || 0;
-    if (latestOwner && Date.now() - latestAt < 30000) return latestOwner;
-    return 0;
+    if (ids.length !== 1) return 0;
+    return Number(ids[0]) || 0;
   }
   function setLastApiAwemeId(id) {
     var value = String(id || '');
@@ -850,6 +846,13 @@ function generate_a_bogus(url_search_params, user_agent) {
     // it from the exact clicked player and refuses any other id in the reply,
     // so falling back to DOM/URL heuristics here only added risk.
     if (preferred && /^\d{10,}$/.test(String(preferred))) return String(preferred);
+    // An open overlay writes the clip it shows into ?modal_id= / ?aweme_id=.
+    // That explicit parameter outranks DOM / React heuristics, which can pick
+    // up a preloaded neighbour from a feed container's props.
+    try {
+      var modalMatch = location.search.match(/[?&](?:modal_id|aweme_id)=(\d{10,})/);
+      if (modalMatch) return modalMatch[1];
+    } catch (e) { /* ignore */ }
     function idFromVideo(video) {
       if (!video) return '';
       var attrNames = ['data-aweme-id', 'data-awemeid', 'data-video-id', 'data-videoid', 'data-item-id', 'data-itemid', 'data-vid', 'data-e2e-vid', 'data-id'];

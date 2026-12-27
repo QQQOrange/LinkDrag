@@ -178,6 +178,34 @@ test('MSE capture keeps the init segment and recovers chunks for an unmapped blo
   const fallback = posted.find(message => message.source === 'LPS_DOUYIN_MSE_RESULT' && message.id === 'mse-2');
   assert.ok(fallback);
   assert.equal(fallback.chunks.length, reply.chunks.length);
+
+  // Once a second audio owner exists, an unmapped blob URL is ambiguous:
+  // returning either player's SourceBuffer could voice another clip.
+  const other = new sandbox.MediaSource();
+  const otherBlob = sandbox.URL.createObjectURL(other);
+  assert.match(otherBlob, /^blob:/);
+  other.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"').appendBuffer(new Uint8Array([4, 5, 6]).buffer);
+  deliver({ source: 'LPS_DOUYIN_MSE_REQUEST', id: 'mse-3', blobUrl: 'blob:still-unmapped', token: 'tok' });
+  const ambiguous = posted.find(message => message.source === 'LPS_DOUYIN_MSE_RESULT' && message.id === 'mse-3');
+  assert.ok(ambiguous);
+  assert.equal(ambiguous.chunks.length, 0, 'ambiguous blob URLs must not borrow a neighbour audio track');
+});
+
+test('the ?modal_id parameter outranks DOM ids for the opened clip', () => {
+  const video = {
+    tagName: 'VIDEO',
+    getAttribute: name => (name === 'data-e2e-vid' ? '1111111111111111111' : null),
+    attributes: [],
+    className: '',
+    outerHTML: '<video></video>',
+    parentElement: null,
+    querySelectorAll: () => []
+  };
+  const { posted, deliver } = loadHook({ marked: video, videos: [video], search: '?modal_id=' + AWEME });
+  deliver({ source: 'LPS_DOUYIN_ID_REQUEST', id: 'req-modal', token: 'tok-modal' });
+  const reply = posted.find(message => message.source === 'LPS_DOUYIN_ID_RESULT' && message.id === 'req-modal');
+  assert.ok(reply);
+  assert.equal(reply.awemeId, AWEME);
 });
 
 test('extractAudioFromMseChunks tries every audio group until one decodes', async () => {
