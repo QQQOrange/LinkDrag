@@ -75,7 +75,7 @@ test('content accepts a server detail id that matches the canonical video page',
 
 test('canonical video pages request detail even without a DOM id', () => {
   assert.match(content, /canonicalVideoPage = \/\\\/video\\\/\\d\+\/\.test\(location\.pathname\)/);
-  assert.match(content, /const detail = await requestDouyinDetail\(currentId, anchorVideo\);/);
+  assert.match(content, /let detail = await requestDouyinDetail\(currentId, anchorVideo\);/);
   assert.match(content, /currentDouyinAwemeId\(anchorVideo\) \|\| douyinModalClipId\(\)/);
 });
 

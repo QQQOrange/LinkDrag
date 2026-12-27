@@ -6,6 +6,10 @@
   const deps = window.__LPS_SF_DEPS__;
   if (!deps) return;
   const { toast, findActiveVideoElement, collectSummaryHeadings } = deps;
+  // Upper bound on chapter cards in a video/audio summary.  Beyond this the
+  // smallest adjacent chapters are merged so a fine-grained model output never
+  // turns the summary into a long stack of one-line cards.
+  const MAX_SUMMARY_CHAPTERS = 5;
 
   function summaryTimeText(seconds) {
     const raw = Number(seconds);
@@ -379,11 +383,13 @@
     let made = 0;
     let overview = null;
     let chapter = null;
+    const chapters = [];
     for (const node of blocks) {
       if (startsChapter(node)) {
         chapter = makeCard('summary-segment');
         out.insertBefore(chapter, node);
         chapter.appendChild(node);
+        chapters.push(chapter);
         made += 1;
         continue;
       }
@@ -396,6 +402,33 @@
         overview.appendChild(node);
       } else {
         chapter.appendChild(node);
+      }
+    }
+    // Models still tend to emit one ## chapter per bullet even when asked for
+    // a few coarse chapters, which made the summary look fragmented.  Merge
+    // the smallest adjacent chapter cards until at most MAX_SUMMARY_CHAPTERS
+    // remain (their headings stay inside the merged card in reading order, so
+    // TOC and timeline chips keep working).  Re-running this pass is stable
+    // because the cards are flattened and rebuilt identically above.
+    if (chapters.length > MAX_SUMMARY_CHAPTERS) {
+      const weightOf = card => String((card && card.textContent) || '').trim().length;
+      while (chapters.length > MAX_SUMMARY_CHAPTERS) {
+        let bestIndex = 0;
+        let bestWeight = Infinity;
+        for (let i = 0; i < chapters.length - 1; i += 1) {
+          const total = weightOf(chapters[i]) + weightOf(chapters[i + 1]);
+          if (total < bestWeight) { bestWeight = total; bestIndex = i; }
+        }
+        const keep = chapters[bestIndex];
+        const drop = chapters[bestIndex + 1];
+        for (const child of Array.from(drop.childNodes)) {
+          if (child.nodeType !== 1) continue;
+          if (hasClass(child, 'summary-overview-head')) continue;
+          keep.appendChild(child);
+        }
+        if (drop.parentNode) drop.parentNode.removeChild(drop);
+        chapters.splice(bestIndex + 1, 1);
+        made -= 1;
       }
     }
     return made;

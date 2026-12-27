@@ -1,5 +1,38 @@
 # 变更记录
 
+## v5.3.64 — 修复抖音精选页面视频总结“没有拿到可用音轨”与总结章节过碎（2026-12-27）
+
+### 根因
+
+- **抖音精选（`/jingxuan`）拿不到当前视频 id**：推荐流地址栏没有 `aweme_id` / `modal_id`，服务端返回的 HTML 也不含 feed 数据；内容脚本 `currentId` 为空，`requestDouyinDetail` 只能匿名请求（或被绑定校验拒绝），详情超时/失败后又没有后台兜底。
+- **MSE 音频分片重建失败**：`douyin_hook.js` 只在 `URL.createObjectURL` 被补丁后创建的 MediaSource 上记录 blob URL→owner 映射；在钩子注入前或由包装类创建的播放器，blob URL 查不到 owner 会直接返回空分片。`appendBuffer` 按同类 FIFO 逐出，还会把每个 SourceBuffer 的首个 fMP4 初始化分片（ftyp/moov）挤掉，剩余分片无法解码。`extractAudioFromMseChunks` 又只尝试第一个音频分组，分组是旧/静音音轨时直接失败；MSE blob 也无法被 `createBackgroundVideo` 重新加载，最终报“没有拿到可用音轨”。
+- **详情已给直链视频却仍绕回 MSE**：详情接口只返回视频 MP4（无独立音轨）时，抖音分支仍继续走站点描述符与 MSE 路径，拖到超时。
+- **总结章节过碎**：`SUMMARY_OVERVIEW_PROMPT` 与 `extension/background.js` 默认模板一边写“一般 3–8 段”，一边要求“每个独立段落和每个要点（列表项）开头都标 `[mm:ss]`”并覆盖全时长，诱导模型给每个要点/短句都加一个 `##` 标题；`structureSummaryCards` 对每个 H1/H2 都无条件生成一张 `summary-segment` 卡片。
+
+### 修复
+
+- **`extension/douyin_hook.js`**
+  - 新增 `LPS_DOUYIN_ID_REQUEST` / `LPS_DOUYIN_ID_RESULT` 通道：内容脚本可请钩子对标记的播放器 `[data-lps-current-video]` 解析 aweme id。
+  - `lpsAwemeId()` 增加 `idFromLinks()`：沿播放器向上查找卡片内唯一的 `/video/<id>`（或 `/note/<id>`）链接；标记播放器解析失败时仍会继续扫描页面其它 `<video>`。
+  - 新增 `isMediaSourceLike()`（识别 MediaSource 子类/包装类）与 `fallbackMseOwner()`（blob URL 无映射时回退到唯一或最近 30 秒内活跃的音频 SourceBuffer owner）。
+  - `appendBuffer` 捕获 fMP4 init 分片并标记 `init: true`，逐出时先丢非 init 分片，保证首分片不被挤掉。
+- **`src/extension.content.js`**
+  - 新增 `requestDouyinAwemeId()`（1.6s 超时，校验 id + token，结束后清理标记）。
+  - `startMediaSummary` 抖音分支进入时先做 MSE 快照，再取 `state.boundAwemeId || currentDouyinAwemeId || douyinModalClipId()`，为空时向钩子请求 id；页面详情失败且已有 id 时回退 `requestDouyinBackgroundDetail()`（`ldp:resolveDouyin`，16s 超时，过滤非安全/重复 URL、最多 12 条，后台秒级时长规范为毫秒并回传 `awemeId` 供绑定校验）。
+  - 详情返回的音频/视频候选补上 `referer: 'https://www.douyin.com/'`；抖音详情给出直链视频但无独立音轨时，立即用 `requestRemoteTranscript`（90s、110MB）直连转写，不再绕回描述符 / MSE。
+  - 重写 `extractAudioFromMseChunks()`：按 `id|mime` 分组，音频组优先并按字节数从大到小逐组解码；某组静音或解码失败会继续尝试下一组，每个 `AudioContext` 用完即关闭。
+- **总结章节收敛**
+  - `src/extension.content.js` 的 `SUMMARY_OVERVIEW_PROMPT` 与 `extension/background.js` 默认 `videoPrompt` / `timeRule` 同步收紧：章节要少而粗（短视频 2–3 段、普通视频 3–5 段、长视频最多 6 段），同一话题下的多个要点、步骤和例子必须合并到同一段，明确禁止把每个要点、列表项或每一两句单独设为 `##` 标题，禁止输出 `###` 子标题；移除“一般 3–8 段”。
+  - `extension/ai-summary-format.js` 新增 `MAX_SUMMARY_CHAPTERS = 5`：章节卡超过 5 张时，每轮合并正文总字数最少的相邻两张章节卡，合并后标题与时间 chip 仍按阅读顺序保留在卡片内，重跑保持幂等，侧边目录/时间跳转不受影响。
+
+### 验证
+
+- 新增 `test/douyin_jingxuan_audio_recovery.test.js` 7 项：VM 沙箱执行真实 `douyin_hook.js`，覆盖卡片链接解析 id、标记属性优先、MSE init 分片保留、未映射 blob URL 的 owner 回退；并测试 `extractAudioFromMseChunks` 逐组尝试（失败组不阻塞）、后台详情秒→毫秒与 URL 过滤去重、`requestDouyinAwemeId` 的 token/id 校验与标记清理；其余两个既有断言随 `const detail` → `let detail` 同步更新（`test/douyin_jingxuan_summary.test.js`、`test/douyin_mse.test.js`）。
+- `test/summary_overview_cards.test.js` 新增 1 项：9 个零碎章节经 `decorateSummaryTimestamps` 合并为“概览 + 5 张章节卡”，9 个标题与时间 chip 全部保留且重跑仍为 6 张卡；`test/summary_full_timeline_order.test.js` 增补“章节要少而粗 / 禁止逐条设 ## 标题 / 无 3–8 段”的提示词断言。
+- `python tools/build_content.py --check`、`python tools/build_settings_schema.py --check` 通过；`npm run verify` 全量 **643/643** 通过。
+- 说明：抖音精选流需要登录态与真实播放环境，本轮修复以代码链路审查与上述沙箱行为测试验证，未在真实账号下跑线上端到端。
+- 版本号升至 `5.3.64`（`README.md`、`package.json`、`extension/manifest.json`、`test/i18n_static.test.js`），并打包 `dist/LinkDrag-v5.3.64.zip`。
+
 ## v5.3.63 — 修复 X/Twitter 钩子崩溃导致仍旧不能选画质、下载无声音（2026-12-27）
 
 ### 根因（`extension/site_hook.js`）

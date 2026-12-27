@@ -175,10 +175,15 @@ test('modal_id and aweme_id parameters resolve the opened clip id', () => {
 });
 
 test('the /jingxuan summary always tries the bound detail lookup', () => {
-  assert.match(CONTENT, /const detail = await requestDouyinDetail\(currentId, anchorVideo\);/);
+  assert.match(CONTENT, /let detail = await requestDouyinDetail\(currentId, anchorVideo\);/);
   assert.match(CONTENT, /currentDouyinAwemeId\(anchorVideo\) \|\| douyinModalClipId\(\)/);
   assert.match(CONTENT, /function douyinModalClipId\(\)/);
   assert.match(CONTENT, /state\.boundAwemeId = detailId;/);
+  // When the in-page detail request fails but the hook resolved the id, fall
+  // back to the background resolver before MSE/cloning.
+  assert.match(CONTENT, /if \(!detail && currentId\) \{[\s\S]{0,600}?requestDouyinBackgroundDetail\(currentId\)/);
+  // A verified direct video URL (no audio-only track) is transcribed directly.
+  assert.match(CONTENT, /isDouyinPage && candidate\.kind === 'video' && candidate\.url && \/\^https\?:\/i\.test\(candidate\.url\)[\s\S]{0,1200}?requestRemoteTranscript\(\{/);
 });
 
 test('blob players never borrow another clip audio request', () => {

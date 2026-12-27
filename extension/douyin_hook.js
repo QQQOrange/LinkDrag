@@ -26,6 +26,38 @@
   var mseSourceSeq = 0;
   var mseBufferSeq = 0;
   var mseBlobOwners = Object.create(null);
+  function isMediaSourceLike(object) {
+    if (!object || typeof object !== 'object') return false;
+    try {
+      if (typeof MediaSource !== 'undefined' && object instanceof MediaSource) return true;
+      if (typeof ManagedMediaSource !== 'undefined' && object instanceof ManagedMediaSource) return true;
+      // Some players wrap or subclass the MediaSource; duck-typing keeps the
+      // blob URL mapped to its owner so audio chunks are never dropped as
+      // "unknown owner".
+      if (typeof object.addSourceBuffer === 'function' && typeof object.endOfStream === 'function') return true;
+    } catch (e) { /* ignore */ }
+    return false;
+  }
+  // When the requested blob URL was created before this hook patched
+  // createObjectURL (or by a wrapper class), fall back to the SourceBuffer
+  // owner that is actively appending audio: a single owner is unambiguous,
+  // multiple owners only borrow the newest active one.
+  function fallbackMseOwner() {
+    var owners = Object.create(null);
+    var latestOwner = 0;
+    var latestAt = 0;
+    for (var i = 0; i < mseChunks.length; i++) {
+      var chunk = mseChunks[i];
+      if (!/audio/i.test(String(chunk.mime || ''))) continue;
+      owners[chunk.owner] = true;
+      if ((Number(chunk.at) || 0) >= latestAt) { latestAt = Number(chunk.at) || 0; latestOwner = chunk.owner; }
+    }
+    var ids = Object.keys(owners);
+    if (!ids.length) return 0;
+    if (ids.length === 1) return Number(ids[0]) || 0;
+    if (latestOwner && Date.now() - latestAt < 30000) return latestOwner;
+    return 0;
+  }
   function setLastApiAwemeId(id) {
     var value = String(id || '');
     if (!/^\d{10,}$/.test(value)) return;
@@ -138,7 +170,8 @@
       var requestId = event.data.id || '';
       var mseToken = hookToken || (typeof event.data.token === 'string' ? event.data.token : '');
       var requestedOwner = mseBlobOwners[String(event.data.blobUrl || '')] || 0;
-      // Without an owner match we cannot prove these chunks belong to the
+      if (!requestedOwner) requestedOwner = fallbackMseOwner();
+      // Without any owner match we cannot prove these chunks belong to the
       // player the user clicked.  Return nothing rather than borrowing another
       // preloaded player's audio.
       var owned = requestedOwner
@@ -161,6 +194,14 @@
       } catch (e) {
         try { window.postMessage({ source: 'LPS_DOUYIN_MSE_RESULT', id: requestId, token: mseToken, chunks: [] }, '*'); } catch (e2) { /* ignore */ }
       }
+      return;
+    }
+    if (event.data.source === 'LPS_DOUYIN_ID_REQUEST') {
+      var idRequestId = event.data.id || '';
+      var idToken = hookToken || (typeof event.data.token === 'string' ? event.data.token : '');
+      var currentId = '';
+      try { currentId = lpsAwemeId(''); } catch (e) { currentId = ''; }
+      try { window.postMessage({ source: 'LPS_DOUYIN_ID_RESULT', id: idRequestId, token: idToken, awemeId: currentId || '' }, '*'); } catch (e) { /* ignore */ }
     }
   });
 
@@ -176,7 +217,7 @@
           URL.createObjectURL = function (object) {
             var url = originalCreateObjectURL.apply(this, arguments);
             try {
-              if (object && typeof MediaSource !== 'undefined' && object instanceof MediaSource) {
+              if (isMediaSourceLike(object)) {
                 if (!object.__lpsMseOwner) object.__lpsMseOwner = ++mseSourceSeq;
                 mseBlobOwners[String(url)] = object.__lpsMseOwner;
               } else if (object && object.__lpsMseOwner) {
@@ -217,14 +258,25 @@
               var isAudioChunk = /audio/i.test(mime);
               var chunkBudget = isAudioChunk ? MSE_AUDIO_MAX_BYTES : MSE_VIDEO_MAX_BYTES;
               var sameKindBytes = 0;
+              var bufferId = this.__lpsMseId || 0;
+              var hasInit = false;
               for (var bi = 0; bi < mseChunks.length; bi++) {
                 if (/audio/i.test(String(mseChunks[bi].mime || '')) === isAudioChunk) sameKindBytes += mseChunks[bi].data.byteLength;
+                if (mseChunks[bi].init && mseChunks[bi].id === bufferId) hasInit = true;
               }
+              // The first append of a SourceBuffer carries the fMP4 init
+              // segment (ftyp/moov).  Evicting it made the remaining fragments
+              // undecodable, so old chunks are dropped while this one stays.
+              var isInitChunk = !hasInit;
               while (sameKindBytes + copy.byteLength > chunkBudget) {
                 var dropIndex = -1;
+                var fallbackIndex = -1;
                 for (var di = 0; di < mseChunks.length; di++) {
-                  if (/audio/i.test(String(mseChunks[di].mime || '')) === isAudioChunk) { dropIndex = di; break; }
+                  if (/audio/i.test(String(mseChunks[di].mime || '')) !== isAudioChunk) continue;
+                  if (fallbackIndex < 0) fallbackIndex = di;
+                  if (!mseChunks[di].init) { dropIndex = di; break; }
                 }
+                if (dropIndex < 0) dropIndex = fallbackIndex;
                 if (dropIndex < 0) break;
                 sameKindBytes -= mseChunks[dropIndex].data.byteLength;
                 mseBytes -= mseChunks[dropIndex].data.byteLength;
@@ -232,10 +284,11 @@
               }
               if (sameKindBytes + copy.byteLength <= chunkBudget) {
                 mseChunks.push({
-                  id: this.__lpsMseId || 0,
+                  id: bufferId,
                   owner: this.__lpsMseOwner || 0,
                   mime: mime,
                   at: Date.now(),
+                  init: isInitChunk,
                   data: copy
                 });
                 mseBytes += copy.byteLength;
@@ -832,14 +885,47 @@ function generate_a_bogus(url_search_params, user_agent) {
       return '';
     }
     // The marked node is the exact player that opened the summary.  Its DOM id
-    // outranks the address bar and API caches.
+    // outranks the address bar and API caches.  Recommendation cards often
+    // carry the aweme id only in the card's <a href="/video/..."> link, so
+    // follow the single-player card container when attributes are absent.
+    function idFromLinks(video) {
+      if (!video) return '';
+      var card = video;
+      for (var depth = 0; card && depth < 8; depth++, card = card.parentElement) {
+        try {
+          if (String(card.tagName || '').toUpperCase() === 'A') {
+            var ownHref = String((card.getAttribute && card.getAttribute('href')) || card.href || '');
+            var ownMatch = ownHref.match(/\/(?:video|note)\/(\d{10,})/i);
+            if (ownMatch) return ownMatch[1];
+          }
+          if (typeof card.querySelectorAll !== 'function') continue;
+          var cardVideos = card.querySelectorAll('video');
+          if (cardVideos && cardVideos.length > 1) break;
+          var ids = {};
+          var links = card.querySelectorAll('a[href]');
+          for (var li = 0; li < links.length; li++) {
+            var href = String((links[li] && links[li].getAttribute && links[li].getAttribute('href')) || (links[li] && links[li].href) || '');
+            var match = href.match(/\/(?:video|note)\/(\d{10,})/i);
+            if (match) ids[match[1]] = true;
+          }
+          var found = Object.keys(ids);
+          if (found.length === 1) return found[0];
+          if (found.length > 1) break;
+        } catch (e) { /* ignore */ }
+      }
+      return '';
+    }
     var marked = null;
     try { marked = document.querySelector('[data-lps-current-video]'); } catch (e) { /* ignore */ }
     if (marked) {
       var markedId = idFromVideo(marked);
       if (markedId) return markedId;
+      var markedLink = idFromLinks(marked);
+      if (markedLink) return markedLink;
     }
-    var videos = marked ? [marked] : Array.prototype.slice.call(document.querySelectorAll('video'));
+    var videos = [];
+    try { videos = Array.prototype.slice.call(document.querySelectorAll('video')); } catch (e) { videos = []; }
+    if (marked && videos.indexOf(marked) < 0) videos.unshift(marked);
     try {
       videos.sort(function (a, b) {
         var score = function (v) {
@@ -859,6 +945,8 @@ function generate_a_bogus(url_search_params, user_agent) {
     for (var vi = 0; vi < videos.length; vi++) {
       var domId = idFromVideo(videos[vi]);
       if (domId) return domId;
+      var linkId = idFromLinks(videos[vi]);
+      if (linkId) return linkId;
     }
     try {
       var urlMatch = location.pathname.match(/\/video\/(\d+)/) || location.search.match(/[?&](?:modal_id|aweme_id)=(\d+)/);

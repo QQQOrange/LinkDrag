@@ -1,11 +1,11 @@
-/* LinkDrag — Chromium extension v5.3.63
+/* LinkDrag — Chromium extension v5.3.64
  * ---------------------------------------------------------------------------
  * Ported from the v20.3.0 userscript.  The core engine is kept intact; this
  * wrapper provides the browser-extension runtime: MV3 messaging, privileged
  * fetch, storage, context menus, toolbar popup and site-level pause controls.
  *
  * This file is the maintained source.  tools/build_content.py stamps the
- * manifest version into 5.3.63 and writes extension/content.js.
+ * manifest version into 5.3.64 and writes extension/content.js.
  * ------------------------------------------------------------------------- */
 (function () {
   'use strict';
@@ -16,8 +16,8 @@
   const LPS_MANIFEST = (() => {
     try {
       const m = chrome.runtime.getManifest();
-      return { version: String(m.version || '5.3.63'), name: String(m.name || '') };
-    } catch (e) { return { version: '5.3.63', name: '' }; }
+      return { version: String(m.version || '5.3.64'), name: String(m.name || '') };
+    } catch (e) { return { version: '5.3.64', name: '' }; }
   })();
   // Registered before the core's drag handlers so the drop handler can tell
   // an in-page link/image drag from an external tab/OS drop.  A page-internal
@@ -347,7 +347,7 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
         return String(GM_info.script.version);
       }
     } catch (e) { /* 忽略 */ }
-    return '5.3.63';
+    return '5.3.64';
   })();
 
   const TOP = window.self === window.top;
@@ -13885,7 +13885,7 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
 
 【输出顺序与结构】
 1. 总体概括（放在最前面）：先用一段约 200 字（不超过 200 字）的完整段落，用直白的话说清这个视频大概讲了什么——核心主题、主要观点和结论。这一段不要加标题、不要用列表、不要写时间戳。
-2. 自动分段概括（紧接在总体概括之后）：根据视频内容自动划分成若干段落（按话题、章节或观点变化切分，不要按固定时长硬切，一般 3–8 段，短视频可更少）。每段用一个 Markdown 的 ## 二级标题作为段落标题（标题简短、点明这一段讲什么），并在 ## 标题开头用 [mm:ss] 标注这一段对应的时间；每个段落标题下面用 1–3 句简短的话概括这一段大概讲了什么（这一段的主旨和关键结论），不要逐句复述原文，也不要把细节堆成长清单。每个独立段落和每个要点（列表项）的开头用 [mm:ss] 标注对应时间，句首标注时间戳（如 [03:12]）；时间只能放在标题或段落的最前面，不要写在句子或段落中间；时间必须直接照抄转写文本行首出现过的 [mm:ss]，不要自行换算、改写或编造；若输入文本行首没有 [mm:ss]，则不要添加时间戳。各段的时间戳必须覆盖视频从开头到结尾的完整时长，按时间顺序首尾相接，不能只标到前几分钟。`;
+2. 自动分段概括（紧接在总体概括之后）：根据视频内容自动划分成若干段落（按话题、章节或观点的大转折切分，不要按固定时长硬切，也不要按要点逐条拆分）。章节要少而粗：短视频一般 2–3 段，普通视频 3–5 段，长视频也最多 6 段；同一话题下的多个要点、步骤和例子必须合并在同一段里概括，不要把每个要点、列表项或每一两句单独设成一个 ## 标题，也不要输出 ### 及更深层级的子标题。每段用一个 Markdown 的 ## 二级标题作为段落标题（标题简短、点明这一段讲什么），并在 ## 标题开头用 [mm:ss] 标注这一段对应的时间；每个段落标题下面用 1–3 句简短的话概括这一段大概讲了什么（这一段的主旨和关键结论），不要逐句复述原文，也不要把细节堆成长清单。每个独立段落和每个要点（列表项）的开头用 [mm:ss] 标注对应时间，句首标注时间戳（如 [03:12]）；时间只能放在标题或段落的最前面，不要写在句子或段落中间；时间必须直接照抄转写文本行首出现过的 [mm:ss]，不要自行换算、改写或编造；若输入文本行首没有 [mm:ss]，则不要添加时间戳。各段的时间戳必须覆盖视频从开头到结尾的完整时长，按时间顺序首尾相接，不能只标到前几分钟。`;
   const MEDIA_VIDEO_PROMPT = `你是专业的视频内容分析师。我会提供一段视频的字幕或语音转录文本，请总结这个视频讲了什么。
 
 【输入说明】
@@ -15146,6 +15146,94 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
     } catch (e) { return ''; }
   }
 
+  /**
+   * Ask the MAIN-world Douyin hook for the aweme id of the marked player.
+   * Recommendation feeds (/jingxuan) expose no id in the address bar and the
+   * card DOM may carry it only in React props or a wrapping /video/<id> link;
+   * the hook can read both.  Having the id lets the summary request a specific
+   * detail (instead of an anonymous one) and use the background resolver when
+   * the in-page detail endpoint is rejected.
+   */
+  function requestDouyinAwemeId(anchorVideo) {
+    return new Promise(resolve => {
+      if (!/douyin\.com|iesdouyin\.com/i.test(location.hostname)) { resolve(''); return; }
+      const id = 'dy-id-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+      const timer = setTimeout(() => finish(''), 1600);
+      let marked = false;
+      let settled = false;
+      function finish(value) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        window.removeEventListener('message', onMessage);
+        try { if (marked && anchorVideo) anchorVideo.removeAttribute('data-lps-current-video'); } catch (e) { /* ignore */ }
+        resolve(/^\d{10,}$/.test(String(value || '')) ? String(value) : '');
+      }
+      function onMessage(event) {
+        if (event.source !== window || !event.data || event.data.source !== 'LPS_DOUYIN_ID_RESULT'
+          || event.data.id !== id || event.data.token !== HOOK_TOKEN) return;
+        finish(event.data.awemeId || '');
+      }
+      window.addEventListener('message', onMessage);
+      try {
+        if (anchorVideo && anchorVideo.setAttribute) {
+          anchorVideo.setAttribute('data-lps-current-video', '1');
+          marked = true;
+        }
+        window.postMessage({ source: 'LPS_DOUYIN_ID_REQUEST', id, token: HOOK_TOKEN }, '*');
+      } catch (e) { finish(''); }
+    });
+  }
+
+  /**
+   * Background resolver fallback for the summary.  The in-page detail hook and
+   * site_hook fetch run with the page's signed query, but when Douyin rejects
+   * them the worker can still try its detail API, mobile item-info endpoint,
+   * share page and a first-party tab.  Returns a detail-shaped object so the
+   * existing binding/audio-preference logic applies unchanged.
+   */
+  function requestDouyinBackgroundDetail(awemeId) {
+    return new Promise(resolve => {
+      const id = String(awemeId || '').trim();
+      if (!/^\d{10,}$/.test(id) || !/douyin\.com|iesdouyin\.com/i.test(location.hostname)) { resolve(null); return; }
+      let settled = false;
+      const finish = value => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value || null);
+      };
+      const timer = setTimeout(() => finish(null), 16000);
+      const cleanList = list => {
+        const out = [];
+        for (const value of Array.isArray(list) ? list : []) {
+          const url = hookCleanText(value && value.url ? value.url : value, 4096);
+          if (url.length <= 4096 && isSafeRemoteUrl(url) && out.indexOf(url) < 0) out.push(url);
+          if (out.length >= 12) break;
+        }
+        return out;
+      };
+      try {
+        Promise.resolve(requestDouyinResolve('https://www.douyin.com/video/' + id)).then(result => {
+          if (!result || !result.ok) { finish(null); return; }
+          const audio = cleanList([].concat(Array.isArray(result.audio) ? result.audio : [], Array.isArray(result.audioUrls) ? result.audioUrls : []));
+          const video = cleanList([].concat(Array.isArray(result.video) ? result.video : [], Array.isArray(result.urls) ? result.urls : [], result.url ? [result.url] : []));
+          if (!audio.length && !video.length) { finish(null); return; }
+          finish({
+            audio,
+            video,
+            title: hookCleanText(result.title, 200),
+            awemeId: String(result.videoId || id),
+            // The detail hook reports milliseconds; the background resolver
+            // reports seconds.  Normalise to milliseconds so the shared
+            // douyinDetailBoundId duration check treats both identically.
+            duration: Math.round((Number(result.duration) || 0) * 1000)
+          });
+        }, () => finish(null));
+      } catch (e) { finish(null); }
+    });
+  }
+
   function requestDouyinDetail(preferredAwemeId, anchorVideo) {
     return new Promise(resolve => {
       if (!/douyin\.com|iesdouyin\.com/i.test(location.hostname)) { resolve(null); return; }
@@ -15545,39 +15633,43 @@ function requestDouyinMseChunks(blobUrl) {
     }
     if (!groups.size) return null;
     const groupList = Array.from(groups.values());
-    const audioGroups = groupList.filter(group => /audio/i.test(String(group[0] && group[0].mime || '')));
-    const selected = (audioGroups.length ? audioGroups : groupList)
-      .sort((a, b) => {
-        const size = group => group.reduce((sum, chunk) => sum + (chunk.data.byteLength || 0), 0);
-        return size(b) - size(a);
-      })[0];
-    if (!selected || !selected.length) return null;
-    const mime = String(selected[0].mime || 'video/mp4').replace(/;.*$/, '');
-    let arrayBuffer = null;
-    try {
-      const blob = new Blob(selected.map(chunk => chunk.data), { type: mime });
-      arrayBuffer = await blob.arrayBuffer();
-    } catch (e) { return null; }
-    if (!arrayBuffer || !arrayBuffer.byteLength || arrayBuffer.byteLength > MEDIA_MAX_BYTES) return null;
+    const isAudioGroup = group => /audio/i.test(String(group[0] && group[0].mime || ''));
+    const groupSize = group => group.reduce((sum, chunk) => sum + (chunk.data.byteLength || 0), 0);
+    // Audio SourceBuffers first (largest first); if none of them decodes, try
+    // the remaining buffers too.  The first audio group used to be the only
+    // attempt, so a stale/silent track from a preloaded neighbour blocked the
+    // real one.
+    const ordered = groupList.slice().sort((a, b) => (Number(isAudioGroup(b)) - Number(isAudioGroup(a))) || (groupSize(b) - groupSize(a)));
     const AudioCtor = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtor) return null;
-    const context = new AudioCtor();
-    try {
-      const audioBuffer = await context.decodeAudioData(arrayBuffer.slice(0));
-      const channel = audioBuffer.getChannelData(0);
-      let peak = 0;
-      for (let i = 0; i < channel.length; i += 16) peak = Math.max(peak, Math.abs(channel[i]));
-      if (peak < 0.0005) return null;
-      const wavChunks = await audioBufferToWavChunks(audioBuffer);
-      if (!wavChunks.length) return null;
-      const fullBlob = audioBufferToWav(audioBuffer, 16000, 1, 0,
-        Math.ceil(audioBuffer.length * 16000 / audioBuffer.sampleRate));
-      return { dataUrl: wavChunks[0], chunks: wavChunks, fullBlob, mime: 'audio/wav', duration: audioBuffer.duration, source: 'mse' };
-    } catch (e) {
-      return null;
-    } finally {
-      try { context.close(); } catch (e) { /* ignore */ }
+    for (const selected of ordered) {
+      if (!selected || !selected.length) continue;
+      const mime = String(selected[0].mime || 'video/mp4').replace(/;.*$/, '');
+      let arrayBuffer = null;
+      try {
+        const blob = new Blob(selected.map(chunk => chunk.data), { type: mime });
+        arrayBuffer = await blob.arrayBuffer();
+      } catch (e) { continue; }
+      if (!arrayBuffer || !arrayBuffer.byteLength || arrayBuffer.byteLength > MEDIA_MAX_BYTES) continue;
+      const context = new AudioCtor();
+      try {
+        const audioBuffer = await context.decodeAudioData(arrayBuffer.slice(0));
+        const channel = audioBuffer.getChannelData(0);
+        let peak = 0;
+        for (let i = 0; i < channel.length; i += 16) peak = Math.max(peak, Math.abs(channel[i]));
+        if (peak < 0.0005) continue;
+        const wavChunks = await audioBufferToWavChunks(audioBuffer);
+        if (!wavChunks.length) continue;
+        const fullBlob = audioBufferToWav(audioBuffer, 16000, 1, 0,
+          Math.ceil(audioBuffer.length * 16000 / audioBuffer.sampleRate));
+        return { dataUrl: wavChunks[0], chunks: wavChunks, fullBlob, mime: 'audio/wav', duration: audioBuffer.duration, source: 'mse' };
+      } catch (e) {
+        /* try the next SourceBuffer group */
+      } finally {
+        try { context.close(); } catch (e) { /* ignore */ }
+      }
     }
+    return null;
   }
 
   // Recording a MediaSource player at 4x on the foreground element would make
@@ -22223,12 +22315,19 @@ function requestDouyinMseChunks(blobUrl) {
     if (item.ui && item.ui.mediaAudioDownload) item.ui.mediaAudioDownload.hidden = true;
     if (/douyin\.com|iesdouyin\.com/i.test(location.hostname) && (!candidate.url || candidate.srcKind === 'blob' || candidate.srcKind === 'stream')) {
       updateSummaryLoading(item, 16, '正在读取抖音详情并优先解析音频…');
-      const currentId = state.boundAwemeId || currentDouyinAwemeId(anchorVideo) || douyinModalClipId();
-      // Capture the exact player's SourceBuffer bytes now, before a 9–12 second
-      // detail request gives the recommendation feed time to replace the node.
-      // This snapshot is still the clicked clip even if playback advances.
+      // Capture the exact player's SourceBuffer bytes now, before any id or
+      // detail round-trip gives the recommendation feed time to replace the
+      // node.  This snapshot is still the clicked clip even if playback
+      // advances while the detail is being fetched.
       const anchorBlob = String(anchorVideo && (anchorVideo.currentSrc || anchorVideo.src) || '');
       state.mseChunksPromise = /^blob:/i.test(anchorBlob) ? requestDouyinMseChunks(anchorBlob) : null;
+      let currentId = state.boundAwemeId || currentDouyinAwemeId(anchorVideo) || douyinModalClipId();
+      if (!currentId) {
+        // Recommendation feeds (/jingxuan) keep the clip id out of the URL;
+        // ask the MAIN-world hook for the marked player's id (React props /
+        // wrapping /video/<id> link / latest API request).
+        currentId = await requestDouyinAwemeId(anchorVideo) || '';
+      }
       // Even when the DOM does not expose an id, a canonical /video/{id} page
       // can still resolve it in the MAIN-world hook.  Skipping the request in
       // that case was why some detail pages fell back to the MSE blob and never
@@ -22243,7 +22342,17 @@ function requestDouyinMseChunks(blobUrl) {
       // fallbacks were the unstable MSE blob and the generic sniffer.  The
       // MAIN-world hook now resolves the marked player's id (React/DOM props,
       // latest API request) and the reply is bound by duration below.
-      const detail = await requestDouyinDetail(currentId, anchorVideo);
+      let detail = await requestDouyinDetail(currentId, anchorVideo);
+      if (!detail && currentId) {
+        // The in-page detail request (cookie-authenticated signed fetch inside
+        // the tab) can be rejected or time out on recommendation feeds.  Ask
+        // the background resolver, which has its own API / mobile / tab
+        // strategies, before falling back to MSE and cloning.
+        updateSummaryLoading(item, 17, '正在通过后台解析抖音视频地址…');
+        const backgroundDetail = await requestDouyinBackgroundDetail(currentId);
+        if (state.cancelled || state.runToken !== runToken || item.closed) { state.busy = false; return; }
+        if (backgroundDetail) detail = backgroundDetail;
+      }
       // A Douyin detail response's `music.play_url` is usually the background
       // music, not the spoken audio.  Use the real video stream (or the exact
       // player's MSE/audio request) and never substitute background music for
@@ -22256,6 +22365,7 @@ function requestDouyinMseChunks(blobUrl) {
         candidate.url = detail.audio[0];
         candidate.srcKind = 'direct';
         candidate.kind = 'audio';
+        candidate.referer = 'https://www.douyin.com/';
         candidate.boundAwemeId = detailId;
         state.boundAwemeId = detailId;
         if (detail.title) state.boundTitle = String(detail.title).slice(0, 120);
@@ -22267,6 +22377,7 @@ function requestDouyinMseChunks(blobUrl) {
         candidate.url = detail.video[0];
         candidate.srcKind = 'direct';
         candidate.kind = 'video';
+        candidate.referer = 'https://www.douyin.com/';
         candidate.boundAwemeId = detailId;
         candidate.verifiedVideo = true;
         state.boundAwemeId = detailId;
@@ -22517,6 +22628,36 @@ function requestDouyinMseChunks(blobUrl) {
           if (status) status.textContent = '已取得当前视频音轨，正在交给后台转写…';
           updateSummaryLoading(item, 48, '已取得当前视频音轨，正在交给后台转写…');
           if (meta) meta.textContent = '已取得当前视频的独立音轨 · 正在转写…';
+        }
+        if (!audio && !audioTranscript && payload.kind !== 'audio'
+          && isDouyinPage && candidate.kind === 'video' && candidate.url && /^https?:/i.test(candidate.url)
+          && candidate.srcKind !== 'blob' && candidate.srcKind !== 'stream'
+          && candidate.srcKind !== 'hls' && candidate.srcKind !== 'dash') {
+          // The detail API / background resolver gave a verified direct video
+          // URL but no audio-only track (common on /jingxuan feed clips).  Use
+          // that exact file straight away instead of asking the site hook for
+          // a descriptor again: this is the fastest path off the MSE blob.
+          if (status) status.textContent = '正在从抖音视频直链提取音轨…';
+          updateSummaryLoading(item, 42, '正在从抖音视频直链提取音轨…');
+          const directDouyin = await requestRemoteTranscript({
+            url: candidate.url,
+            referer: candidate.referer || 'https://www.douyin.com/',
+            maxBytes: 110 * 1024 * 1024,
+            duration: expectedDuration
+          }, seconds => {
+            if (!item || item.closed || state.cancelled || state.runToken !== runToken) return;
+            if (status) status.textContent = '正在从抖音视频直链提取音轨…已等待 ' + seconds + ' 秒';
+            updateSummaryLoading(item, 42 + Math.min(20, Math.round(seconds / 4)), '正在从抖音视频直链提取音轨…已等待 ' + seconds + ' 秒');
+          }, 90000);
+          if (state.cancelled || state.runToken !== runToken || item.closed) { state.busy = false; return; }
+          if (directDouyin && directDouyin.ok && directDouyin.text) {
+            audioTranscript = directDouyin.text;
+            audioTranscriptCues = remoteTranscriptCues(directDouyin);
+            audioTranscriptDuration = finiteDuration(directDouyin.duration) || 0;
+            if (meta) meta.textContent = '已从抖音视频直链离线转写 · ' + (directDouyin.chunks || 0) + ' 段 · ' + Math.round(finiteDuration(directDouyin.duration) || expectedDuration) + ' 秒';
+            if (status) status.textContent = '音轨转写完成，正在生成总结…';
+            updateSummaryLoading(item, 68, '音轨转写完成，正在生成总结…');
+          }
         }
         // Direct downloads fail for MSE/blob DRM-free players.  Fall back to
         // capturing only the audio track from the actual <video> element, so

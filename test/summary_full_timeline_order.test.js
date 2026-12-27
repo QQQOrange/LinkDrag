@@ -98,6 +98,11 @@ test('video and audio summaries output the overview paragraph before the auto ch
   assert.match(block, /1–3 句简短的话概括这一段大概讲了什么/);
   assert.match(block, /不要逐句复述原文/);
   assert.match(block, /覆盖视频从开头到结尾的完整时长/);
+  // Chapters must stay coarse: no per-bullet chapters and no 3–8 segment quota.
+  assert.match(block, /章节要少而粗/);
+  assert.match(block, /不要把每个要点、列表项或每一两句单独设成一个 ## 标题/);
+  assert.match(block, /不要输出 ### 及更深层级的子标题/);
+  assert.doesNotMatch(block, /3–8 段/);
   // ASR summary, subtitle summary and the non-streaming fallback all append it.
   assert.equal((CONTENT.match(/\+ SUMMARY_OVERVIEW_PROMPT/g) || []).length, 4);
   assert.match(CONTENT, /summaryPrompt: '以下文本是完整视频的 ASR 转写，不是空内容。请直接总结，不要要求用户补充文本。' \+ SUMMARY_OVERVIEW_PROMPT/);
@@ -112,6 +117,9 @@ test('video and audio summaries output the overview paragraph before the auto ch
   assert.match(background, /每个要点（列表项）的开头用 \[mm:ss\] 标注对应时间/);
   assert.match(background, /不要写进开头的总体概括段/);
   assert.match(background, /每个段落标题下用 1–3 句概括这一段大概讲了什么/);
+  assert.match(background, /章节要少而粗/);
+  assert.match(background, /不要逐条分段，也不要使用 ### 子标题/);
+  assert.doesNotMatch(background, /一般 3–8 段/);
 });
 
 test('summaries prefer direct audio extraction before recording the player', () => {

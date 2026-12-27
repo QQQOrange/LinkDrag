@@ -262,6 +262,29 @@ test('sub-headings stay inside the chapter card they belong to', () => {
   assert.equal(out.children[1].querySelectorAll('.md-time').length, 2, 'h2 and h3 both carry chips');
 });
 
+test('too many tiny chapters are merged into at most five chapter cards', () => {
+  const out = el('div', el('p', '全片概览：这个视频讲了几件事。'));
+  for (let i = 0; i < 9; i += 1) {
+    out.appendChild(el('h2', '[0' + (i + 1) + ':00] 第' + (i + 1) + '点'));
+    out.appendChild(el('p', '第' + (i + 1) + '个要点的简短说明。'));
+  }
+  out.className = 'video-summary-answer markdown summary-answer-card';
+  decorate(out, CUES);
+  assert.equal(out.children.length, 6, 'overview + at most five chapter cards');
+  assert.equal(out.querySelectorAll('.summary-overview').length, 1);
+  const segments = out.querySelectorAll('.summary-segment');
+  assert.equal(segments.length, 5);
+  // Merged chapters keep every heading (and its time chip) inside the card.
+  const headingCount = segments.reduce((sum, card) => sum + card.querySelectorAll('h2').length, 0);
+  const chipCount = segments.reduce((sum, card) => sum + card.querySelectorAll('.md-time').length, 0);
+  assert.equal(headingCount, 9);
+  assert.equal(chipCount, 9);
+  // A repeated pass stays capped and stable.
+  const formatter = loadFormatter();
+  assert.equal(formatter.structureSummaryCards(out), 6);
+  assert.equal(out.children.length, 6);
+});
+
 test('summary card styling and wiring exist', () => {
   assert.match(formatSource, /function structureSummaryCards\(out\)/);
   assert.match(formatSource, /structureSummaryCards\(out\);/);
