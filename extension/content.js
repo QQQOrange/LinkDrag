@@ -1,11 +1,11 @@
-/* LinkDrag — Chromium extension v5.3.62
+/* LinkDrag — Chromium extension v5.3.63
  * ---------------------------------------------------------------------------
  * Ported from the v20.3.0 userscript.  The core engine is kept intact; this
  * wrapper provides the browser-extension runtime: MV3 messaging, privileged
  * fetch, storage, context menus, toolbar popup and site-level pause controls.
  *
  * This file is the maintained source.  tools/build_content.py stamps the
- * manifest version into 5.3.62 and writes extension/content.js.
+ * manifest version into 5.3.63 and writes extension/content.js.
  * ------------------------------------------------------------------------- */
 (function () {
   'use strict';
@@ -16,8 +16,8 @@
   const LPS_MANIFEST = (() => {
     try {
       const m = chrome.runtime.getManifest();
-      return { version: String(m.version || '5.3.62'), name: String(m.name || '') };
-    } catch (e) { return { version: '5.3.62', name: '' }; }
+      return { version: String(m.version || '5.3.63'), name: String(m.name || '') };
+    } catch (e) { return { version: '5.3.63', name: '' }; }
   })();
   // Registered before the core's drag handlers so the drop handler can tell
   // an in-page link/image drag from an external tab/OS drop.  A page-internal
@@ -347,7 +347,7 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
         return String(GM_info.script.version);
       }
     } catch (e) { /* 忽略 */ }
-    return '5.3.62';
+    return '5.3.63';
   })();
 
   const TOP = window.self === window.top;
@@ -18478,10 +18478,28 @@ function requestDouyinMseChunks(blobUrl) {
     const built = twitterDescriptorFromResult(reply);
     if (!built) return normalizeTwitterPageDescriptor(descriptor);
     // Keep whatever the page hook found as extra fallbacks (og:video etc.).
+    // Page HLS playlists are folded into the syndication HLS option instead
+    // of adding a second "HLS 视频流（最高画质）" card: the page hook sees the
+    // master playlist while syndication may list only a variant.
     const own = new Set(built.options.map(option => (option.video && option.video.url) || ''));
     for (const option of (descriptor && Array.isArray(descriptor.options) ? descriptor.options : [])) {
-      const url = option && option.video && option.video.url;
+      const source = option && option.video;
+      const url = source && source.url;
       if (!url || own.has(url)) continue;
+      if (source.type === 'hls' || /\.m3u8(?:$|[?#])/i.test(url)) {
+        const target = built.options.find(item => item && item.video && (item.video.type === 'hls' || /\.m3u8(?:$|[?#])/i.test(String(item.video.url || ''))));
+        if (target) {
+          const merged = [url]
+            .concat(Array.isArray(source.urls) ? source.urls : [])
+            .concat(Array.isArray(target.video.urls) ? target.video.urls : [target.video.url]);
+          const playlists = [];
+          for (const item of merged) { if (item && playlists.indexOf(item) < 0) playlists.push(item); }
+          target.video.urls = playlists;
+          target.video.url = playlists[0];
+          own.add(url);
+          continue;
+        }
+      }
       own.add(url);
       built.options.push(Object.assign({}, option, { id: 'x-page-' + built.options.length }));
     }

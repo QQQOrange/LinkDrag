@@ -1,5 +1,27 @@
 # 变更记录
 
+## v5.3.63 — 修复 X/Twitter 钩子崩溃导致仍旧不能选画质、下载无声音（2026-12-27）
+
+### 根因（`extension/site_hook.js`）
+
+- **`readTwitter` / `readFacebook` 去重回调漏写参数**：v5.3.62 新写的 `candidates.filter(item => item && candidates.indexOf(item) === index)` 中 `index` 未声明为回调参数，运行时抛出 `ReferenceError: index is not defined`。X 页面的 MAIN-world 钩子 `extract()` 因此整体进入 catch 并回复 `{ok:false}`，`requestSiteDescriptor()` 的 `hasOptions` 为假，回退到通用嗅探 `buildFallbackDescriptor()`：下载面板只剩「HLS 视频流」（单个 URL，可能是音频清单或无声的视频 variant）与「检测到的视频文件」两张卡，所以既不能选清晰度，下载的视频也可能只有声音或没有声音。
+- **X 候选 URL 噪声**：`readTwitter()` 会把 fMP4 初始化分片（`…/vid/avc1/0/0/<WxH>/x.mp4`、`…/aud/mp4a/0/0/<bitrate>/x.mp4`，后缀同样是 `.mp4`）、字幕清单（`/pl/s0/…m3u8`）以及同一状态页里推荐推文的 `amplify_video/<id>` 全部收进候选，既会生成点开无声的假「MP4 清晰度」卡片，也会让错误的 master 在清晰度展开里胜出，还会把真正的主清单挤出 8 个候选上限。
+
+### 修复
+
+- **去重回调补回 `index` 参数**（`readTwitter`、`readFacebook`）：`(item, index) => item && candidates.indexOf(item) === index`。
+- **`readTwitter()` 按焦点推文作用域过滤**：从焦点推文 `article` 内 `<video>` 的 `poster` / `data-poster` / `data-src` / `currentSrc` / `src` 与 `og:image` 提取媒体 id（`amplify_video/<id>` 等），只保留 URL 含这些媒体 id 的候选，推荐/引用推文的视频不再混入；同时过滤 fMP4 init map、`.m4s` 分片和字幕播放列表。
+- **HLS 候选排序**：主清单（`/pl/<hash>.m3u8`）最前、视频 variant（`/pl/avc1|hev1|hvc1|vp9|av01/`）次之、音频 rendition（`/pl/mp4a/…`、`aud/audio`、`.m4a/.aac`）最后，保证 `option.video.url` 指向可展开全部清晰度且带独立音轨的主清单。
+- **`withTwitterSyndication()`（`src/extension.content.js`）合并页面 HLS**：当 syndication 结果已有 HLS 选项时，把页面钩子发现的主清单/音频清单并进同一选项（页面 master 置首、按 URL 去重），不再追加第二张同名「HLS 视频流（最高画质）」卡片；仅当 syndication 完全没有 HLS 时才保留 `x-page-N` 兜底。
+
+### 验证
+
+- **真实页面端到端（Edge + 本机代理 `127.0.0.1:7897`，公开 NASA 推文 `2119833829389041896`）**：修复前钩子回复 `{"ok":false,"error":"index is not defined"}`；修复后钩子回复 `ok:true`，`x-hls.video.url` 为 master 且 `urls` 为 master 第一、视频 variant 居中、音频最后、无 init map/字幕/其他推文；下载面板显示 **5 个画质**：`4K · 22246K`（默认）、`1080P · 6492K`、`720P · 1764K`、`360P · 644K`、`270P · 224K`。
+- **真实主清单下载**（此前已对同一 NASA master 跑 `downloader.run`）：输出 `已合流` 的 MP4，含 `avc1.4d4015` 视频轨与 `mp4a.40.2` 音频轨（48 kHz 单声道），确认 X 的 fMP4 视频 variant + 独立音频 rendition 合流有声。
+- **新增回归测试**：`test/twitter_hook.test.js` 4 项——在沙箱中执行真实 `readTwitter()`（不再抛 `index is not defined`、错误标签保留可用），断言 master 置首/音频置尾、过滤 init map/分片/字幕/其他推文、渐进式 MP4 保留、无候选时回落 `readGeneric`、静态断言去重回调必须声明 `index`；`test/twitter_syndication.test.js` 1 项——页面 HLS 合并进 syndication HLS 选项不产生重复卡片、syndication 无 HLS 时页面 HLS 仍以 `x-page-N` 兜底。
+- 验证结果：`python tools/build_content.py --check`、`python tools/build_settings_schema.py --check` 通过；`npm run verify` 全量 **635/635** 通过。
+- 版本号升至 `5.3.63`（`README.md`、`package.json`、`extension/manifest.json`、`test/i18n_static.test.js`），并打包 `dist/LinkDrag-v5.3.63.zip`。
+
 ## v5.3.62 — 修复 X/Twitter 等站点无法选择画质、视频只下到音频（2026-12-27）
 
 ### 下载弹窗 / HLS 清晰度展开（`src/extension.content.js`）

@@ -18478,10 +18478,28 @@ function requestDouyinMseChunks(blobUrl) {
     const built = twitterDescriptorFromResult(reply);
     if (!built) return normalizeTwitterPageDescriptor(descriptor);
     // Keep whatever the page hook found as extra fallbacks (og:video etc.).
+    // Page HLS playlists are folded into the syndication HLS option instead
+    // of adding a second "HLS 视频流（最高画质）" card: the page hook sees the
+    // master playlist while syndication may list only a variant.
     const own = new Set(built.options.map(option => (option.video && option.video.url) || ''));
     for (const option of (descriptor && Array.isArray(descriptor.options) ? descriptor.options : [])) {
-      const url = option && option.video && option.video.url;
+      const source = option && option.video;
+      const url = source && source.url;
       if (!url || own.has(url)) continue;
+      if (source.type === 'hls' || /\.m3u8(?:$|[?#])/i.test(url)) {
+        const target = built.options.find(item => item && item.video && (item.video.type === 'hls' || /\.m3u8(?:$|[?#])/i.test(String(item.video.url || ''))));
+        if (target) {
+          const merged = [url]
+            .concat(Array.isArray(source.urls) ? source.urls : [])
+            .concat(Array.isArray(target.video.urls) ? target.video.urls : [target.video.url]);
+          const playlists = [];
+          for (const item of merged) { if (item && playlists.indexOf(item) < 0) playlists.push(item); }
+          target.video.urls = playlists;
+          target.video.url = playlists[0];
+          own.add(url);
+          continue;
+        }
+      }
       own.add(url);
       built.options.push(Object.assign({}, option, { id: 'x-page-' + built.options.length }));
     }

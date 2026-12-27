@@ -2386,6 +2386,65 @@
 
   async function readTwitter(request) {
     const url = String((request && request.url) || location.href);
+    const mediaIdPattern = /(?:ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb|ext_tw_video|amplify_video|tweet_video)\/(\d{6,})/ig;
+    const mediaIdsOf = value => {
+      const found = [];
+      const source = String(value || '');
+      mediaIdPattern.lastIndex = 0;
+      let match;
+      while ((match = mediaIdPattern.exec(source))) {
+        if (found.indexOf(match[1]) < 0) found.push(match[1]);
+      }
+      return found;
+    };
+    // A status page also renders recommended videos, and each of them loads its
+    // own amplify_video HLS set.  Mixing them offers another tweet's video and
+    // lets the wrong master win the quality expansion.  Tie the URLs to the
+    // focal tweet through the media ids on its player posters / og:image.
+    const tweetMediaIds = [];
+    const addMediaIds = value => {
+      for (const id of mediaIdsOf(value)) if (tweetMediaIds.indexOf(id) < 0) tweetMediaIds.push(id);
+    };
+    try {
+      const statusId = (String(location.pathname || '').match(/\/status\/(\d{6,})/) || [])[1] || '';
+      if (statusId) {
+        for (const article of document.querySelectorAll('article')) {
+          if (!article.querySelector('a[href*="/status/' + statusId + '"]')) continue;
+          for (const video of article.querySelectorAll('video')) {
+            // A quoted tweet nests its own <article>; only the focal player's
+            // media belongs to this tweet.
+            if (typeof video.closest === 'function' && video.closest('article') !== article) continue;
+            const parts = [];
+            for (const name of ['poster', 'data-poster', 'data-src']) {
+              const attr = typeof video.getAttribute === 'function' ? video.getAttribute(name) : '';
+              if (attr) parts.push(attr);
+            }
+            if (video.currentSrc) parts.push(video.currentSrc);
+            if (video.src) parts.push(video.src);
+            for (const source of video.querySelectorAll('source')) parts.push(source.src);
+            addMediaIds(parts.join(' '));
+          }
+          break;
+        }
+      }
+    } catch (e) { /* keep the URL list unscoped */ }
+    addMediaIds(metaContent('og:image'));
+    // X's HLS is fragmented MP4: the init maps (`…/vid/avc1/0/0/1280x720/x.mp4`,
+    // `…/aud/mp4a/0/0/128000/x.mp4`) end in `.mp4` just like a progressive
+    // rendition, and the subtitle playlist lives under `/pl/s0/`.  Offering
+    // those as selectable MP4 qualities produced tiny unplayable cards that
+    // also hid the real HLS renditions from the quality expansion.
+    const isFmp4InitUrl = value => /\/amplify_video\/\d+\/(?:vid|aud)\/[^/?#]+\/\d+\/\d+\//i.test(String(value || ''))
+      || /\/(?:vid|aud)\/[^/?#]+\/\d+\/\d+\/[^/?#]+\.(?:mp4|m4s)(?:$|[?#])/i.test(String(value || ''));
+    const isSubtitlePlaylist = value => /\/pl\/s\d+\//i.test(String(value || ''))
+      || /\.(?:vtt|srv[123])(?:$|[?#])/i.test(String(value || ''));
+    const usableCandidate = value => {
+      const text = String(value || '');
+      if (!/^https?:\/\//i.test(text)) return false;
+      if (isFmp4InitUrl(text) || isSubtitlePlaylist(text)) return false;
+      if (tweetMediaIds.length && !tweetMediaIds.some(id => text.indexOf(id) >= 0)) return false;
+      return true;
+    };
     const candidates = [];
     const og = metaContent('og:video') || metaContent('og:video:url');
     if (og) candidates.push(httpUrl(og));
@@ -2445,15 +2504,21 @@
         }
       } catch (e) { /* fall through to generic */ }
     }
-    const unique = candidates.filter(item => item && candidates.indexOf(item) === index);
-    // Progressive MP4 renditions first (best resolution first); the HLS master
-    // stays at the end as a fallback.  The old order put HLS first and left
-    // MP4 labels as "MP4 undefined" because X's MP4 paths do not always carry
-    // the `/WxH/` segment.
+    const unique = candidates.filter((item, index) => item && candidates.indexOf(item) === index && usableCandidate(item));
+    // Playlists are ranked so the master (`/pl/<hash>.m3u8`) comes first, then
+    // the video variants, then the audio renditions: the hook reply only
+    // carries the first few URLs and the master is the one that also lists the
+    // separate audio track.
     const hlsAudioHint = /(?:^|[/._-])(?:aud|audio|audio[-_]?only)(?:[/._-]|$)|mp4a|\.(?:m4a|aac)(?:$|[?#])/i;
+    const hlsVariantHint = /\/pl\/(?:avc1|hev1|hvc1|vp9|vp09|av01)\//i;
+    const hlsRank = value => {
+      if (hlsAudioHint.test(value)) return 2;
+      if (hlsVariantHint.test(String(value).split('?')[0])) return 1;
+      return 0;
+    };
     const hls = unique.filter(item => /\.m3u8/i.test(item))
-      .map((url, index) => ({ url, index, audio: hlsAudioHint.test(url) ? 1 : 0 }))
-      .sort((a, b) => (a.audio - b.audio) || (a.index - b.index))
+      .map((value, index) => ({ url: value, index, rank: hlsRank(value) }))
+      .sort((a, b) => (a.rank - b.rank) || (a.index - b.index))
       .map(item => item.url);
     const mp4 = unique.filter(item => /\.mp4/i.test(item)).map(url => {
       const match = /\/(\d+)x(\d+)\//.exec(url) || [];
@@ -2504,7 +2569,7 @@
     for (const candidate of performanceMediaUrls(/fbcdn\.net/i)) {
       if (/\.(?:mp4|m3u8)(?:$|\?)/i.test(candidate)) candidates.push(candidate);
     }
-    const unique = candidates.filter(item => item && candidates.indexOf(item) === index);
+    const unique = candidates.filter((item, index) => item && candidates.indexOf(item) === index);
     if (!unique.length) return readGeneric(request);
     const options = unique.map((candidate, index) => ({
       id: 'fb-' + index,

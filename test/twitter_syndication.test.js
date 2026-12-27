@@ -129,6 +129,46 @@ test('the worker resolver sends the derived token and normalizes the reply', asy
   assert.equal(seen[0].init.credentials, 'omit');
 });
 
+test('page HLS playlists merge into the syndication HLS option without a duplicate card', async () => {
+  const pageMaster = 'https://video.twimg.com/amplify_video/2119833138889158657/pl/NhxX_vigv3vjnDEn.m3u8?tag=29&v=6ed';
+  const pageVariant = 'https://video.twimg.com/amplify_video/2119833138889158657/pl/avc1/1920x1080/pqwbt89wKQxKl1Vh.m3u8';
+  const pageAudio = 'https://video.twimg.com/amplify_video/2119833138889158657/pl/mp4a/128000/ZqfZ4_zEpbgP2t5s.m3u8';
+  const make = (reply, options) => new Function('location', 'document', 'EXT',
+    scriptOf(CONTENT, ['twitterTitleFromText', 'twitterResolutionOf', 'twitterQualityLabel', 'twitterDescriptorFromResult', 'normalizeTwitterPageDescriptor', 'twitterStatusId', 'withTwitterSyndication'])
+    + '\nreturn withTwitterSyndication;')(
+    { href: 'https://x.com/NASA/status/' + STATUS_ID, hostname: 'x.com', pathname: '/NASA/status/' + STATUS_ID },
+    { title: 'NASA (@NASA) / X' },
+    { runtime: { lastError: null, sendMessage: (message, callback) => setTimeout(() => callback(reply), 0) } }
+  )({ ok: true, site: 'twitter', pageUrl: 'https://x.com/NASA/status/' + STATUS_ID, defaultOption: options[0].id, options, subtitles: [], danmaku: null });
+
+  // The syndication master differs only by query (?v=6ed vs ?tag=29&v=6ed):
+  // the old url-only dedupe offered two identical HLS cards.
+  const merged = await make(workerReply(TWEET), [{
+    id: 'x-hls', label: 'HLS 视频流（最高画质）', kind: 'video', height: 0, codec: 'HLS', ext: 'mp4',
+    video: { type: 'hls', url: pageMaster, urls: [pageMaster, pageVariant, pageAudio], referer: 'https://x.com/' }
+  }]);
+  const hlsOptions = merged.options.filter(option => /\.m3u8/.test(String(option.video && option.video.url)));
+  assert.equal(hlsOptions.length, 1, 'single HLS card');
+  assert.equal(hlsOptions[0].video.url, pageMaster, 'page master (with every playlist) wins ordering');
+  const urls = hlsOptions[0].video.urls;
+  assert.equal(urls[0], pageMaster);
+  assert.ok(urls.indexOf(pageVariant) > 0 && urls.indexOf(pageAudio) > 0, 'page playlists merged');
+  assert.equal(new Set(urls).size, urls.length, 'no duplicate playlist urls');
+  assert.ok(!merged.options.some(option => /^x-page-/.test(option.id)), 'no extra x-page HLS card');
+
+  // A tweet-result without any HLS variant still keeps the page HLS as fallback.
+  const mp4Only = workerReply(TWEET);
+  mp4Only.variants = mp4Only.variants.filter(variant => !/mpegurl/i.test(String(variant.type || '')));
+  const fallback = await make(mp4Only, [{
+    id: 'x-hls', label: 'HLS 视频流（最高画质）', kind: 'video', height: 0, codec: 'HLS', ext: 'mp4',
+    video: { type: 'hls', url: pageMaster, urls: [pageMaster, pageAudio], referer: 'https://x.com/' }
+  }]);
+  const pageHls = fallback.options.filter(option => /\.m3u8/.test(String(option.video && option.video.url)));
+  assert.equal(pageHls.length, 1);
+  assert.match(pageHls[0].id, /^x-page-/);
+  assert.deepEqual(pageHls[0].video.urls, [pageMaster, pageAudio]);
+});
+
 test('the worker resolver rejects input without a status id', async () => {
   let called = 0;
   const fakeFetch = async () => { called += 1; return { ok: true, json: async () => ({}) }; };
