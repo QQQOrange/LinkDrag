@@ -1,5 +1,29 @@
 # 变更记录
 
+## v5.3.61 — 修复下载视频无声：HLS 独立音轨合流、音频轨不再静默丢弃（2026-12-27）
+
+### 下载引擎（`extension/engines/downloader.js`）
+
+- **HLS 主清单带独立音频 rendition 时合流为有声 MP4**：过去下载到 TS 视频段 + 独立音频流时，旧的 `remux()` 用 `mp4.merge()` 直接解析 TS 字节失败并返回 `null`，`run()` 随即以 `ext='ts'` 交付原始 TS 并静默丢弃音频。`remux()` 重写为统一出口：MP4 视频 + 独立音频轨 → `mp4.build(视频轨 + 音频轨)`；fragmented MP4 → 重建渐进式 MP4；渐进式 MP4 原样返回；MPEG-TS 先经 `Mp2t.demux()` 解出轨道，再与独立音频轨 `mp4.build()` 合流（`note` 为「已合流」）。
+- **多候选 m3u8 选主清单**：新增 `hlsPlanRank()` / `readHlsPlan()`，`source.urls` 多于一个时逐个解析并按「含 AUDIO rendition 的 master > master > media」排序，选中信息最完整的播放列表；过去只取第一个 URL，常是单个清晰度或音频清单，导致视频无音轨。递归下载音频 rendition 时传 `pickPlaylist:false`，不重复排序。
+- **`merge:false` 也下载音频源**：主分支由 `videoSource && audioSource && merge` 改为 `videoSource && audioSource`，不再忽略音频源；`merge:false` 时不合流，音频另存为 `base_audio.<ext>`。
+- **无法合流的音频一律另存**：只要下载到音频轨而未被合流进视频（`merge:false`、容器不兼容、音频编码无法解析等），就保存 `base_audio.<ext>` 并在 `note` 写入「音频已另存为 …」。扩展名依次取任务声明、URL 扩展名、`sniffAudioExtension()` 魔数嗅探（ID3/FLAC/EBML/OggS/RIFF/ADTS/ftyp），MIME 由 `audioMimeOf()` 给出；不再出现「音频被丢掉但任务成功」。
+- **音频流下载失败不再交付无声视频**：`downloadHls()` 捕获音频 rendition 失败原因写入 `audioFailed`；`run()` 收尾时若存在 `audioFailed` 且最终视频不含音频、也没有独立音频文件，抛出 `DownloadError('audio', '音频流下载失败，未保存无声视频：…')`。
+- **`remux()` 返回语义收紧**：`audioIncluded` 精确表示「产物真的有声音」（视频流自带音轨或独立音频已合流）；只有 `audioIncluded === true` 时才清空待保存的音频字节，避免把「未合流」误判成「已包含」。
+- 新增辅助 `sniffAudioExtension()`、`audioMimeOf()`；`remuxTs()` 保留导出但 `run()` 的 TS 路径统一走 `remux()`。
+
+### 站点描述符
+
+- **B 站（`extension/site_hook.js`）**：视频选项合流用的音频改为优先标准 AAC 轨（`bili-audio-*`），杜比（`bili-dolby-audio`，ec-3）与 Hi-Res FLAC（`bili-flac-audio`）只保留为独立音频选项；过去 `audioOptions[0]` 可能是被 `unshift` 到最前的杜比/FLAC，合进视频后部分桌面播放器不识别该音轨而表现为无声。同时修正 `dash.dolby` / `dash.flac` 只接受数组形数据（`Array.isArray`）的死分支：线上 playurl 返回 `{ type, audio }` / `{ display, audio }` 对象，高级音轨选项此前实际从未出现，现在两种形态都能正确列出。
+- **X / Twitter（`extension/site_hook.js`、`src/extension.content.js`）**：`readTwitter` 与 `twitterDescriptorFromResult()` 把捕获到的全部 m3u8 放进 `video.urls`，由引擎按上述排名选主清单，不再只传第一个 m3u8。
+- **通用页面（`extension/site_hook.js` 的 `readGeneric`）**：捕获到的多个 `.m3u8` 过去被展开成多个同名的「HLS 视频流」选项且每个只带单个 URL，用户选到无音轨的清晰度/音频清单就会得到无声视频；现在合并为一个选项并把全部 m3u8 放入 `urls`，交给引擎按排名选主清单。
+
+### 测试
+
+- 新增 `test/video_audio_delivery.test.js`（9 项）：HLS 主清单音频 rendition 合流后 MP4 含 `mp4a.40.5` 音轨、`merge:false` 双源另存 `_audio.m4a`、不可合流音频按魔数嗅探另存 `_audio.mp3`、多 m3u8 时选中非首位的主清单、音频 rendition 下载失败抛 `DownloadError('audio')`、B 站描述符合流标准 AAC 且正确列出杜比/FLAC、Twitter 描述符传递全部 m3u8、通用页面合并 HLS 候选、`hlsPlanRank` 排名与关键文案断言。
+- 验证：`python tools/build_content.py --check`、`python tools/build_settings_schema.py --check` 通过；`node tools/run_tests.js` 全量 **624/624** 通过；真实 B 站 DASH 下载产物含 `mp4a.40.2` 音轨，HLS 探针（主清单 + 独立音频 rendition）产物含视频 + `mp4a.40.5` 音频轨（48000Hz/2ch）。`tools/e2e_download.js` 的直连 B 站下载阶段在本机会因 CDN 302 到 PCDN 域名而 403（扩展真实下载由后台 DNR 注入 Referer，e2e 的直接 `fetch` 无法携带 Referer，属测试环境限制）。
+- 版本号升至 `5.3.61`（`README.md`、`package.json`、`extension/manifest.json`、`test/i18n_static.test.js`），并打包 `dist/LinkDrag-v5.3.61.zip`。
+
 ## v5.3.60 — AI 音视频总结改为抖音网页版式：全片概览（≤200 字）+ 自动分段概括卡片（2026-12-23）
 
 ### 总结提示词

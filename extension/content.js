@@ -1,11 +1,11 @@
-/* LinkDrag — Chromium extension v5.3.60
+/* LinkDrag — Chromium extension v5.3.61
  * ---------------------------------------------------------------------------
  * Ported from the v20.3.0 userscript.  The core engine is kept intact; this
  * wrapper provides the browser-extension runtime: MV3 messaging, privileged
  * fetch, storage, context menus, toolbar popup and site-level pause controls.
  *
  * This file is the maintained source.  tools/build_content.py stamps the
- * manifest version into 5.3.60 and writes extension/content.js.
+ * manifest version into 5.3.61 and writes extension/content.js.
  * ------------------------------------------------------------------------- */
 (function () {
   'use strict';
@@ -16,8 +16,8 @@
   const LPS_MANIFEST = (() => {
     try {
       const m = chrome.runtime.getManifest();
-      return { version: String(m.version || '5.3.60'), name: String(m.name || '') };
-    } catch (e) { return { version: '5.3.60', name: '' }; }
+      return { version: String(m.version || '5.3.61'), name: String(m.name || '') };
+    } catch (e) { return { version: '5.3.61', name: '' }; }
   })();
   // Registered before the core's drag handlers so the drop handler can tell
   // an in-page link/image drag from an external tab/OS drop.  A page-internal
@@ -347,7 +347,7 @@ const DEFAULT_AI_CONFIG = { provider: 'deepseek', endpoint: AI_PROVIDERS[0].endp
         return String(GM_info.script.version);
       }
     } catch (e) { /* 忽略 */ }
-    return '5.3.60';
+    return '5.3.61';
   })();
 
   const TOP = window.self === window.top;
@@ -18382,9 +18382,16 @@ function requestDouyinMseChunks(blobUrl) {
       });
     }
     options.sort((a, b) => (b.height - a.height) || (b.bandwidth - a.bandwidth));
+    const hlsUrls = [];
     for (const variant of variants) {
       const url = String((variant && variant.url) || '');
+      if (!url || !/^https?:\/\//i.test(url)) continue;
       if (!/mpegurl/i.test(String(variant.type || '')) && !/\.m3u8(?:$|[?#])/i.test(url)) continue;
+      if (hlsUrls.indexOf(url) < 0) hlsUrls.push(url);
+    }
+    if (hlsUrls.length) {
+      // Keep every HLS URL from the response: the engine picks the master
+      // playlist (the one with the audio rendition) instead of trusting order.
       options.push({
         id: 'x-hls',
         label: 'HLS 视频流（最高画质）',
@@ -18392,9 +18399,8 @@ function requestDouyinMseChunks(blobUrl) {
         height: 0,
         codec: 'HLS',
         ext: 'mp4',
-        video: { type: 'hls', url, referer: 'https://x.com/' }
+        video: { type: 'hls', url: hlsUrls[0], urls: hlsUrls, referer: 'https://x.com/' }
       });
-      break;
     }
     if (!options.length) return null;
     const mp4Count = options.filter(option => !/^x-hls/.test(String(option.id))).length;

@@ -382,6 +382,27 @@
     throw lastError || new DownloadError('network', '没有可用的媒体地址');
   }
 
+  /** A master playlist that lists an audio rendition is the most complete entry. */
+  function hlsPlanRank(planResult) {
+    if (!planResult || !planResult.ok) return -1;
+    if (planResult.kind !== 'master') return 1;
+    const hasAudio = (planResult.renditions || []).some(item => item.type === 'AUDIO' && item.url);
+    return hasAudio ? 3 : 2;
+  }
+
+  /**
+   * Read and plan one playlist URL.  Throws a DownloadError when the text is
+   * not a usable M3U8 playlist.
+   */
+  async function readHlsPlan(env, url, source, info) {
+    const planner = HlsPlan();
+    if (!planner) throw new DownloadError('engine', 'HLS 解析器未加载');
+    const playlistText = await textFrom(env, url, { headers: sourceHeaders(source, url), info });
+    const planResult = planner.plan(playlistText, url);
+    if (!planResult.ok) throw new DownloadError(planResult.reason || 'invalid-hls', '不是有效的 M3U8 播放列表');
+    return planResult;
+  }
+
   /**
    * Download one HLS playlist (master or media), decrypt if needed and return
    * the concatenated bytes plus how to remux them.
@@ -391,9 +412,38 @@
     if (!planner) throw new DownloadError('engine', 'HLS 解析器未加载');
     const settings = options || {};
     const headers = sourceHeaders(source, playlistUrl);
-    const playlistText = await textFrom(env, playlistUrl, { headers, info: settings.info });
-    let planResult = planner.plan(playlistText, playlistUrl);
-    if (!planResult.ok) throw new DownloadError(planResult.reason || 'invalid-hls', '不是有效的 M3U8 播放列表');
+    let planResult = null;
+    // A page can hand over several captured playlists (X/Twitter lists the
+    // master, every variant and the audio rendition as separate .m3u8 URLs).
+    // The first URL is not necessarily the master; without the master its
+    // audio rendition is never discovered and the saved video is silent.
+    // Rank the candidates and use the most complete one.
+    if (settings.pickPlaylist !== false && source && Array.isArray(source.urls) && source.urls.length > 1) {
+      let bestUrl = '';
+      let bestRank = -1;
+      let firstError = null;
+      for (const candidate of sourceUrls(source)) {
+        try {
+          const planned = await readHlsPlan(env, candidate, source, settings.info);
+          const rank = hlsPlanRank(planned);
+          if (rank > bestRank) {
+            bestRank = rank;
+            bestUrl = candidate;
+            planResult = planned;
+          }
+        } catch (e) {
+          if (e && e.code === 'cancelled') throw e;
+          firstError = firstError || e;
+        }
+      }
+      if (planResult) playlistUrl = bestUrl;
+      else if (firstError) throw firstError;
+    }
+    if (!planResult) {
+      const playlistText = await textFrom(env, playlistUrl, { headers, info: settings.info });
+      planResult = planner.plan(playlistText, playlistUrl);
+      if (!planResult.ok) throw new DownloadError(planResult.reason || 'invalid-hls', '不是有效的 M3U8 播放列表');
+    }
 
     let audioPlanUrl = '';
     if (planResult.kind === 'master') {
@@ -516,18 +566,22 @@
     buffers.length = 0;
     const isTs = isTsSegment(segments[0].url) || (!hasInit && looksLikeTs(media));
     let audioBytes = null;
+    let audioFailed = '';
     if (audioPlanUrl) {
       try {
         audioBytes = await downloadHls(env, audioPlanUrl, source, {
-          maxHeight: 0, onProgress: null, info: settings.info
+          maxHeight: 0, onProgress: null, info: settings.info, pickPlaylist: false
         });
         audioBytes = audioBytes.media;
       } catch (e) {
         if (e && e.code === 'cancelled') throw e;
+        // Remember why the audio track is missing: the caller turns this into
+        // an error instead of silently saving a video without sound.
+        audioFailed = String((e && e.message) || e || '').slice(0, 120);
         audioBytes = null;
       }
     }
-    return { media, audio: audioBytes, isTs, isFmp4: hasInit, segments: segments.length, duration: planResult.duration };
+    return { media, audio: audioBytes, audioFailed, isTs, isFmp4: hasInit, segments: segments.length, duration: planResult.duration };
   }
 
   function looksLikeTs(bytes) {
@@ -623,38 +677,107 @@
   /* Remuxing                                                                 */
   /* ----------------------------------------------------------------------- */
 
-  /** Turn one or two raw streams into a single MP4 when possible. */
+  /**
+   * Turn one or two raw streams into a single MP4 when possible.
+   *
+   * Returns `{ bytes, mime, ext, note, audioIncluded }`.  `audioIncluded`
+   * tells the caller whether the returned file actually carries sound: either
+   * the video stream already had its own audio track or the separately
+   * downloaded audio track was muxed in.  When it is false the audio bytes
+   * (if any) must still be saved as their own file, and a failed audio track
+   * download must surface as an error instead of a silent video.
+   */
   async function remux(env, media, audio, container) {
     const mp4 = Mp4();
-    const results = { bytes: null, mime: 'video/mp4', ext: 'mp4', note: '' };
     if (!mp4) return null;
     const videoBytes = media ? bytesOf(media) : null;
     const audioBytes = audio ? bytesOf(audio) : null;
+    const hasSeparateAudio = !!(audioBytes && audioBytes.byteLength);
+    if (!videoBytes || !videoBytes.byteLength) return null;
+
+    const parseTracks = value => {
+      if (!value || !value.byteLength) return null;
+      try {
+        const result = mp4.parse(value);
+        return result && result.ok && result.tracks.length ? result.tracks : null;
+      } catch (e) { return null; }
+    };
+    const audioTracksOf = value => {
+      const tracks = parseTracks(value);
+      return tracks ? tracks.filter(track => track.type === 'audio') : [];
+    };
+    const buildWith = (tracks, note, audioIncluded) => {
+      if (!tracks || !tracks.length) return null;
+      try {
+        const built = mp4.build(tracks);
+        if (!built || !built.ok) return null;
+        return {
+          bytes: built.bytes,
+          mime: 'video/mp4',
+          ext: 'mp4',
+          note: note || '',
+          audioIncluded: audioIncluded === true
+        };
+      } catch (e) { return null; }
+    };
+
     try {
-      if (videoBytes && audioBytes) {
-        const merged = mp4.merge([videoBytes, audioBytes]);
-        if (merged && merged.ok) {
-          return { bytes: merged.bytes, mime: 'video/mp4', ext: 'mp4', note: '已合流' };
+      const separateAudio = audioBytes ? audioTracksOf(audioBytes) : [];
+      if (mp4.isMp4(videoBytes)) {
+        let parsed = null;
+        try { parsed = mp4.parse(videoBytes); } catch (e) { parsed = null; }
+        if (!parsed || !parsed.ok || !parsed.tracks.length) return null;
+        const videoTracks = parsed.tracks.filter(track => track.type === 'video');
+        const videoHasAudio = parsed.tracks.some(track => track.type === 'audio');
+        // Merge a separate MP4 audio track into the video file whenever both
+        // parse as MP4 (fragmented DASH/HLS, or progressive + audio track).
+        if (separateAudio.length && videoTracks.length) {
+          const built = buildWith(videoTracks.concat(separateAudio), '已合流', true);
+          if (built) return built;
         }
-      }
-      if (videoBytes && mp4.isMp4(videoBytes)) {
-        const parsed = mp4.parse(videoBytes);
-        if (parsed && parsed.ok && parsed.tracks.length) {
+        if (parsed.fragmented) {
+          // The muxer could not include the separate audio track: the output
+          // only has sound if the video stream itself carried audio.
+          const built = buildWith(parsed.tracks, '', videoHasAudio);
+          if (built) return built;
+        } else {
           // Only a fragmented (moof/traf) file has to be rewritten into a
           // progressive one.  A progressive MP4 straight from a CDN — X,
           // Instagram, TikTok, Douyin — is already a finished, playable file:
           // rebuilding its moov loses the edit list and udta metadata and
           // repacks the chunk table, and stricter desktop players reject the
           // result even though Chrome plays it.  Keep those bytes untouched.
-          if (parsed.fragmented) {
-            const built = mp4.build(parsed.tracks);
-            if (built && built.ok) return { bytes: built.bytes, mime: 'video/mp4', ext: 'mp4', note: '' };
+          return {
+            bytes: videoBytes,
+            mime: 'video/mp4',
+            ext: 'mp4',
+            note: '',
+            audioIncluded: videoHasAudio
+          };
+        }
+      }
+      // MPEG-TS (HLS segments): demux the video and rebuild one progressive
+      // MP4 together with the separate audio track when there is one.
+      const demuxer = Mp2t();
+      if (demuxer) {
+        let tsTracks = null;
+        try {
+          const parsedTs = demuxer.demux(videoBytes);
+          if (parsedTs && parsedTs.ok && parsedTs.tracks && parsedTs.tracks.length) tsTracks = parsedTs.tracks;
+        } catch (e) { tsTracks = null; }
+        if (tsTracks) {
+          const tsVideo = tsTracks.filter(track => track.type === 'video');
+          const tsHasAudio = tsTracks.some(track => track.type === 'audio');
+          if (separateAudio.length) {
+            const built = buildWith((tsVideo.length ? tsVideo : tsTracks).concat(separateAudio), '已合流', true);
+            if (built) return built;
           }
-          return { bytes: videoBytes, mime: 'video/mp4', ext: 'mp4', note: '' };
+          const built = buildWith(tsTracks, 'TS 已转封装为 MP4', tsHasAudio);
+          if (built) return built;
         }
       }
     } catch (e) {
-      // Remuxing is best-effort: the raw stream is still saved below.
+      // Remuxing is best-effort: the raw streams are still saved separately.
     }
     return null;
   }
@@ -710,6 +833,32 @@
     if (/audio\/mp4|audio\/aac|m4a/.test(type)) return 'm4a';
     if (/audio\//.test(type)) return 'mp3';
     return fallback || 'mp4';
+  }
+
+  /** Guess the container of a separately saved audio track from its magic bytes. */
+  function sniffAudioExtension(bytes) {
+    if (!bytes || bytes.byteLength < 4) return '';
+    const head = bytes;
+    if (head[0] === 0x49 && head[1] === 0x44 && head[2] === 0x33) return 'mp3';
+    if (head[0] === 0x66 && head[1] === 0x4c && head[2] === 0x61 && head[3] === 0x43) return 'flac';
+    if (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) return 'webm';
+    if (head[0] === 0x4f && head[1] === 0x67 && head[2] === 0x67 && head[3] === 0x53) return 'ogg';
+    if (head[0] === 0x52 && head[1] === 0x49 && head[2] === 0x46 && head[3] === 0x46) return 'wav';
+    if (head[0] === 0xff && (head[1] & 0xf6) === 0xf0) return 'aac';
+    if (head[0] === 0xff && (head[1] & 0xe0) === 0xe0) return 'mp3';
+    if (head.byteLength >= 12 && head[4] === 0x66 && head[5] === 0x74 && head[6] === 0x79 && head[7] === 0x70) return 'm4a';
+    return '';
+  }
+
+  function audioMimeOf(ext) {
+    const value = String(ext || '').toLowerCase();
+    if (value === 'mp3') return 'audio/mpeg';
+    if (value === 'flac') return 'audio/flac';
+    if (value === 'aac') return 'audio/aac';
+    if (value === 'webm' || value === 'opus') return 'audio/webm';
+    if (value === 'ogg') return 'audio/ogg';
+    if (value === 'wav') return 'audio/wav';
+    return 'audio/mp4';
   }
 
   /**
@@ -808,14 +957,16 @@
     };
 
     let result = null;
-    if (videoSource && audioSource && merge) {
-      const videoResult = await resolveSource(videoSource, { start: 0, size: 82 }, '视频');
+    if (videoSource && audioSource) {
+      const videoResult = await resolveSource(videoSource, { start: 0, size: merge ? 82 : 78 }, '视频');
       // An HLS master playlist may already carry its own audio rendition in
       // `videoResult.audio`: never download or overwrite it twice.  The
-      // separate audio source is only fetched when that track is missing.
+      // separate audio source is only fetched when that track is missing
+      // (and even with merge:false it must still be downloaded).
       let audio = videoResult.audio || null;
       if (!audio) {
-        const audioResult = await resolveSource(audioSource, { start: 82, size: 12 }, '音频');
+        const share = merge ? { start: 82, size: 12 } : { start: 78, size: 16 };
+        const audioResult = await resolveSource(audioSource, share, '音频');
         audio = audioResult.media || audioResult.audio;
       }
       result = Object.assign({}, videoResult, {
@@ -861,6 +1012,7 @@
       const audioOnlyResult = !videoBytesIn;
       let mediaBytes = videoBytesIn || bytesOf(result.audio);
       let audioBytes = videoBytesIn && result.audio ? bytesOf(result.audio) : null;
+      const audioProblem = String(result.audioFailed || '');
       // Drop the engine's references: once remuxing replaces mediaBytes the
       // raw stream buffers must be collectable during the remux peak.
       result.media = null;
@@ -869,20 +1021,17 @@
       let mime = actualJob.kind === 'audio' ? 'audio/mp4' : 'video/mp4';
       let output = null;
 
-      if (!audioOnlyResult && result.isTs && !audioBytes) {
+      if (!audioOnlyResult && mediaBytes.byteLength) {
         try {
-          output = await remuxTs(env, mediaBytes);
-        } catch (e) { output = null; }
-        if (!output) ext = 'ts';
-      } else if (!audioOnlyResult && mediaBytes.byteLength) {
-        try {
-          output = await remux(env, mediaBytes, audioBytes, container);
+          // merge:false keeps video and audio as two files, so the audio track
+          // is not handed to the muxer in that mode.
+          output = await remux(env, mediaBytes, merge ? audioBytes : null, container);
         } catch (e) { output = null; }
       }
 
       if (output && output.bytes) {
         mediaBytes = bytesOf(output.bytes);
-        audioBytes = null;
+        if (output.audioIncluded === true) audioBytes = null;
         ext = output.ext || ext;
         mime = output.mime || mime;
         if (output.note) notes.push(output.note);
@@ -900,9 +1049,30 @@
         // No remux: keep each stream as its own file.
         const guessed = pickExtension(videoSource || audioSource, result.contentType, actualJob.kind === 'audio' ? 'm4a' : 'mp4');
         if (!container) ext = guessed;
-        if (audioBytes && !merge) {
-          files.push({ name: base + '_audio.' + (actualJob.audio && actualJob.audio.ext || 'm4a'), data: new Blob([audioBytes], { type: 'audio/mp4' }), kind: 'audio' });
-        }
+      }
+
+      // A downloaded audio track must never be dropped silently.  When the
+      // muxer could not include it (merge:false, a container it cannot
+      // rewrite, or an audio codec it cannot parse) save it next to the video.
+      if (!audioOnlyResult && audioBytes && audioBytes.byteLength) {
+        const declared = String((actualJob.audio && actualJob.audio.ext) || '').toLowerCase();
+        const fromUrl = extensionOf(audioSource && (audioSource.url || (audioSource.urls && audioSource.urls[0])));
+        let audioExt = /^(?:m4a|mp4|aac|mp3|flac|webm|opus|ogg|wav)$/.test(declared) ? declared
+          : (/^(?:m4a|mp4|aac|mp3|flac|webm|opus|ogg|wav)$/i.test(fromUrl) ? fromUrl.toLowerCase() : '');
+        if (!audioExt) audioExt = sniffAudioExtension(audioBytes) || 'm4a';
+        if (audioExt === 'mp4') audioExt = 'm4a';
+        files.push({
+          name: base + '_audio.' + audioExt,
+          data: new Blob([audioBytes], { type: audioMimeOf(audioExt) }),
+          kind: 'audio'
+        });
+        notes.push('音频已另存为 ' + base + '_audio.' + audioExt);
+        audioBytes = null;
+      }
+      // The only audio track failed to download and the saved video has no
+      // sound: surface an error instead of handing over a silent file.
+      if (!audioOnlyResult && audioProblem && !(output && output.audioIncluded) && !files.some(file => file.kind === 'audio')) {
+        throw new DownloadError('audio', '音频流下载失败，未保存无声视频：' + audioProblem);
       }
       progress(99, { label: '保存中' });
       files.unshift({ name: base + '.' + ext, data: new Blob([mediaBytes], { type: mime }), kind: actualJob.kind || 'video' });

@@ -18382,9 +18382,16 @@ function requestDouyinMseChunks(blobUrl) {
       });
     }
     options.sort((a, b) => (b.height - a.height) || (b.bandwidth - a.bandwidth));
+    const hlsUrls = [];
     for (const variant of variants) {
       const url = String((variant && variant.url) || '');
+      if (!url || !/^https?:\/\//i.test(url)) continue;
       if (!/mpegurl/i.test(String(variant.type || '')) && !/\.m3u8(?:$|[?#])/i.test(url)) continue;
+      if (hlsUrls.indexOf(url) < 0) hlsUrls.push(url);
+    }
+    if (hlsUrls.length) {
+      // Keep every HLS URL from the response: the engine picks the master
+      // playlist (the one with the audio rendition) instead of trusting order.
       options.push({
         id: 'x-hls',
         label: 'HLS 视频流（最高画质）',
@@ -18392,9 +18399,8 @@ function requestDouyinMseChunks(blobUrl) {
         height: 0,
         codec: 'HLS',
         ext: 'mp4',
-        video: { type: 'hls', url, referer: 'https://x.com/' }
+        video: { type: 'hls', url: hlsUrls[0], urls: hlsUrls, referer: 'https://x.com/' }
       });
-      break;
     }
     if (!options.length) return null;
     const mp4Count = options.filter(option => !/^x-hls/.test(String(option.id))).length;

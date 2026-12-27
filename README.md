@@ -1,8 +1,8 @@
 # LinkDrag
 
-**LinkDrag** is a Chromium Manifest V3 extension for previewing links in place, inspecting images at full resolution, generating AI summaries for pages and media, and downloading videos from the supported platforms. This is **v5.3.60**.
+**LinkDrag** is a Chromium Manifest V3 extension for previewing links in place, inspecting images at full resolution, generating AI summaries for pages and media, and downloading videos from the supported platforms. This is **v5.3.61**.
 
-**LinkDrag** 是一款 Chromium Manifest V3 扩展：直接在网页中预览链接、查看高清原图、为网页正文和音视频生成 AI 总结，并把支持平台上的视频下载下来。这是 **v5.3.60**。
+**LinkDrag** 是一款 Chromium Manifest V3 扩展：直接在网页中预览链接、查看高清原图、为网页正文和音视频生成 AI 总结，并把支持平台上的视频下载下来。这是 **v5.3.61**。
 
 <p>
   <a href="#中文">简体中文</a> ·
@@ -97,7 +97,7 @@
 
 #### 从 ZIP 安装（开发版）
 
-1. 下载 `dist/LinkDrag-v5.3.60.zip` 并解压。
+1. 下载 `dist/LinkDrag-v5.3.61.zip` 并解压。
 2. 打开 `edge://extensions` 或 `chrome://extensions`。
 3. 开启右上角「开发人员模式」。
 4. 点击「加载解压缩的扩展」，选择解压后的 `LinkDrag` 文件夹。
@@ -327,7 +327,7 @@ LinkDrag/
 
 #### Install from ZIP (development build)
 
-1. Download and extract `dist/LinkDrag-v5.3.60.zip`.
+1. Download and extract `dist/LinkDrag-v5.3.61.zip`.
 2. Open `edge://extensions` or `chrome://extensions`.
 3. Enable **Developer mode**.
 4. Click **Load unpacked** and select the extracted `LinkDrag` folder.

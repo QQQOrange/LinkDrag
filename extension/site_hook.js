@@ -352,8 +352,19 @@
         });
       }
     }
-    if (dash && Array.isArray(dash.dolby) && Array.isArray(dash.dolby.audio)) {
-      for (const item of dash.dolby.audio) {
+    // Bilibili returns `dolby` / `flac` either as `{ type, audio }` objects
+    // (current API) or as bare audio arrays; accept both shapes so premium
+    // audio tracks are actually listed as stand-alone options.
+    const audioList = value => {
+      if (!value) return [];
+      if (Array.isArray(value)) return value.filter(Boolean);
+      if (Array.isArray(value.audio)) return value.audio.filter(Boolean);
+      if (value.audio && typeof value.audio === 'object') return [value.audio];
+      return [];
+    };
+    const dolbyList = audioList(dash && dash.dolby);
+    if (dolbyList.length) {
+      for (const item of dolbyList) {
         const url = httpUrl(item.baseUrl || item.base_url);
         if (url) {
           audioOptions.unshift({
@@ -367,8 +378,9 @@
         }
       }
     }
-    if (dash && Array.isArray(dash.flac) && dash.flac.audio) {
-      const item = dash.flac.audio;
+    const flacList = audioList(dash && dash.flac);
+    if (flacList.length) {
+      const item = flacList[0];
       const url = httpUrl(item.baseUrl || item.base_url);
       if (url) {
         audioOptions.unshift({
@@ -383,7 +395,11 @@
     if (!options.length) {
       return { ok: false, site: 'bilibili', error: '该视频没有可用的下载地址（可能需要大会员 / 登录，或视频已失效）' };
     }
-    const bestAudio = audioOptions[0] || null;
+    // Prefer the standard AAC track for video downloads.  Dolby (ec-3) and
+    // Hi-Res FLAC are unplayable in many desktop players, so merging them into
+    // every video made the downloaded file play without sound there.
+    const standardAudio = audioOptions.find(item => !/^bili-(?:dolby|flac)-audio$/.test(String(item && item.id || ''))) || null;
+    const bestAudio = standardAudio || audioOptions[0] || null;
     if (bestAudio) {
       for (const option of options) {
         if (option.kind !== 'video' || !option.video) continue;
@@ -2455,7 +2471,9 @@
       });
     }
     if (hls.length) {
-      options.push({ id: 'x-hls', label: 'HLS 视频流（最高画质）', kind: 'video', height: 0, codec: 'HLS', ext: 'mp4', video: { type: 'hls', url: hls[0], referer: 'https://x.com/' } });
+      // Hand over every captured .m3u8: the first one is not always the master
+      // playlist, and only the master links the separate audio rendition.
+      options.push({ id: 'x-hls', label: 'HLS 视频流（最高画质）', kind: 'video', height: 0, codec: 'HLS', ext: 'mp4', video: { type: 'hls', url: hls[0], urls: hls, referer: 'https://x.com/' } });
     }
     return {
       ok: true,
@@ -2550,7 +2568,17 @@
       const rank = item => item.type === 'hls' ? 0 : (item.type === 'dash' ? 1 : 2);
       return rank(a) - rank(b);
     });
+    // Every captured .m3u8 usually belongs to the same stream: the master,
+    // each variant and the audio rendition.  Hand them all to the engine as
+    // one option's candidates so it can pick the master (the only playlist
+    // that links the separate audio) instead of the user guessing between
+    // identically named "HLS 视频流" entries.
+    const hlsUrls = [];
+    for (const item of videos) {
+      if (item.type === 'hls' && hlsUrls.indexOf(item.url) < 0) hlsUrls.push(item.url);
+    }
     videos.forEach((item, index) => {
+      if (item.type === 'hls' && item.url !== hlsUrls[0]) return;
       options.push({
         id: 'generic-video-' + index,
         label: item.type === 'hls' ? 'HLS 视频流' : (item.type === 'dash' ? 'DASH 视频流' : '视频文件'),
@@ -2558,7 +2586,7 @@
         height: 0,
         codec: item.type.toUpperCase(),
         ext: 'mp4',
-        video: { type: item.type, url: item.url, urls: [item.url], referer: location.href }
+        video: { type: item.type, url: item.url, urls: item.type === 'hls' ? hlsUrls : [item.url], referer: location.href }
       });
     });
     audios.forEach((url, index) => {
